@@ -1,0 +1,23 @@
+Inspection de crm-postgres — releve du 31/07/2026
+Conteneur cree a la main par docker run, hors docker-compose.
+
+Image    : postgres:16
+Restart  : unless-stopped
+Ports    : {"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"5432"}]}
+Reseaux  : bridge root_default
+Volumes  : crm_data -> /var/lib/postgresql/data
+Labels   : {}
+
+Variables d'environnement (noms seuls, valeurs jamais collees) :
+POSTGRES_PASSWORD
+POSTGRES_DB
+PGDATA
+(PATH, GOSU_VERSION, LANG, PG_MAJOR, PG_VERSION viennent de l'image
+postgres:16 et ne se passent pas a la creation)
+
+Pas de POSTGRES_USER : le superutilisateur est donc 'postgres', valeur par
+defaut de l'image. crm_app a ete cree ensuite, en SQL.
+
+Le rattachement au reseau 'bridge' est un residu d'un docker run sans
+--network. Aucun autre conteneur ne s'y trouve, le risque est nul aujourd'hui.
+Correction reportee a la recreation du conteneur, a froid.
