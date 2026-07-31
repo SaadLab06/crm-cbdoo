@@ -268,6 +268,12 @@ Le champ `engines` de `package.json` couvre volontairement les deux versions,
 parce qu'elles fonctionnent reellement toutes les deux. Il declare une
 compatibilite, pas une identite : l'identite est figee par le `Dockerfile`.
 
+**Le plancher `>=22.12.0` vient des `engines` DECLARES par les dependances, pas
+d'un test.** Personne n'a jamais construit ce projet en 22.12 — ni le Mac en
+25.6.1, ni le conteneur en 24.18.1. C'est une compatibilite annoncee, pas
+eprouvee. Sans consequence tant que rien ne tourne en 22, mais a savoir avant
+de s'appuyer dessus.
+
 ---
 
 ## 6. Ce qui n'est pas encore ecrit
