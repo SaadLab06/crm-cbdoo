@@ -1,3 +1,17 @@
+# Secrets — jamais dans le depot, des le premier commit.
+# .env.example est le modele versionne, avec des valeurs factices.
 .env
+.env.*
+!.env.example
+
+# Dependances et sorties de build : reconstruites, jamais versionnees.
+# package-lock.json, lui, EST versionne : c'est lui qui rend npm ci
+# reproductible, donc le build du VPS identique a celui du Mac.
 node_modules/
 dist/
+.vite/
+
+# Bruit de poste de travail.
+*.log
+npm-debug.log*
+.DS_Store

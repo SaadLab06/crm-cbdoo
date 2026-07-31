@@ -1,0 +1,32 @@
+# Contexte de build : ce qui n'est PAS envoye au demon Docker.
+#
+# Deux effets. D'abord la taille du contexte, transferee a chaque build sur
+# une machine qui heberge deja neuf conteneurs. Ensuite et surtout le CACHE :
+# tout fichier present dans le contexte peut invalider une couche. En gardant
+# db/, infra/ et reference/ dehors, une modification de CLAUDE.md ou d'un
+# fichier SQL ne provoque plus aucune reconstruction.
+
+# Dependances et sorties de build : reconstruites dans l'image.
+node_modules
+dist
+.vite
+
+# Historique git : inutile a la construction, et volumineux.
+.git
+.gitignore
+
+# Secrets : ne doivent jamais entrer dans une image.
+.env
+.env.*
+!.env.example
+
+# Documentation et SQL : joues a la main, jamais par le conteneur.
+db
+infra
+reference
+CLAUDE.md
+README.md
+
+# Bruit de poste de travail.
+*.log
+.DS_Store

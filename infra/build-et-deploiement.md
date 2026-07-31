@@ -1,0 +1,279 @@
+# Construire et deployer le CRM
+
+L'image est construite **sur le VPS**, jamais sur le Mac. Deux raisons : pas de
+registre a payer ni a administrer, et surtout le Mac est **ARM** quand le VPS
+est **x86_64**. Construire sur place supprime toute question d'architecture
+croisee — sauf une, celle de la section 1, qui est le mode d'echec le plus
+probable du premier deploiement.
+
+---
+
+## 1. Le piege du lockfile multi-plateforme
+
+**C'est le point le plus risque de tout le livrable 2. A verifier AVANT de
+tenter le premier build sur le VPS.**
+
+### Le probleme
+
+Vite embarque des binaires natifs, un paquet different par plateforme, declares
+en dependances **optionnelles** : npm n'installe que celui de la machine
+courante. Le Mac recoit les variantes `darwin-arm64`, le VPS a besoin des
+variantes `linux-x64-gnu`.
+
+**Attention aux noms : Vite 8 n'utilise ni Rollup ni esbuild.** Il s'appuie sur
+**Rolldown** et **lightningcss**, deux binaires Rust. Chercher
+`@rollup/rollup-linux-x64-gnu` ou `@esbuild/linux-x64` — les noms de l'ancienne
+generation, encore partout dans les articles en ligne — ne renvoie rien ici et
+laisse croire a tort que le lockfile est incomplet.
+
+Les deux familles reellement presentes, huit plateformes chacune :
+
+- `@rolldown/binding-*` — l'empaqueteur
+- `lightningcss-*` — le traitement CSS
+
+Le `package-lock.json` genere sur le Mac est **cense** decrire toutes les
+plateformes, pour que `npm ci` sache quoi installer ailleurs. npm les omet
+parfois. Le build sur le VPS echoue alors sur un `Cannot find module
+@rolldown/binding-linux-x64-gnu` — un message qui ressemble a une dependance
+manquante, alors que c'est le lockfile qui est incomplet.
+
+Le VPS est sous Ubuntu, donc **glibc** : ce sont les variantes `-gnu` qui
+comptent, pas les `-musl`. C'est aussi pour ca que l'image de base est
+`trixie-slim` et non alpine — avec alpine il faudrait les `-musl`, et une
+famille de plus a verifier.
+
+### Le controle — [MAC], avant de pousser
+
+**Le garde-fou**, a passer d'abord :
+
+```bash
+grep -c "linux-x64-gnu" package-lock.json
+```
+
+Un nombre **superieur a zero** : le lockfile decrit la plateforme du VPS.
+**Zero** : il est incomplet, appliquer la remediation ci-dessous.
+
+**Le controle detaille**, qui liste les familles reellement presentes :
+
+```bash
+grep -oE '"[^"]*linux-x64-gnu"' package-lock.json | sed 's|"node_modules/|"|' | sort -u
+```
+
+Deux lignes attendues, une par famille :
+
+```
+"@rolldown/binding-linux-x64-gnu"
+"lightningcss-linux-x64-gnu"
+```
+
+Le motif ne presume **rien** : ni le nom de l'empaqueteur, ni la presence d'un
+scope `@xxx/`. Il attrape toute chaine du fichier contenant `linux-x64-gnu`, et
+la trouvaille reste lisible meme si la chaine d'outils change encore. Meme
+commande sur `darwin-arm64` pour la contre-epreuve cote Mac.
+
+### AVERTISSEMENT — un controle trop precis ment
+
+Ce controle a ete ecrit faux **deux fois**, et les deux fois il renvoyait zero
+en donnant a croire que le lockfile etait casse alors qu'il etait parfaitement
+sain.
+
+1. **Presomption sur le moteur.** Le motif nommait
+   `@rollup/rollup-linux-x64-gnu` et `@esbuild/linux-x64`. Ce sont les noms de
+   la generation precedente de Vite, ceux qu'on trouve dans tous les articles
+   en ligne. Vite 8 utilise **Rolldown**, pas Rollup ni esbuild.
+2. **Presomption sur le scope.** Le motif corrige exigeait un scope `@xxx/`.
+   Il trouvait bien `@rolldown/binding-linux-x64-gnu`, mais ratait
+   `lightningcss-linux-x64-gnu`, qui **n'est pas scope**. Une famille sur deux,
+   donc un resultat partiel qui ressemblait a un resultat complet.
+
+La lecon vaut au-dela de ce fichier : quand un controle sert a detecter une
+absence, un motif trop specifique produit un **faux positif de panne**. Il
+faut chercher large et lire ce qui sort, pas chercher etroit et compter.
+Si le grep detaille renvoie zero ligne, **verifier d'abord le motif** avant de
+conclure que le lockfile est en cause.
+
+### Etat releve le 31/07/2026
+
+Le lockfile genere sur le Mac **est complet**. Verifie a la generation :
+16 paquets natifs, les 8 plateformes de `@rolldown/binding` (1.2.1) et les 8 de
+`lightningcss` (1.33.0), `linux-x64-gnu` et `darwin-arm64` compris. Le premier
+deploiement ne devrait donc pas rencontrer ce mode d'echec.
+
+Le controle reste a rejouer **a chaque fois que `package-lock.json` change** :
+c'est la regeneration du lockfile qui peut perdre des plateformes, pas son
+transport.
+
+### La remediation — [MAC]
+
+npm 11 accepte des surcharges de plateforme (`--os`, `--cpu`, `--libc`),
+verifie sur ce Mac. On regenere le lockfile en resolvant pour la cible :
+
+```bash
+npm install --os=linux --cpu=x64 --libc=glibc --package-lock-only
+```
+
+`--package-lock-only` n'ecrit que le lockfile et ne touche pas a
+`node_modules` : le developpement local sur le Mac n'est pas casse par la
+commande elle-meme.
+
+**Puis reverifier les deux greps**, et en plus que les entrees du Mac ont
+survecu :
+
+```bash
+grep -c "darwin-arm64" package-lock.json
+```
+
+Si ce compte tombe a zero, le lockfile ne decrit plus que Linux : `npm ci`
+echouera desormais sur le Mac. Dans ce cas, utiliser `npm install` en local et
+garder `npm ci` pour l'image — ou repartir d'un `rm -rf node_modules
+package-lock.json` suivi d'un `npm install` simple, et recommencer.
+
+> Cette remediation n'a **pas** ete eprouvee sur ce depot : le lockfile genere
+> le 31/07/2026 etait complet, il n'y a donc rien eu a reparer. Le controle,
+> lui, a bien ete passe. Si la remediation se comporte autrement que decrit le
+> jour ou elle servira, corriger cette section plutot que de la contourner.
+
+### Pourquoi ne pas simplement utiliser `npm install` dans le Dockerfile
+
+Ca reglerait le probleme et en creerait un pire : `npm install` resout les
+versions au moment du build. Deux constructions du meme commit, a deux semaines
+d'ecart, n'installeraient pas les memes dependances. On perdrait la seule chose
+qui permet d'affirmer que ce qui tourne sur le VPS correspond a ce qu'on a lu
+sur le Mac. Le lockfile reste versionne, et `npm ci` reste la regle.
+
+---
+
+## 2. Le premier build n'a aucun cache
+
+Tout le raisonnement sur l'ordre des couches du `Dockerfile` — package.json et
+le verrou d'abord, `npm ci` ensuite, le code source en dernier — ne vaut que
+pour les deploiements **suivants**.
+
+**Le premier build part de rien** : telechargement de l'image de base, puis un
+`npm ci` complet, plusieurs centaines de paquets, des dizaines de milliers de
+petits fichiers. Le cout n'est pas la memoire, c'est l'**entree/sortie disque**,
+sur une machine qui fait deja tourner neuf conteneurs dont PostgreSQL et n8n.
+
+**Consigne : faire ce premier build a un moment choisi, en surveillant.** Pas
+juste avant de fermer le portable, pas pendant une matinee ou Jay travaille.
+
+Releve a passer avant — [VPS] :
+
+```bash
+free -h && docker system df && df -h /
+```
+
+Si la memoire disponible descend sous 1,5 Go, plafonner le tas de Node pour le
+build plutot que de laisser le noyau choisir sa victime parmi les conteneurs en
+cours :
+
+```bash
+NODE_OPTIONS=--max-old-space-size=1024 docker compose build crm
+```
+
+Les 2 Go de swap servent de filet. Un build qui swappe est lent, pas plante —
+c'est acceptable pour une operation faite a un moment choisi. Ce qui ne le
+serait pas, c'est que l'OOM killer arrete `crm-postgres` ou `root-n8n-1`
+pendant ce temps.
+
+Les deploiements suivants ne rejouent `npm ci` que si `package-lock.json` a
+change. Un deploiement ordinaire ne touche que `src/` : seul le build Vite est
+refait, en quelques dizaines de secondes.
+
+---
+
+## 3. La sequence de deploiement
+
+**[VPS]**, depuis `/root` :
+
+```bash
+git -C /root/crm-cbdoo pull
+```
+
+```bash
+docker compose build crm
+```
+
+```bash
+docker compose up -d crm
+```
+
+**Construire puis demarrer, jamais `up --build`.** Pendant la construction —
+qui dure — l'ancien conteneur continue de servir. La bascule n'a lieu qu'au
+`up -d`, et elle est immediate. Avec `up --build`, le service est indisponible
+pendant tout le build.
+
+Ne jamais passer `docker compose up -d` **sans nom de service** : ca recreerait
+aussi traefik, n8n et gotenberg. Redemarrer n8n fait perdre des webhooks
+WooCommerce.
+
+---
+
+## 4. Hygiene des images — surveillance, jamais de nettoyage global
+
+Un VPS qui reconstruit a chaque deploiement accumule des images sans tag, les
+couches remplacees du build precedent.
+
+**`docker image prune` est INTERDIT sur cette machine, meme sans `-a`.** La
+commande agit sur la machine entiere, pas sur ce projet. Ce VPS heberge
+evolution-api, crawl4ai, gotenberg et n8n, dont trois services qui ne sont pas
+administres ici. Le risque est modere — sans `-a`, seules partent les images
+sans tag et sans conteneur — mais il porte sur des services tiers, pour un gain
+de quelques centaines de megaoctets sur un disque qui en a **68 Go de libres**.
+Le rapport est mauvais.
+
+A la place, **surveiller** — [VPS], de temps en temps :
+
+```bash
+docker system df
+```
+
+Si la ligne *Images* montre un `RECLAIMABLE` qui monte franchement, nettoyage
+**cible**, image par image, apres avoir regarde ce qu'on supprime :
+
+```bash
+docker images --filter "dangling=true"
+```
+
+puis un `docker rmi` sur les identifiants qu'on a lus, et sur eux seuls.
+
+---
+
+## 5. Point ouvert — deux versions de Node, celle du Mac et celle du conteneur
+
+Ce n'est pas une tache, c'est un ecart connu qu'il faut avoir en tete.
+
+| Ou | Version | Ligne |
+|---|---|---|
+| Mac, developpement | **25.6.1** | impaire, jamais LTS, **fin de vie le 01/06/2026** |
+| Conteneur, production | **24.18.1** | Active LTS jusqu'au 20/10/2026 |
+
+**Consequence : un build local qui passe ne prouve pas que celui du conteneur
+passera.** Ce sont deux runtimes differents, sur deux architectures
+differentes. Le build du 31/07/2026 a reussi sur le Mac en 89 ms ; ca ne dit
+rien de ce que fera la 24.18.1 sur x86. La seule preuve est le build sur le
+VPS.
+
+La ligne 25 ne recoit plus de correctif, pas meme de securite. Ca ne met rien
+en danger ici — elle ne sert qu'a construire et a lancer un serveur en local,
+elle n'est jamais exposee — mais c'est un outil qui ne sera plus repare.
+
+**Aligner le Mac sur Node 24 serait souhaitable**, par exemple avec un
+gestionnaire de versions, ce qui ferait aussi disparaitre l'ecart ci-dessus.
+**A faire un jour creux : c'est hors perimetre de l'etape 0.** Tant que ce
+n'est pas fait, se souvenir que le `npm run build` local est un test de
+plausibilite, pas une validation.
+
+Le champ `engines` de `package.json` couvre volontairement les deux versions,
+parce qu'elles fonctionnent reellement toutes les deux. Il declare une
+compatibilite, pas une identite : l'identite est figee par le `Dockerfile`.
+
+---
+
+## 6. Ce qui n'est pas encore ecrit
+
+- Le bloc a ajouter a `/root/docker-compose.yml` : **livrable 5**. Il portera
+  `build: ./crm-cbdoo`, le contexte etant resolu relativement au repertoire du
+  fichier compose, donc `/root`.
+- Le controle de sante du conteneur : quand `GET /api/sante` existera, au
+  **livrable 6**.
