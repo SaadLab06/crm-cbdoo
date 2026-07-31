@@ -31,10 +31,24 @@ Tout ci-dessous tourne en production et fonctionne. Les Lots 1 et 2 sont livrés
 | Traefik | `root-traefik-1`, ports 80/443, résolveur ACME `mytlschallenge` |
 | Compose | `/root/docker-compose.yml` (contient traefik, n8n, gotenberg) |
 | Secrets | `/root/.env` sur le VPS |
+| Domaine du CRM | `crm.srv1048592.hstgr.cloud` → `72.60.213.19`, même hôte que n8n |
+| Relevés versés au dépôt | `infra/docker-compose.vps.yml`, `infra/crm-postgres-inspect.txt` |
+
+Les deux relevés datent du 31/07/2026. Ce sont des **copies de référence, elles ne se
+déploient pas**. Lis-les avant de proposer quoi que ce soit qui touche à l'infra.
 
 **`crm-postgres` n'est pas dans le compose.** Il a été créé à la main par `docker run`.
 C'est volontaire pour l'instant : ça le met à l'abri de toute manipulation du compose.
 Ne propose pas de l'y rapatrier.
+
+Relevé du conteneur : image `postgres:16`, volume `crm_data`, `--restart unless-stopped`,
+publié sur `127.0.0.1:5432`, **sans `POSTGRES_USER`** — le superutilisateur est donc
+`postgres`, valeur par défaut de l'image, et `crm_app` a été créé ensuite, en SQL.
+
+Il est rattaché à **`bridge` *et* `root_default`** : résidu d'un `docker run` sans
+`--network`. Aucun autre conteneur n'est sur `bridge`, le risque est nul aujourd'hui, la
+correction est reportée à la recréation à froid. **La commande de recréation ne reproduit
+pas ce rattachement et n'invente pas de `POSTGRES_USER`.**
 
 **Le VPS héberge aussi** evolution-api (WhatsApp), crawl4ai et gotenberg, sans rapport
 avec le CRM. Ne les touche pas.
@@ -51,6 +65,12 @@ avec le CRM. Ne les touche pas.
 5. Tu tournes **sur le Mac, dans ce dépôt**. Tu ne te connectes jamais en SSH au VPS.
    Quand une commande doit être passée sur le VPS, tu l'écris et l'humain la colle
    lui-même, en sachant ce qu'elle fait.
+6. **Ne modifie jamais les blocs `traefik` et `n8n` du compose.** Les redémarrer fait
+   perdre des webhooks WooCommerce. Un nouveau service **s'ajoute à côté** : Traefik le
+   détecte par ses labels, sans redémarrage. Les corrections `SSL_EMAIL`, `api.insecure`
+   et `WOO_CK`/`WOO_CS` sont réelles mais **hors périmètre de l'étape 0**.
+7. **Ne réutilise pas `${SUBDOMAIN}` ni `${DOMAIN_NAME}`** du `.env` : elles appartiennent
+   à n8n et valent `n8n.srv1048592.hstgr.cloud`. Le CRM a ses propres variables.
 
 ---
 
@@ -62,13 +82,54 @@ Pas de backend d'un côté et de front de l'autre.
 Conséquences voulues : une seule origine (pas de CORS), une seule route Traefik, un seul
 certificat, une seule chose à redémarrer.
 
-- Node LTS (**fige la version exacte** dans le `Dockerfile` et le `package.json`)
+- Node **Active LTS du moment** — vérifie qu'elle n'est pas passée en maintenance avant
+  de la retenir, puis **fige le tag complet avec le patch** dans le `Dockerfile` et la
+  version dans `engines` du `package.json`
 - **Express** pour l'API
 - **`pg`** en direct, **pas d'ORM**
 - **React + Vite** pour l'appli, build statique servi par Express
 - Dockerfile multi-étapes : build Vite, puis image d'exécution minimale
-- Le service est ajouté à `/root/docker-compose.yml`, réseau `root_default`,
-  labels Traefik, domaine `crm.cbdoo.fr` (DNS administré par l'équipe)
+- **Le conteneur tourne en utilisateur non root**
+- **L'image est construite sur le VPS** (`build:` dans le compose, depuis un clone de ce
+  dépôt). Pas de registre : zéro coût, et surtout le Mac est ARM quand le VPS est x86 —
+  construire sur place supprime la question de l'architecture croisée
+- Le service est **ajouté** à `/root/docker-compose.yml`, réseau `root_default`
+
+### Le routage
+
+Le nom de départ est **`crm.srv1048592.hstgr.cloud`**. `crm.cbdoo.fr` n'existe pas
+encore : le DNS est chez IONOS et l'accès est demandé à un collègue, délai inconnu.
+**On ne l'attend pas.**
+
+**La règle ne porte qu'un seul nom aujourd'hui** — celui qui résout :
+
+    rule=Host(`crm.srv1048592.hstgr.cloud`)
+    # Le jour où crm.cbdoo.fr existera (dig +short doit répondre 72.60.213.19),
+    # remplacer par :
+    # rule=Host(`crm.srv1048592.hstgr.cloud`) || Host(`crm.cbdoo.fr`)
+    # Traefik demandera le second certificat tout seul, sans interruption.
+    # NE JAMAIS mettre dans la règle un nom qui ne résout pas encore.
+
+Pourquoi cette dernière ligne : le résolveur est en **TLS-ALPN-01**, donc Let's Encrypt
+doit joindre le 443 **à l'adresse où le nom résout**. Sur un nom inexistant, la validation
+échoue et Traefik réessaie en boucle — et Let's Encrypt plafonne les validations ratées à
+**5 par heure et par nom**. On passerait le déploiement à chercher pourquoi le certificat
+ne sort pas, dans un journal saturé d'erreurs, pour un nom dont on n'a même pas besoin.
+
+Le jour venu, il n'y a **rien à restructurer** : on ajoute le second `Host()`, Traefik
+demande le certificat de son côté. La bascule est documentée dans `infra/`, **avec la
+vérification `dig` comme prérequis explicite**, pas comme recommandation.
+
+Le routeur écoute sur **`websecure` seul**. Inutile de reprendre le `web,websecure` de
+n8n : la redirection 80 → 443 est déjà globale sur l'entrypoint `web` dans le compose.
+
+Deux contraintes lues dans `infra/docker-compose.vps.yml` :
+
+- `--providers.docker.exposedbydefault=false` → **`traefik.enable=true` est obligatoire**
+  sur le nouveau conteneur, sinon Traefik l'ignore en silence.
+- Le résolveur `mytlschallenge` est en **TLS-ALPN-01** (`acme.tlschallenge=true`), pas en
+  HTTP-01. L'émission se fait sur le 443. n8n détient déjà un certificat valide sur cet
+  hôte : la chaîne ACME fonctionne, le seul prérequis est que le nom résolve.
 
 ### Pourquoi pas autre chose
 
@@ -121,8 +182,21 @@ Fonctions : `identifier_appelant(text)`, `prochain_sms_a_envoyer()`.
 ce qu'on lui accorde explicitement. Toute migration créant un objet doit donc être
 suivie d'un rejeu de `grants.sql`.
 
+**`grants.sql` ne contient aucun mot de passe.** Il crée le rôle `LOGIN` mais sans
+authentifiant : `crm_web` est donc inutilisable tant que l'humain n'a pas posé son mot de
+passe lui-même, par un `ALTER ROLE` documenté dans `infra/`. Un rejeu du fichier ne
+l'écrase pas.
+
 Si une fonction `SECURITY DEFINER` est créée un jour : `EXECUTE` est accordé à `PUBLIC`
 par défaut en PostgreSQL. Il faut `REVOKE ... FROM PUBLIC` puis `GRANT ... TO crm_web`.
+
+**Mais ne touche pas aux deux fonctions existantes.** Ni `identifier_appelant(text)` ni
+`prochain_sms_a_envoyer()` n'est `SECURITY DEFINER`, et **`crm_app` n'a aucun `GRANT
+EXECUTE` explicite** : il ne les appelle que grâce au `PUBLIC` par défaut, les règles
+`ALTER DEFAULT PRIVILEGES` posées pour lui ne couvrant que les tables et les séquences,
+jamais les fonctions. Un `REVOKE ... FROM PUBLIC` sur `prochain_sms_a_envoyer()`
+**couperait le canal SMS en production**. `crm_web` hérite du même `PUBLIC`, mais l'appel
+échoue de lui-même faute d'`UPDATE` sur `sms_sortants` : c'est suffisant, ne durcis rien.
 
 ### Pièges vérifiés dans les données — à respecter
 
@@ -154,7 +228,30 @@ sans validation explicite.**
 **Téléphones stockés en E.164** (`+33642187703`). Le formatage lisible
 (`06 42 18 77 03`) se fait à l'affichage, côté appli, jamais en base.
 
-**`maj_le` n'a aucun trigger.** Toute écriture doit poser `maj_le = now()` elle-même.
+**Les colonnes de normalisation sont écrites par n8n, jamais par l'appli.** C'est
+`libphonenumber-js/max` qui les remplit à la normalisation. **L'appli les lit seulement.**
+
+- `clients.telephone` — E.164 **ou `NULL`**, jamais un numéro approximatif. Un mauvais
+  numéro est une panne silencieuse, un `NULL` est visible. C'est le choix retenu.
+- `clients.telephone_brut` — la valeur reçue de WooCommerce, jamais retouchée.
+- `clients.telephone_type` — `mobile` | `fixe` | `indetermine`.
+- `clients.telephone_motif` — `absent` | `illisible` | `invalide` | `pays_inconnu` |
+  `pays_hors_perimetre:XX`. Reflète la **dernière** tentative de normalisation.
+- `evenements_tasker.numero_brut` / `numero_motif` — même logique, côté téléphone.
+
+Règle d'upsert appliquée par n8n : **le plus récent gagne, mais un `NULL` n'écrase jamais
+un bon numéro.** Ces colonnes sont vides sur toutes les fiches antérieures au 31/07/2026 ;
+elles se rempliront à la prochaine commande de chaque client. L'appli doit donc afficher
+proprement une fiche où elles sont toutes nulles — c'est le cas courant aujourd'hui.
+
+**`maj_le` n'existe que sur `clients` et `commandes`**, et n'a aucun trigger.
+`interactions`, `taches` et `sms_sortants` n'ont pas la colonne. Côté appli, la règle ne
+concerne donc que `clients` : toute écriture y pose `maj_le = now()` elle-même.
+
+**`vue_appels_rattaches.nb_fiches_rattachees` vaut 1, pas 0, pour un appel sans fiche.**
+C'est un `count(*) OVER (PARTITION BY appel_id)` calculé après un `LEFT JOIN` : la ligne
+orpheline se compte elle-même. Ne t'en sers jamais pour détecter un numéro inconnu — teste
+`client_id IS NULL`. *(Étape 1.)*
 
 ### Le canal SMS — trois pièges
 
@@ -164,8 +261,16 @@ chercher la file toutes les 2 minutes. Un SMS part donc avec du retard, par conc
 1. **`uq_sms_numero_motif_jour (numero, motif, date)`** : deux SMS au même numéro le même
    jour avec le même `motif` — le second est avalé en silence. Tout SMS manuel doit
    porter un motif unique, du type `manuel:<horodatage>`.
+   La « journée » de l'index est calculée **en UTC** — `(cree_le AT TIME ZONE 'UTC')::date`
+   — elle bascule donc à 1h ou 2h du matin heure de Paris, pas à minuit. Sans effet tant
+   que rien ne part avant 8h, mais ne dérive jamais un motif d'une date locale.
 2. **Le séparateur est `|`.** Le canal transmet `id|numero|texte` en texte brut à Tasker.
    **Un texte contenant `|` casse l'envoi.** L'API doit le refuser en entrée.
+   *Ne rouvre pas ce point en relisant le schéma :* `prochain_sms_a_envoyer()` renvoie
+   bien **deux** colonnes, `id` et `numero || '|' || texte`, mais c'est **n8n qui
+   assemble l'`id` devant** avant l'envoi. La preuve est côté Tasker, qui découpe la
+   chaîne et lit `%http_data2` pour le numéro et `%http_data3` pour le texte : trois
+   parties. Le format transmis au téléphone est bien `id|numero|texte`.
 3. **`prochain_sms_a_envoyer()` ne sert rien entre 21h et 8h** (heure de Paris), et
    abandonne après 3 tentatives sans renseigner `erreur`. Les deux cas doivent être
    **visibles dans l'appli** : un SMS écrit à 21h qui partira demain matin, et un SMS
@@ -181,8 +286,16 @@ le message en Unicode et abaissent la limite de 160 à 70 caractères.
 
 Tout sous `/api`. Le reste du conteneur sert l'appli compilée.
 
-**Session** — un seul utilisateur, pas de table. Hash argon2 dans `.env`, cookie de
-session signé, `HttpOnly` + `Secure` + `SameSite=Lax`. Ni inscription, ni récupération.
+**Session** — un seul utilisateur, pas de table. **Mot de passe seul, sans identifiant.**
+Hash **argon2id** dans `.env`, produit par un script lancé sur le Mac : le mot de passe en
+clair ne transite jamais par ici. Ni inscription, ni récupération.
+
+Cookie de session **signé et sans état côté serveur**, `HttpOnly` + `Secure` +
+`SameSite=Lax`, **30 jours glissants** — Jay reste connecté à travers les redéploiements,
+ce qui compte pour les étapes 1 à 4. Contrepartie à documenter dans `infra/` : **la seule
+façon de révoquer une session est de changer la clé de signature**, et cette clé doit être
+un **secret aléatoire** dans `.env`, jamais une chaîne choisie à la main.
+
 - `POST /api/login`
 - `POST /api/logout`
 
@@ -210,8 +323,17 @@ session signé, `HttpOnly` + `Secure` + `SameSite=Lax`. Ni inscription, ni récu
 - `GET /api/sms/:id`
 
 **Santé** — `GET /api/sante` : dernier événement Tasker reçu, SMS en attente, SMS bloqués
-à 3 tentatives, dernière commande Woo, **nombre de numéros partagés par plusieurs fiches**
-(zéro aujourd'hui ; le jour où ça passe à 1, il faudra un écran de fusion).
+à 3 tentatives, **dernière commande Woo**, **nombre de numéros partagés par plusieurs
+fiches** (zéro aujourd'hui ; le jour où ça passe à 1, il faudra un écran de fusion).
+
+Deux précisions qui changent ce que l'écran vaut réellement :
+
+- **« Dernière commande Woo » affiche les deux dates** : le dernier `evenements_woo.recu_le`
+  et la dernière `commandes.date_commande`. La première mesure le tuyau, la seconde le
+  métier — c'est la première qui alerte quand le webhook meurt.
+- **Le compteur de numéros partagés exclut `NULL` et la chaîne vide.** `clients.telephone`
+  est nullable et non unique : sans ce filtre, la première fiche sans téléphone crée un
+  faux doublon. Il se calcule sur `clients`, **jamais** sur `vue_appels_rattaches`.
 
 Aujourd'hui, si le téléphone de Jay cesse de parler au serveur, personne ne le voit.
 C'est l'écran le moins spectaculaire et le plus utile.
@@ -234,9 +356,9 @@ jamais remonté.
 
 **Ne travaille que sur l'étape en cours.** Ne prends pas d'avance sur les suivantes.
 
-- **Étape 0 — socle.** Dépôt, `.gitignore`, Dockerfile, service dans le compose, route
-  Traefik, TLS sur `crm.cbdoo.fr`, `db/grants.sql`, login, `GET /api/sante`.
-  Rien de visible pour Jay. **C'est l'étape en cours.**
+- **Étape 0 — socle.** Dépôt local et distant, `.gitignore`, Dockerfile, service dans le
+  compose, route Traefik, TLS sur `crm.srv1048592.hstgr.cloud`, `db/grants.sql`, login,
+  `GET /api/sante`. Rien de visible pour Jay. **C'est l'étape en cours.**
 - **Étape 1 — lecture seule.** Recherche, fiche client, timeline, commandes.
   Aucune écriture : aucun risque d'abîmer des données pendant la prise en main.
 - **Étape 2 — écriture légère.** Note après appel, `note_sav`/`aime`/`evite`, tâches.
@@ -247,18 +369,29 @@ jamais remonté.
 
 ### Périmètre exact de l'étape 0
 
-Livrables, rien de plus :
+Livrables, rien de plus, **dans l'ordre d'exécution** :
 
-1. Squelette du dépôt : `package.json`, `Dockerfile`, `server.js`, config Vite,
+1. Un dépôt distant **GitHub privé**, avec la marche à suivre écrite pas à pas —
+   l'humain n'a jamais poussé sur un distant. **C'est le premier livrable, pas le
+   dernier :** l'image se construit sur le VPS, donc le VPS doit pouvoir cloner. Rien ne
+   se construit avant lui.
+2. Squelette du dépôt : `package.json`, `Dockerfile`, `server.js`, config Vite,
    `index.html`, `.gitignore`, `.env.example`
-2. `db/grants.sql` — création de `crm_web` et ses droits
-3. `infra/crm-postgres.md` — la commande exacte de recréation du conteneur Postgres
+3. `db/grants.sql` — création de `crm_web` et ses droits, **sans mot de passe**
+4. `infra/crm-postgres.md` — la commande exacte de recréation du conteneur Postgres
    (image `postgres:16`, volume `crm_data`, `--network root_default`,
-   `--restart unless-stopped`, publication sur `127.0.0.1:5432`). **Cette commande
-   n'existe nulle part aujourd'hui.**
-4. Le bloc à ajouter à `/root/docker-compose.yml`, en texte, à coller par l'humain
-5. `POST /api/login`, `POST /api/logout`, `GET /api/sante`
-6. Un écran de connexion et une page d'accueil vide
+   `--restart unless-stopped`, publication sur `127.0.0.1:5432`, **aucun
+   `POSTGRES_USER`**). **Cette commande n'existe nulle part aujourd'hui.**
+5. Le bloc à ajouter à `/root/docker-compose.yml`, en texte, à coller par l'humain.
+   **Il ajoute le seul nouveau service** — il ne réécrit ni `traefik`, ni `n8n`, ni la
+   section `volumes`.
+6. `POST /api/login`, `POST /api/logout`, `GET /api/sante`
+7. Un écran de connexion et une page d'accueil vide
+8. `infra/` documente en plus : **où vivent les variables de l'appli** (`DATABASE_URL`,
+   clé de signature de session, hash argon2id), sous quelle forme le compose les lit, la
+   commande `ALTER ROLE` qui pose le mot de passe de `crm_web`, et la bascule vers
+   `crm.cbdoo.fr` — **`dig +short crm.cbdoo.fr` doit répondre `72.60.213.19` avant
+   d'ajouter le nom à la règle**
 
 **Jamais dans le dépôt :** `.env`, mots de passe, jetons, clés API. `.gitignore` dès le
 premier commit.
@@ -271,8 +404,9 @@ Tasker ne fonctionnent pas, la seule sauvegarde possible est écrite.
 
 ## 7. Le prototype
 
-`crm_sav_cbdoo_prototype.jsx` — 1139 lignes, React pur, un seul fichier, sans librairie
-externe, avec des données factices en dur.
+`reference/crm_sav_cbdoo_prototype.jsx` — 1139 lignes, React pur, un seul fichier, sans
+librairie externe, avec des données factices en dur. Il est versé au dépôt, **branché à
+rien**. En étape 0 il ne sert qu'à une chose : la palette de l'écran de connexion.
 
 **C'est une référence visuelle, pas une base fonctionnelle.** Les composants (palette,
 Badge, Card, tableaux, navigation) sont réutilisables. Mais il n'implémente aucun des
