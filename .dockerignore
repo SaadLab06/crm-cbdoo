@@ -20,9 +20,12 @@ dist
 .env.*
 !.env.example
 
-# Documentation et SQL : joues a la main, jamais par le conteneur.
+# Documentation, SQL et outils : joues a la main sur le Mac, jamais par le
+# conteneur. outils/ contient le generateur d'empreinte argon2id, qui n'a
+# aucune raison d'exister dans une image exposee sur Internet.
 db
 infra
+outils
 reference
 CLAUDE.md
 README.md

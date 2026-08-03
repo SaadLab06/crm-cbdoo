@@ -2,9 +2,8 @@
 // CRM SAV CBDOO — serveur unique : API JSON + appli React compilee
 // =====================================================================
 //
-// Livrable 2, etape 0. Ce fichier DEMARRE, SERT LE BUILD STATIQUE et SE
-// CONNECTE A LA BASE. Rien d'autre. Aucune route metier : login, logout et
-// /api/sante arrivent au livrable 6.
+// Livrable 6, etape 0. Trois routes : login, logout, sante. Rien d'autre.
+// La recherche, la fiche client et la timeline sont l'etape 1.
 //
 // Une seule origine, donc pas de CORS, une seule route Traefik, un seul
 // certificat, une seule chose a redemarrer.
@@ -18,35 +17,75 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
+import cookieSession from 'cookie-session';
+import { verify as verifierArgon2 } from '@node-rs/argon2';
 import pg from 'pg';
 
 const RACINE = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(RACINE, 'dist');
 
+// Pose par le Dockerfile (ENV NODE_ENV=production). Absent en developpement
+// sur le Mac. Ne sert qu'a un seul endroit : le drapeau Secure du cookie.
+const EN_PRODUCTION = process.env.NODE_ENV === 'production';
+
 
 // ---------------------------------------------------------------------
 // 1. Configuration — on refuse de demarrer mal configure.
 //
-//    Compose passe les variables une par une (voir le bloc du livrable 5).
-//    Si CRM_DATABASE_URL manque de /root/.env, Compose substitue une CHAINE
-//    VIDE et se contente d'un avertissement dans sa sortie. Sans le controle
-//    ci-dessous, l'appli demarrerait et ne se connecterait a rien — panne
-//    silencieuse au premier ecran, deux jours plus tard.
+//    Compose passe les variables une par une (bloc du livrable 5). Si l'une
+//    manque de /root/.env, Compose substitue une CHAINE VIDE et se contente
+//    d'un avertissement dans sa sortie. Sans les controles ci-dessous, l'appli
+//    demarrerait et la panne n'apparaitrait qu'a la premiere connexion de Jay.
 //
 //    Le prefixe CRM_ n'est pas decoratif : /root/.env est partage avec n8n.
-//    Un DATABASE_URL nu y serait une collision qui attend son heure.
 // ---------------------------------------------------------------------
 const URL_BASE = process.env.CRM_DATABASE_URL;
+const SECRET_SESSION = process.env.CRM_SESSION_SECRET;
+const EMPREINTE = process.env.CRM_PASSWORD_HASH;
 const PORT = Number(process.env.CRM_PORT ?? 3000);
 
+const LONGUEUR_SECRET_MINIMALE = 32;
+
+function refuser(message) {
+    console.error(`[config] ${message}`);
+    process.exit(1);
+}
+
 if (!URL_BASE) {
-    console.error(
-        "[config] CRM_DATABASE_URL est absente ou vide.\n" +
+    refuser(
+        "CRM_DATABASE_URL est absente ou vide.\n" +
         "         Verifier la variable dans /root/.env sur le VPS, puis le bloc\n" +
         "         environment: du service dans /root/docker-compose.yml.\n" +
         "         Procedure : infra/crm-web-role.md"
     );
-    process.exit(1);
+}
+
+if (!SECRET_SESSION || SECRET_SESSION.length < LONGUEUR_SECRET_MINIMALE) {
+    refuser(
+        `CRM_SESSION_SECRET est absente, vide, ou plus courte que ${LONGUEUR_SECRET_MINIMALE} caracteres.\n` +
+        "         C'est la cle qui signe les cookies de session : elle doit etre un\n" +
+        "         secret ALEATOIRE, jamais une chaine choisie a la main.\n" +
+        "         La produire avec : openssl rand -hex 32\n" +
+        "         Procedure : infra/crm-session.md"
+    );
+}
+
+// L'empreinte argon2id commence toujours par $argon2id$. Ce controle attrape
+// les deux erreurs reelles : avoir colle le mot de passe en clair au lieu de
+// l'empreinte, et avoir laisse Docker Compose manger les $ de l'empreinte lors
+// de la substitution de variables du fichier .env.
+if (!EMPREINTE || !EMPREINTE.startsWith('$argon2id$')) {
+    refuser(
+        "CRM_PASSWORD_HASH est absente, ou ne ressemble pas a une empreinte argon2id.\n" +
+        "         Une empreinte valide commence par $argon2id$ — ce n'est pas le cas ici.\n" +
+        "         Deux causes probables :\n" +
+        "           1. le mot de passe en clair a ete colle a la place de l'empreinte ;\n" +
+        "           2. les $ de l'empreinte ont ete manges par la substitution de\n" +
+        "              variables de Docker Compose : la valeur doit etre entre\n" +
+        "              APOSTROPHES SIMPLES dans /root/.env.\n" +
+        "         Regenerer avec : node outils/generer-hash-argon2.js\n" +
+        "         Procedure : infra/crm-session.md"
+    );
 }
 
 
@@ -81,12 +120,11 @@ pool.on('error', (err) => {
 });
 
 // ---------------------------------------------------------------------
-// REGLE DE CODE NON NEGOCIABLE, pour tout ce qui sera ajoute ici :
-// toutes les requetes SQL sont parametrees — pool.query('... WHERE id = $1',
-// [id]). JAMAIS de concatenation de chaines, JAMAIS de template literal
-// contenant une valeur. Les workflows n8n concatenent avec une fonction
-// d'echappement maison ; c'est audite et sain la-bas, mais n8n ne recoit pas
-// de saisie de formulaire. Cette appli, si.
+// REGLE DE CODE NON NEGOCIABLE : toutes les requetes SQL sont parametrees —
+// pool.query('... WHERE id = $1', [id]). JAMAIS de concatenation de chaines,
+// JAMAIS de template literal contenant une valeur. Les workflows n8n
+// concatenent avec une fonction d'echappement maison ; c'est audite et sain
+// la-bas, mais n8n ne recoit pas de saisie de formulaire. Cette appli, si.
 // ---------------------------------------------------------------------
 
 
@@ -95,31 +133,249 @@ pool.on('error', (err) => {
 // ---------------------------------------------------------------------
 const app = express();
 
-// Traefik est le seul a parler a ce conteneur. On lui fait confiance pour
-// X-Forwarded-* : sans ca, req.protocol vaudrait 'http' derriere le
-// terminateur TLS, ce qui faussera le cookie Secure au livrable 6.
+// INDISPENSABLE AU COOKIE SECURE, et pas seulement confortable.
+//
+// Traefik termine le TLS et parle a ce conteneur en HTTP clair. Le paquet
+// `cookies`, utilise par cookie-session, decide s'il accepte de poser un
+// cookie Secure ainsi :
+//     var secure = this.secure === undefined
+//         ? req.protocol === 'https' || isRequestEncrypted(req)
+//         : Boolean(this.secure)
+// `isRequestEncrypted` lit la socket brute, qui n'est PAS chiffree ici. Reste
+// donc `req.protocol`, le getter d'Express, qui ne vaut 'https' que si
+// trust proxy est pose — il lit alors l'en-tete X-Forwarded-Proto envoye par
+// Traefik. Sans cette ligne, poser le cookie leverait
+// « Cannot send secure cookie over unencrypted connection ».
+//
+// La valeur 1 signifie « un seul intermediaire de confiance » : Traefik, qui
+// est le seul a joindre ce conteneur — aucun port n'est publie sur l'hote.
 app.set('trust proxy', 1);
 
 // On n'annonce pas le moteur applicatif dans les en-tetes.
 app.disable('x-powered-by');
 
-// Le build Vite. immutable : les noms de fichiers produits par Vite
-// contiennent une empreinte, ils ne changent jamais a contenu egal.
+// --- Session ---------------------------------------------------------
+//
+// Sans etat cote serveur : tout tient dans un cookie signe. Jay reste donc
+// connecte a travers les redeploiements, ce qui compte pour les etapes 1 a 4
+// ou l'on redeploiera souvent.
+//
+// CONTREPARTIE, documentee dans infra/crm-session.md : la seule facon de
+// revoquer une session est de CHANGER CRM_SESSION_SECRET. Il n'y a pas de
+// table a vider, pas de session a tuer.
+//
+// `keys` est un tableau pour permettre la rotation : la premiere cle signe,
+// les suivantes restent acceptees en verification. On n'en utilise qu'une.
+app.use(cookieSession({
+    name: 'crm_session',
+    keys: [SECRET_SESSION],
+    maxAge: 30 * 24 * 60 * 60 * 1000, // 30 jours
+    httpOnly: true,                    // inaccessible au JavaScript de la page
+    sameSite: 'lax',                   // pas envoye depuis un autre site
+    secure: EN_PRODUCTION,             // exige HTTPS — voir ci-dessous
+    path: '/',
+}));
+
+// Pourquoi `secure` est conditionnel, alors que tout le reste est fixe : en
+// developpement sur le Mac, on sert en http://localhost. Un cookie Secure y
+// serait non seulement refuse par le navigateur, mais le paquet `cookies`
+// LEVERAIT une exception avant meme de l'envoyer. C'est le seul point du
+// fichier ou le comportement differe entre les deux environnements, et le
+// Dockerfile garantit NODE_ENV=production en production.
+
+// Renouvellement glissant. cookie-session ne renvoie le cookie que si la
+// session a change ; sans cette ligne, les 30 jours seraient fermes et non
+// glissants. On ne touche la session qu'une fois par jour au plus, pour
+// eviter un en-tete Set-Cookie sur chaque reponse.
+const UN_JOUR = 24 * 60 * 60 * 1000;
+app.use((req, _res, next) => {
+    if (req.session?.ouvert && Date.now() - (req.session.vu ?? 0) > UN_JOUR) {
+        req.session.vu = Date.now();
+    }
+    next();
+});
+
+/** Barriere d'authentification. Repond en JSON, jamais en HTML. */
+function exigerSession(req, res, next) {
+    if (req.session?.ouvert === true) return next();
+    res.status(401).json({ erreur: 'session requise' });
+}
+
+// --- Fichiers statiques ----------------------------------------------
+//
+// Place AVANT les routes /api : ce sont deux espaces d'URL disjoints, et les
+// fichiers du build ne doivent pas traverser la barriere de session.
+// immutable : les noms produits par Vite portent une empreinte, ils ne
+// changent jamais a contenu egal.
 app.use(express.static(DIST, {
     index: false,
     maxAge: '1y',
     immutable: true,
 }));
 
-// Tout /api inconnu repond en JSON, jamais en HTML. Cette route existe des
-// maintenant pour qu'un appel a une route pas encore ecrite echoue de facon
-// lisible, au lieu de recevoir la page d'accueil avec un code 200 — une
+
+// ---------------------------------------------------------------------
+// 4. Les trois routes.
+// ---------------------------------------------------------------------
+
+/**
+ * POST /api/login — { "motDePasse": "..." }
+ *
+ * Un seul utilisateur, pas d'identifiant, pas de table. On compare le mot de
+ * passe recu a l'empreinte argon2id lue dans l'environnement.
+ *
+ * CETTE ROUTE NE TOUCHE PAS A LA BASE. C'est deliberé et ca a une consequence
+ * utile : on peut se connecter — et donc consulter /api/sante — meme quand
+ * PostgreSQL est injoignable. C'est exactement le moment ou l'on en a besoin.
+ */
+app.post('/api/login', express.json({ limit: '1kb' }), async (req, res) => {
+    const motDePasse = req.body?.motDePasse;
+
+    if (typeof motDePasse !== 'string' || motDePasse.length === 0) {
+        return res.status(400).json({ erreur: 'mot de passe manquant' });
+    }
+
+    let valide = false;
+    try {
+        valide = await verifierArgon2(EMPREINTE, motDePasse);
+    } catch (err) {
+        // Une empreinte illisible arrive ici. Le controle de demarrage aurait
+        // du l'attraper ; si on y est quand meme, c'est une panne de
+        // configuration, pas un mauvais mot de passe. On le distingue dans le
+        // journal, mais pas dans la reponse.
+        console.error('[login] verification impossible :', err.message);
+        valide = false;
+    }
+
+    if (!valide) {
+        console.warn('[login] tentative refusee');
+        return res.status(401).json({ erreur: 'mot de passe incorrect' });
+    }
+
+    req.session.ouvert = true;
+    req.session.vu = Date.now();
+    console.log('[login] session ouverte');
+    res.json({ ok: true });
+});
+
+/**
+ * POST /api/logout — ferme la session du navigateur courant.
+ *
+ * Mettre req.session a null demande a cookie-session d'effacer le cookie.
+ * Le cookie deja emis n'est pas invalide pour autant : quiconque en aurait
+ * une copie pourrait encore s'en servir jusqu'a son expiration. La seule
+ * revocation reelle reste la rotation de CRM_SESSION_SECRET.
+ */
+app.post('/api/logout', (req, res) => {
+    req.session = null;
+    res.json({ ok: true });
+});
+
+/**
+ * GET /api/sante — l'ecran le moins spectaculaire et le plus utile.
+ *
+ * DERRIERE LA SESSION, decide au livrable 6 : /api/login ne touchant pas a la
+ * base, l'authentification reste disponible meme base a terre. Exiger la
+ * session ne coute donc rien dans le seul cas ou l'on pourrait vouloir un
+ * acces anonyme, et evite d'exposer publiquement l'activite telephonique de
+ * Jay et le volume de commandes.
+ *
+ * Une seule requete, sans le moindre parametre : aucune saisie utilisateur
+ * n'entre ici. La regle des requetes parametrees n'a rien a mordre, et c'est
+ * volontaire — cette route ne prend aucune entree.
+ */
+app.get('/api/sante', exigerSession, async (req, res) => {
+    const reponse = {
+        horodatage: new Date().toISOString(),
+        base_joignable: true,
+    };
+
+    try {
+        const { rows } = await pool.query(`
+            SELECT
+                (SELECT max(recu_le) FROM evenements_tasker)
+                    AS tasker_dernier_evenement,
+
+                -- « En attente » au sens de prochain_sms_a_envoyer() :
+                -- non envoye et moins de 3 tentatives.
+                (SELECT count(*)::int FROM sms_sortants
+                  WHERE envoye_le IS NULL AND tentatives < 3)
+                    AS sms_en_attente,
+
+                -- Morts au bout de 3 essais. La fonction ne renseigne jamais
+                -- erreur : sans cet ecran, ils sont invisibles.
+                (SELECT count(*)::int FROM sms_sortants
+                  WHERE envoye_le IS NULL AND tentatives >= 3)
+                    AS sms_bloques,
+
+                -- Le tuyau : c'est celui-ci qui alerte quand le webhook meurt.
+                (SELECT max(recu_le) FROM evenements_woo)
+                    AS woo_dernier_evenement,
+
+                -- Le metier.
+                (SELECT max(date_commande) FROM commandes)
+                    AS woo_derniere_commande,
+
+                -- clients.telephone est nullable et non unique : sans le
+                -- filtre, la premiere fiche sans telephone creerait un faux
+                -- doublon. Calcule sur clients, jamais sur
+                -- vue_appels_rattaches, dont le compteur vaut 1 et non 0 pour
+                -- un appel sans fiche.
+                (SELECT count(*)::int FROM (
+                    SELECT 1 FROM clients
+                     WHERE telephone IS NOT NULL AND btrim(telephone) <> ''
+                     GROUP BY telephone
+                    HAVING count(*) > 1
+                 ) AS doublons)
+                    AS numeros_partages,
+
+                -- prochain_sms_a_envoyer() ne sert rien hors 8h-20h59, heure
+                -- de Paris. Sans ce drapeau, « 12 SMS en attente » est
+                -- alarmant a 22h et parfaitement normal.
+                (EXTRACT(HOUR FROM now() AT TIME ZONE 'Europe/Paris') BETWEEN 8 AND 20)
+                    AS fenetre_sms_ouverte
+        `);
+
+        const l = rows[0];
+        reponse.tasker = { dernier_evenement: l.tasker_dernier_evenement };
+        reponse.sms = {
+            en_attente: l.sms_en_attente,
+            bloques: l.sms_bloques,
+            fenetre_ouverte: l.fenetre_sms_ouverte,
+        };
+        reponse.woo = {
+            dernier_evenement: l.woo_dernier_evenement,
+            derniere_commande: l.woo_derniere_commande,
+        };
+        reponse.doublons = { numeros_partages: l.numeros_partages };
+    } catch (err) {
+        // On repond 200 avec base_joignable a false plutot qu'un 503.
+        // L'ecran de sante doit AFFICHER la panne, pas echouer avec elle :
+        // un 503 obligerait le front a traiter ce cas comme une erreur reseau,
+        // alors que c'est justement l'information demandee.
+        // Si une surveillance externe est ajoutee un jour, elle doit se fier a
+        // ce drapeau, pas au code HTTP.
+        console.error('[sante] base injoignable :', err.message);
+        reponse.base_joignable = false;
+        reponse.erreur_base = err.message;
+    }
+
+    res.json(reponse);
+});
+
+
+// ---------------------------------------------------------------------
+// 5. Replis.
+// ---------------------------------------------------------------------
+
+// Tout /api inconnu repond en JSON, jamais en HTML — sinon un appel a une
+// route pas encore ecrite recevrait la page d'accueil avec un code 200, une
 // erreur qui coute une demi-heure a comprendre cote navigateur.
 app.use('/api', (req, res) => {
     res.status(404).json({ erreur: 'route inconnue', chemin: req.originalUrl });
 });
 
-// Repli : toute autre URL rend index.html, pour que la navigation cote React
+// Toute autre URL rend index.html, pour que la navigation cote React
 // fonctionne au rechargement de page.
 //
 // Ecrit en middleware et NON en app.get('*') : Express 5 s'appuie sur
@@ -131,10 +387,11 @@ app.use((req, res) => {
 
 
 // ---------------------------------------------------------------------
-// 4. Demarrage.
+// 6. Demarrage.
 // ---------------------------------------------------------------------
 const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[demarrage] a l'ecoute sur le port ${PORT}`);
+    console.log(`[demarrage] cookie de session : Secure=${EN_PRODUCTION}, SameSite=Lax, HttpOnly, 30 jours glissants`);
     verifierBase();
 });
 
@@ -148,8 +405,7 @@ const server = app.listen(PORT, '0.0.0.0', () => {
 // un conteneur qui redemarre en boucle le signale clairement. Une base
 // injoignable est le plus souvent transitoire — crm-postgres qui redemarre.
 // Si l'appli s'arretait, elle entrerait en boucle de redemarrage juste au
-// moment ou on a besoin qu'elle serve l'ecran de sante pour dire ce qui ne
-// va pas. Elle reste donc debout et le journalise.
+// moment ou on a besoin qu'elle serve /api/sante pour dire ce qui ne va pas.
 async function verifierBase() {
     try {
         const { rows } = await pool.query(
@@ -175,7 +431,7 @@ async function verifierBase() {
 
 
 // ---------------------------------------------------------------------
-// 5. Arret propre — indispensable, pas decoratif.
+// 7. Arret propre — indispensable, pas decoratif.
 //
 //    Sans pool.end(), les 5 connexions de l'ancien processus ne sont pas
 //    liberees au moment ou le nouveau conteneur en ouvre 5 : 5 + 5 = 10,
@@ -186,8 +442,7 @@ async function verifierBase() {
 //
 //    Docker envoie SIGTERM, puis attend son delai de grace — 10 secondes par
 //    defaut — avant SIGKILL. Le garde-fou ci-dessous est regle a 8 secondes
-//    pour sortir DANS cette fenetre : au-dela, Docker tuerait le processus et
-//    on perdrait justement la fermeture propre qu'on cherche a garantir.
+//    pour sortir DANS cette fenetre.
 //
 //    L'ordre compte : on ferme d'abord le serveur HTTP — plus de nouvelles
 //    requetes, les requetes en cours vont au bout — et seulement ensuite le
