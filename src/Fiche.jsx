@@ -381,7 +381,19 @@ function Vigilance({
                         <div key={t.id} style={styles.tache}>
                             <span style={{ ...styles.tacheTexte, color: C.soft }}>
                                 {t.type}{t.detail && <> — {t.detail}</>}
-                                {t.fait_le && <span style={styles.tacheDate}> · le {dateCourte(t.fait_le)}</span>}
+                                {/* HEURE ET PAS SEULEMENT DATE, contrairement aux
+                                    promesses en cours juste au-dessus. Sur une
+                                    promesse, la date est une ANCIENNETE — savoir
+                                    qu'elle traine depuis le 30/07 suffit. Ici,
+                                    c'est une action qu'on vient de faire, et
+                                    deux taches closes a quelques secondes
+                                    d'intervalle seraient indistinguables sans
+                                    l'heure : on ne saurait plus laquelle rouvrir
+                                    apres un clic sur la mauvaise ligne.
+                                    Source : fait_le, pose par le serveur a la
+                                    cloture — jamais la date du jour, qui serait
+                                    fausse pour une tache close hier soir. */}
+                                {t.fait_le && <span style={styles.tacheDate}> · le {dateHeure(t.fait_le)}</span>}
                             </span>
                             {/* Rouvrir est indispensable : sans DELETE ni
                                 reouverture, un clic sur la mauvaise ligne
