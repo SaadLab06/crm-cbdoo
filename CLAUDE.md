@@ -71,6 +71,16 @@ avec le CRM. Ne les touche pas.
    et `WOO_CK`/`WOO_CS` sont réelles mais **hors périmètre de l'étape 0**.
 7. **Ne réutilise pas `${SUBDOMAIN}` ni `${DOMAIN_NAME}`** du `.env` : elles appartiennent
    à n8n et valent `n8n.srv1048592.hstgr.cloud`. Le CRM a ses propres variables.
+8. **Ne laisse jamais un `umask` restrictif actif au-delà de la commande qui en a besoin.**
+   Enferme-le dans un sous-shell, entre parenthèses :
+
+       (umask 077; printf 'CLE=valeur\n' > /root/crm.env)
+
+   Le `umask` meurt avec le sous-shell et la session retrouve le sien. Laissé actif, il
+   s'applique à **tout ce que la session écrit ensuite** — `git pull` compris, qui produit
+   alors des fichiers que le conteneur ne peut pas lire, et un `EACCES` au démarrage qui
+   ne mentionne ni git ni le `umask`. C'est arrivé le 01/08/2026 : le détail complet est
+   dans `infra/build-et-deploiement.md`, section 2 bis.
 
 ---
 

@@ -58,15 +58,46 @@ WORKDIR /app
 # Node a l'execution. La convention habituelle les mettrait en dependencies ;
 # ici la definition retenue est stricte — « dependencies = ce dont le
 # processus Node a besoin pour tourner ».
-COPY package.json package-lock.json ./
+# --chmod=644 N'EST PAS DECORATIF, il repare une panne reelle du 01/08/2026.
+#
+# COPY, sans drapeau, PRESERVE les bits de permission du disque source. Or git
+# ecrit les fichiers d'un `git pull` avec le umask de la session qui le lance :
+# un `umask 077` encore actif dans le shell a produit un server.js en 600
+# root:root sur le VPS, et COPY l'a fidelement recopie tel quel. Le conteneur
+# tourne en `node` (uid 1000), qui ne pouvait donc pas lire son propre point
+# d'entree. EACCES au demarrage, sans un mot sur git ni sur le umask.
+#
+# --chmod ECRASE les bits de la source : l'image ne depend plus des
+# permissions du disque qui l'a construite. C'est ce drapeau qui fait le
+# travail. --chown=node:node est defensif : il suffirait a lui seul ici — node
+# deviendrait proprietaire, et 600 accorde rw au proprietaire — mais il ne
+# corrigerait rien si la source etait en 000, et il cesserait de proteger le
+# jour ou USER changerait. On garde les deux, en sachant lequel porte quoi.
+#
+# package.json DOIT etre lisible a l'execution, pas seulement server.js : Node
+# le lit pour resoudre "type": "module" et decider comment charger le .js.
+# Illisible, `import` echouerait avec une erreur qui parle de modules, pas de
+# permissions.
+#
+# --chmod exige BuildKit, actif par defaut avec Compose v2. Si un jour le
+# build echoue sur « Unknown flag: chmod », remplacer par --chown seul plus un
+# `RUN chmod 644 package.json package-lock.json server.js`, qui marche partout.
+COPY --chown=node:node --chmod=644 package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
-COPY server.js ./
-COPY --from=build /app/dist ./dist
+COPY --chown=node:node --chmod=644 server.js ./
+
+# PAS de --chmod ici, et c'est deliberé : --chmod s'applique aussi aux
+# REPERTOIRES, et un repertoire en 644 perd son bit d'execution, donc ne peut
+# plus etre traverse. dist/ deviendrait illisible pour une autre raison.
+# Ce n'est de toute facon pas necessaire : ces fichiers sont produits par
+# l'etage de build A L'INTERIEUR de l'image, avec le umask de l'image, jamais
+# avec celui du disque du VPS. Ils sortent deja en 644 et 755.
+COPY --from=build --chown=node:node /app/dist ./dist
 
 # UTILISATEUR NON ROOT. L'image node fournit deja l'utilisateur « node »
-# (uid 1000). Les fichiers copies appartiennent a root et restent lisibles :
-# l'appli ne fait que les lire, elle n'ecrit jamais dans son image.
+# (uid 1000). L'appli ne fait que lire ces fichiers, elle n'ecrit jamais dans
+# son image.
 USER node
 
 # Documentaire : Traefik joint le conteneur par le reseau root_default, aucun

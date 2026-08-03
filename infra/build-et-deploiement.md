@@ -182,6 +182,81 @@ refait, en quelques dizaines de secondes.
 
 ---
 
+## 2 bis. Le umask de la session contamine l'image — panne du 01/08/2026
+
+**Panne reelle, diagnostiquee, corrigee. Elle se reproduira si le Dockerfile
+est simplifie un jour.**
+
+### Ce qui s'est passe
+
+Un `umask 077` avait ete pose dans la session SSH pour creer un fichier de
+secrets. Il etait toujours actif au `git pull` suivant.
+
+**Git ecrit les fichiers qu'il extrait en appliquant le umask de la session
+qui le lance.** Le pull a donc produit un `server.js` et un `package.json` en
+`-rw------- root:root` sur le disque du VPS. `COPY`, sans drapeau, **preserve
+les bits de permission de la source** : l'image a recu les memes 600. Le
+conteneur tourne en `node` (uid 1000), qui ne pouvait donc pas lire son propre
+point d'entree.
+
+Trois raisons pour lesquelles c'est difficile a trouver :
+
+1. **L'erreur ne nomme ni git ni le umask.** C'est un `EACCES` au demarrage.
+2. **Reposer `umask 022` ensuite ne repare rien.** Le umask s'applique a la
+   creation ; les fichiers existaient deja avec leurs mauvais bits.
+3. **Le cache de build masque la correction.** Tant que la couche `COPY` n'est
+   pas invalidee, un rebuild reutilise la couche fautive.
+
+### Le controle, en cas de doute
+
+```
+docker run --rm --entrypoint sh root-crm -c 'ls -la /app'
+```
+
+`server.js` doit etre lisible par tous — `-rw-r--r--`.
+
+**La lecture qui tranche : comparer `server.js` a `dist/`.**
+
+| Observation | Diagnostic |
+|---|---|
+| `dist/` en 644 **et** `server.js` en 644 | tout va bien |
+| `dist/` en 644 mais `server.js` en 600 | **le probleme vient du DISQUE SOURCE, pas du build** |
+| tout en 600 | le umask de l'image elle-meme, cas different et improbable |
+
+Le raisonnement tient a l'origine des fichiers : `dist/` est **produit dans
+l'etage de build**, donc avec le umask de l'image. `server.js` est **copie du
+disque du VPS**. Si les deux divergent, le disque est en cause — pas Docker.
+
+### La correction, cote Dockerfile
+
+`COPY --chown=node:node --chmod=644` sur les copies de fichiers de l'etage
+d'execution. **C'est `--chmod` qui fait le travail** : il ecrase les bits de
+la source, donc l'image ne depend plus des permissions du disque qui l'a
+construite. `--chown` seul suffirait dans ce cas precis — `node` deviendrait
+proprietaire et 600 accorde `rw` au proprietaire — mais il ne corrigerait rien
+si la source etait en 000, et cesserait de proteger le jour ou `USER`
+changerait.
+
+**Pas de `--chmod` sur la copie de `dist/`** : le drapeau s'applique aussi aux
+repertoires, et un repertoire en 644 perd son bit d'execution, donc ne peut
+plus etre traverse. On remplacerait une panne par une autre.
+
+### La cause premiere, cote habitudes
+
+Voir la regle absolue 8 de `CLAUDE.md` : **ne jamais laisser un umask
+restrictif actif au-dela de la commande qui en a besoin.**
+
+```
+(umask 077; printf 'CLE=valeur\n' > /root/crm.env)
+```
+
+Les parentheses ouvrent un sous-shell : le umask meurt avec lui, et la session
+retrouve le sien. Sans elles, il reste actif jusqu'a la deconnexion et
+contamine tout ce que la session ecrit ensuite — a commencer par le prochain
+`git pull`.
+
+---
+
 ## 3. La sequence de deploiement
 
 **[VPS]**, depuis `/root` :
