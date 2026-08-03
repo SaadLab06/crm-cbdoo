@@ -102,8 +102,20 @@ function LigneClient({ client, surOuvrir }) {
     const motif = !client.telephone ? motifTelephone(client.telephone_motif) : null;
 
     return (
-        <Carte style={styles.ligne} onClick={surOuvrir} role="button" tabIndex={0}
-            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') surOuvrir(); }}>
+        <Carte
+            style={styles.ligne}
+            onClick={surOuvrir}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                    // Sans preventDefault, la barre d'espace fait defiler la
+                    // page en plus d'ouvrir la fiche.
+                    e.preventDefault();
+                    surOuvrir();
+                }
+            }}
+        >
             <div style={styles.ligneHaut}>
                 <span style={styles.nom}>{client.nom}</span>
                 {client.trouve_par_commande && (

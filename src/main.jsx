@@ -14,6 +14,17 @@ const style = document.createElement('style');
 style.textContent = `
     * { box-sizing: border-box; }
     body { margin: 0; }
+
+    /* Contour de focus visible. Un tabIndex={0} sans repere visuel est une
+       fausse accessibilite : l'element se atteint au clavier mais rien ne dit
+       ou l'on est. :focus-visible ne se declenche qu'au clavier, le clic a la
+       souris ne dessine donc aucun contour. */
+    button:focus-visible,
+    input:focus-visible,
+    [role="button"]:focus-visible {
+        outline: 2px solid #1F5C3D;
+        outline-offset: 2px;
+    }
 `;
 document.head.appendChild(style);
 

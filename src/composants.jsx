@@ -4,33 +4,70 @@
 // visuelle est reutilisable, son modele de donnees ne l'est pas. Il imbrique
 // les commandes dans le client et stocke des telephones au format national :
 // les deux sont faux. LA BASE FAIT FOI.
+//
+// =====================================================================
+// REGLE DE CE FICHIER, SANS EXCEPTION :
+// TOUT COMPOSANT TRANSMET `...reste` A SON ELEMENT RACINE.
+//
+// Un composant qui ne destructure que ses propres props JETTE toutes les
+// autres, EN SILENCE. React n'y voit pas une faute — ignorer une prop est un
+// choix legitime — donc rien n'avertit :
+//
+//   - aucune erreur dans la console du navigateur,
+//   - aucune ligne dans l'onglet Network,
+//   - rien dans les journaux du conteneur.
+//
+// Le symptome, tel qu'il se presente : « LA CARTE A L'AIR CLIQUABLE ET NE
+// FAIT RIEN ». Elle a l'air cliquable parce que `style` fait partie des props
+// acceptees, donc le `cursor: pointer` passe ; elle ne fait rien parce que
+// `onClick` a ete jete au passage. L'interface promet un clic qu'elle ne peut
+// pas tenir, et on cherche le bug partout sauf ici.
+//
+// C'est arrive le 03/08/2026 sur le clic vers la fiche client : plusieurs
+// heures de recherche cote serveur pour une accolade manquante cote
+// composant. Un defaut qui ne produit AUCUNE erreur est le plus cher a
+// retrouver.
+//
+// En pratique : `({ children, maProp, ...reste })` puis `{...reste}` sur la
+// racine. Les props propres au composant sont consommees par la
+// destructuration, elles ne partent donc jamais polluer le DOM.
+// =====================================================================
 
 import { C, font } from './palette.js';
 import { tons } from './format.js';
 
-export const Badge = ({ children, ton = 'sage' }) => {
+export const Badge = ({ children, ton = 'sage', ...reste }) => {
     const t = tons[ton] ?? tons.ink;
     return (
-        <span style={{
-            background: t.bg, color: t.fg, border: `1px solid ${t.bd}`,
-            borderRadius: 999, padding: '2px 10px', fontSize: 12,
-            fontWeight: 600, whiteSpace: 'nowrap',
-        }}>{children}</span>
+        <span
+            style={{
+                background: t.bg, color: t.fg, border: `1px solid ${t.bd}`,
+                borderRadius: 999, padding: '2px 10px', fontSize: 12,
+                fontWeight: 600, whiteSpace: 'nowrap',
+            }}
+            {...reste}
+        >{children}</span>
     );
 };
 
-export const Carte = ({ children, style }) => (
-    <div style={{
-        background: C.card, border: `1px solid ${C.line}`,
-        borderRadius: 12, ...style,
-    }}>{children}</div>
+export const Carte = ({ children, style, ...reste }) => (
+    <div
+        style={{
+            background: C.card, border: `1px solid ${C.line}`,
+            borderRadius: 12, ...style,
+        }}
+        {...reste}
+    >{children}</div>
 );
 
-export const TitreSection = ({ titre, droite }) => (
-    <div style={{
-        display: 'flex', alignItems: 'baseline', justifyContent: 'space-between',
-        gap: 12, margin: '0 0 14px', flexWrap: 'wrap',
-    }}>
+export const TitreSection = ({ titre, droite, ...reste }) => (
+    <div
+        style={{
+            display: 'flex', alignItems: 'baseline', justifyContent: 'space-between',
+            gap: 12, margin: '0 0 14px', flexWrap: 'wrap',
+        }}
+        {...reste}
+    >
         <h2 style={{
             margin: 0, fontSize: 19, fontWeight: 700,
             letterSpacing: '-0.01em', color: C.ink,
@@ -41,19 +78,25 @@ export const TitreSection = ({ titre, droite }) => (
     </div>
 );
 
-export const Th = ({ children, l }) => (
-    <th style={{
-        textAlign: 'left', fontSize: 11.5, textTransform: 'uppercase',
-        letterSpacing: '0.06em', color: C.soft, fontWeight: 700,
-        padding: '10px 14px', borderBottom: `1px solid ${C.line}`, width: l,
-    }}>{children}</th>
+export const Th = ({ children, l, ...reste }) => (
+    <th
+        style={{
+            textAlign: 'left', fontSize: 11.5, textTransform: 'uppercase',
+            letterSpacing: '0.06em', color: C.soft, fontWeight: 700,
+            padding: '10px 14px', borderBottom: `1px solid ${C.line}`, width: l,
+        }}
+        {...reste}
+    >{children}</th>
 );
 
-export const Td = ({ children, style }) => (
-    <td style={{
-        padding: '12px 14px', borderBottom: `1px solid ${C.line}`,
-        fontSize: 13.5, color: C.ink, verticalAlign: 'top', ...style,
-    }}>{children}</td>
+export const Td = ({ children, style, ...reste }) => (
+    <td
+        style={{
+            padding: '12px 14px', borderBottom: `1px solid ${C.line}`,
+            fontSize: 13.5, color: C.ink, verticalAlign: 'top', ...style,
+        }}
+        {...reste}
+    >{children}</td>
 );
 
 /**
@@ -64,11 +107,14 @@ export const Td = ({ children, style }) => (
  * phrase explicite, jamais une zone vide qu'on pourrait prendre pour un
  * chargement rate ou une panne.
  */
-export const Vide = ({ children }) => (
-    <div style={{
-        color: C.soft, fontSize: 14, fontStyle: 'italic',
-        padding: '18px 14px', font: `italic 14px ${font}`,
-    }}>{children}</div>
+export const Vide = ({ children, ...reste }) => (
+    <div
+        style={{
+            color: C.soft, fontSize: 14,
+            padding: '18px 14px', font: `italic 14px ${font}`,
+        }}
+        {...reste}
+    >{children}</div>
 );
 
 export const BoutonSecondaire = ({ children, ...reste }) => (
