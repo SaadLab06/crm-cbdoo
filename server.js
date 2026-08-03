@@ -259,6 +259,22 @@ app.post('/api/login', express.json({ limit: '1kb' }), async (req, res) => {
 });
 
 /**
+ * GET /api/session — la session est-elle ouverte ?
+ *
+ * Repond TOUJOURS 200, jamais 401 : c'est une question, pas une ressource
+ * protegee. Le front s'amorce dessus pour choisir entre l'ecran de connexion
+ * et la page d'accueil.
+ *
+ * NE TOUCHE PAS A LA BASE, comme /api/login. C'est ce qui permet de distinguer
+ * « session expiree » de « base injoignable ». Si le front s'amorcait sur
+ * /api/sante, une base a terre renverrait un ecran de connexion : Jay
+ * entrerait son mot de passe, reussirait, et se retrouverait au meme endroit.
+ */
+app.get('/api/session', (req, res) => {
+    res.json({ ouvert: req.session?.ouvert === true });
+});
+
+/**
  * POST /api/logout — ferme la session du navigateur courant.
  *
  * Mettre req.session a null demande a cookie-session d'effacer le cookie.

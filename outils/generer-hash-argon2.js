@@ -133,18 +133,25 @@ async function principal() {
 
     console.log('');
     console.log(`  Empreinte calculee en ${duree} ms.`);
+    // Tous les $ sont doubles : Docker Compose applique la substitution de
+    // variables aux fichiers d'environnement — y compris ceux designes par
+    // env_file:, ce qui n'est PAS une echappatoire — et reduit $$ a un seul $
+    // en transmettant la variable au conteneur. Verifie en production le
+    // 03/08/2026. Voir infra/crm-session.md, section 1.
+    const pourEnv = empreinte.replaceAll('$', '$$$$');
+
     console.log('');
-    console.log('  A coller dans /root/.env sur le VPS, telle quelle,');
-    console.log('  APOSTROPHES SIMPLES COMPRISES :');
+    console.log('  A coller dans le fichier d\'environnement du CRM sur le VPS,');
+    console.log('  TELLE QUELLE, avec ses $ doubles :');
     console.log('');
-    console.log(`CRM_PASSWORD_HASH='${empreinte}'`);
+    console.log(`CRM_PASSWORD_HASH=${pourEnv}`);
     console.log('');
     console.log('  ---------------------------------------------------------------');
-    console.log('  POURQUOI LES APOSTROPHES : l\'empreinte contient des $ — dans');
+    console.log('  POURQUOI LES $ SONT DOUBLES : l\'empreinte contient des $ —');
     console.log('  $argon2id$v=19$m=19456,t=2,p=1$... — et Docker Compose fait de');
-    console.log('  la substitution de variables sur le fichier .env. Sans');
-    console.log('  protection, $v, $m et $p seraient remplaces par du vide et');
-    console.log('  l\'empreinte arriverait tronquee dans le conteneur.');
+    console.log('  la substitution de variables sur les fichiers d\'environnement.');
+    console.log('  Sans doublement, $v, $m et $p seraient remplaces par du vide et');
+    console.log('  l\'empreinte arriverait tronquee. Compose reduit $$ a un seul $.');
     console.log('');
     console.log('  A VERIFIER apres le collage, sur le VPS :');
     console.log('    docker compose exec crm node -e "console.log(process.env.CRM_PASSWORD_HASH?.slice(0,10))"');

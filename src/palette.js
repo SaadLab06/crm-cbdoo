@@ -1,0 +1,30 @@
+// Palette et typographie — reprises TELLES QUELLES de
+// reference/crm_sav_cbdoo_prototype.jsx.
+//
+// C'est le seul emprunt au prototype. Aucun composant metier n'en est repris :
+// le prototype est une reference visuelle, pas une base fonctionnelle, et son
+// modele de donnees differe de la base.
+//
+// Si une couleur change ici, elle change partout. Ne pas ecrire de code
+// couleur en dur ailleurs dans src/.
+
+export const C = {
+    ink: '#182420',        // texte principal
+    soft: '#5C6B62',       // texte secondaire
+    paper: '#F3F5F1',      // fond de page
+    card: '#FFFFFF',       // fond des cartes
+    line: '#E1E6DF',       // bordures
+    forest: '#1F5C3D',     // couleur d'action
+    forestDark: '#164630', // action survolee
+    sage: '#E4EEE6',
+    sageLine: '#C9DACD',
+    amber: '#A8690F',      // avertissement — degrade, mais pas casse
+    amberBg: '#F7ECDA',
+    red: '#B03A2E',        // erreur
+    redBg: '#F8E6E3',
+    blue: '#2C5FA8',
+    blueBg: '#E4ECF7',
+};
+
+export const font = "'Avenir Next','Segoe UI',system-ui,-apple-system,sans-serif";
+export const mono = "ui-monospace,'SF Mono','Cascadia Code',Menlo,monospace";

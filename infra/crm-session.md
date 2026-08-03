@@ -42,15 +42,28 @@ variables sur le fichier `.env`** : sans protection, `$v`, `$m` et `$p`
 seraient remplaces par du vide et l'empreinte arriverait tronquee dans le
 conteneur.
 
-**La valeur se colle donc entre APOSTROPHES SIMPLES :**
+### LA PARADE : DOUBLER LES `$` — verifiee en production le 03/08/2026
+
+**Un fichier `env_file:` n'echappe PAS a la substitution.** C'est le point sur
+lequel ce document se trompait : Compose applique la substitution de variables
+**aussi** aux fichiers designes par `env_file:`, pas seulement au `.env` du
+repertoire de projet. Passer par un fichier dedie change qui voit quels
+secrets — ce qui reste un bon motif — mais ne resout rien du probleme des `$`.
+
+La seule parade qui fonctionne est le **doublement** : `$$` que Compose reduit
+a un seul `$` au moment de transmettre la variable au conteneur.
 
 ```
-CRM_PASSWORD_HASH='$argon2id$v=19$m=19456,t=2,p=1$c2VsLi4u$aGFzaC4uLg'
+CRM_PASSWORD_HASH=$$argon2id$$v=19$$m=19456,t=2,p=1$$c2VsLi4u$$aGFzaC4uLg
 ```
 
-C'est aussi pour cette raison que `CRM_DATABASE_URL` n'a pas eu ce probleme :
-le mot de passe de `crm_web` a ete impose en 32 caracteres **alphanumeriques
-stricts**, donc sans `$`. Ce n'etait pas de la coquetterie.
+Tous les `$` sont doubles, y compris ceux qui separent le sel et l'empreinte.
+`node outils/generer-hash-argon2.js` produit directement la ligne sous cette
+forme : elle se colle telle quelle, sans retouche.
+
+C'est aussi pour cette raison que `CRM_DATABASE_URL` n'a jamais eu ce
+probleme : le mot de passe de `crm_web` a ete impose en 32 caracteres
+**alphanumeriques stricts**, donc sans `$`. Ce n'etait pas de la coquetterie.
 
 ### Verifier ce qui est REELLEMENT arrive dans le conteneur — [VPS]
 
@@ -58,15 +71,18 @@ stricts**, donc sans `$`. Ce n'etait pas de la coquetterie.
 docker compose exec crm node -e "console.log(process.env.CRM_PASSWORD_HASH?.slice(0,10))"
 ```
 
-Attendu, exactement : `$argon2id$`
+Attendu, exactement : `$argon2id$` — avec **un seul** `$` a chaque position.
 
-> Le comportement exact de la substitution dans `.env` n'a pas ete eprouve sur
-> la version de Compose du VPS. Cette verification n'est donc pas facultative.
-> Si la sortie est vide ou tronquee, la parade la plus sure est un fichier
-> d'environnement dedie au CRM — `env_file: /root/crm.env` — dont les valeurs
-> sont transmises **sans substitution**. Ca resoudrait le probleme sans
-> exposer les secrets de n8n a l'appli, contrairement a un `env_file` sur
-> `/root/.env`.
+Trois lectures possibles :
+
+| Sortie | Diagnostic |
+|---|---|
+| `$argon2id$` | correct, le doublement a ete reduit comme prevu |
+| `$$argon2id` | les `$` doubles n'ont PAS ete reduits : la substitution ne s'applique pas ici, retirer le doublement |
+| `argon2idv=19` ou vide | les `$` simples ont ete manges : appliquer le doublement |
+
+L'appli refuse de demarrer dans les deux cas fautifs, le probleme se voit donc
+dans les journaux avant d'atteindre Jay.
 
 ### L'appli refuse de demarrer si l'empreinte est abimee
 
