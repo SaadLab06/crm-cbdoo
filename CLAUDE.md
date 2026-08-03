@@ -158,6 +158,24 @@ Ces pistes ont été examinées et écartées. Ne les repropose pas.
 chaînes.** Les workflows n8n concatènent avec une fonction d'échappement maison ; c'est
 audité et sain là-bas, mais n8n ne reçoit pas de saisies de formulaire. L'appli, si.
 
+### Règle d'interface non négociable
+
+**Ce qui ajoute est toujours disponible. Ce qui peut détruire demande un geste explicite.**
+
+Un champ qui ne fait qu'ajouter une ligne — la note après appel — reste ouvert en
+permanence, sans bouton pour le déplier : la friction y coûte une information perdue, et
+une note non prise est toute la valeur du CRM perdue. Un bloc dont une fausse manœuvre
+**écrase** une donnée — `note_sav`, `aime`, `evite` — est en lecture seule par défaut,
+derrière un bouton `Modifier`.
+
+Ce n'est pas une préférence esthétique, c'est le même classement par coût de l'erreur que
+l'ordre des blocs de la fiche. Effacer par inadvertance un `evite` pendant un appel fait
+disparaître l'information qui empêchait de dire une bêtise, **et personne ne s'en
+aperçoit**. Ajouter une note de trop ne coûte rien.
+
+Corollaire, valable partout : quand une écriture peut échouer, **la saisie de Jay ne
+disparaît jamais**. Un doublon visible vaut mieux qu'une perte invisible.
+
 ---
 
 ## 4. Base de données
@@ -348,6 +366,22 @@ Deux précisions qui changent ce que l'écran vaut réellement :
 Aujourd'hui, si le téléphone de Jay cesse de parler au serveur, personne ne le voit.
 C'est l'écran le moins spectaculaire et le plus utile.
 
+### Règle d'interface, valable pour tous les écrans
+
+**Ce qui ajoute est toujours disponible. Ce qui peut détruire demande un geste
+explicite.**
+
+Le champ de note reste ouvert en permanence sur la fiche : une note n'écrase
+jamais rien, elle ajoute une ligne, et le vrai risque est qu'elle ne soit pas
+prise. À l'inverse, `note_sav`, `aime` et `evite` sont en lecture seule derrière
+un bouton « Modifier » : c'est le seul bloc dont l'altération cause un dommage
+actif, et effacer un `evite` par inadvertance pendant un appel ne se
+remarquerait pas.
+
+C'est le pendant, côté interface, de l'ordre par coût de l'erreur qui régit la
+fiche. La question n'est jamais « est-ce pratique », c'est **« que coûte le
+geste involontaire »**.
+
 ### Une simplification par rapport au cahier des charges
 
 Le CdC demande une « saisie rapide de l'issue d'un appel (joint, pas joint, à rappeler) ».
@@ -439,6 +473,13 @@ livrés (rien ne remplit ces tables, et trois d'entre elles n'existent même pas
 
 ## 8. Comment travailler
 
+- **Ce qui ajoute est toujours disponible, ce qui peut détruire demande un geste explicite.**
+  Règle de conception, valable pour tout l'écran et toute la suite du projet. Une note
+  s'ajoute dans un champ ouvert en permanence : elle n'écrase rien, la seule chose à
+  craindre est qu'elle ne soit pas prise. `note_sav`, `aime` et `evite` s'éditent derrière
+  un bouton **Modifier**, avec **Enregistrer** et **Annuler** : effacer par inadvertance
+  un `evite` pendant un appel, c'est perdre l'information qui empêchait de dire une
+  bêtise, et personne ne s'en apercevrait. Le corollaire de l'ordre par coût de l'erreur.
 - **Une étape à la fois.** Ne déborde pas sur la suivante.
 - **Demande à voir avant de modifier** quelque chose qui existe.
 - **Signale les décisions à trancher** au lieu de choisir seul, mais donne ta

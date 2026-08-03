@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { C, font } from './palette.js';
 import { lireSession, lireSante, seDeconnecter, SessionExpiree } from './api.js';
+import { effacerTousLesBrouillons } from './brouillon.js';
 import Connexion from './Connexion.jsx';
 import Accueil from './Accueil.jsx';
 
@@ -58,6 +59,12 @@ export default function App() {
             // point de vue de Jay, cliquer « se deconnecter » doit toujours
             // deconnecter. Le cookie expirera de lui-meme.
         }
+        // Les brouillons de note contiennent des donnees clients en clair sur
+        // le poste. Ils survivent volontairement a un rechargement et a une
+        // session expiree — c'est tout leur objet — mais PAS a une
+        // deconnexion explicite : celle-la est un geste par lequel Jay dit
+        // qu'il quitte le poste. Voir infra/crm-session.md, section 5.
+        effacerTousLesBrouillons();
         setConnecte(false);
     }
 

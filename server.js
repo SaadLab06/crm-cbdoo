@@ -591,13 +591,19 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
             return res.status(404).json({ erreur: 'fiche introuvable' });
         }
 
-        // Taches ouvertes. Ajoutees au perimetre : une tache a_faire est une
-        // PROMESSE faite a ce client, et ne pas la voir pendant qu'on lui
-        // parle est exactement ce que le CRM existe pour eviter.
+        // Taches OUVERTES seulement. Une tache a_faire est une PROMESSE faite
+        // a ce client, et ne pas la voir pendant qu'on lui parle est
+        // exactement ce que le CRM existe pour eviter.
         // statut n'a que deux valeurs, a_faire et fait : pas d'etat
         // intermediaire a gerer.
+        //
+        // Les taches CLOTUREES font l'objet d'une requete distincte plus bas,
+        // rendue dans un champ separe. Ne pas fusionner les deux : le front
+        // les affiche differemment — promesses en cours d'un cote, historique
+        // recent avec bouton « Rouvrir » de l'autre — et une tache close
+        // remontee ici s'afficherait comme une promesse encore due.
         const taches = await pool.query(
-            `SELECT id, type, detail, priorite, cree_le, commande_id
+            `SELECT id, type, detail, priorite, statut, cree_le, fait_le, commande_id
                FROM taches
               WHERE client_id = $1 AND statut = 'a_faire'
               ORDER BY CASE priorite WHEN 'haute' THEN 0 WHEN 'moyenne' THEN 1 ELSE 2 END,
@@ -728,9 +734,31 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
             })),
         ].sort((a, b) => new Date(b.date) - new Date(a.date));
 
+        // Taches fermees recemment, pour que la reouverture soit ATTEIGNABLE.
+        //
+        // Sans cette requete, une tache fermee par erreur disparaitrait de la
+        // fiche des le rechargement suivant : il faudrait passer par DBeaver
+        // pour la rouvrir, ce qui est hors de question pour Jay. L'appli n'a
+        // aucun DELETE et deux statuts seulement — la seule reparation
+        // possible est un UPDATE, encore faut-il pouvoir viser la ligne.
+        //
+        // 24 heures : assez pour rattraper un clic de la veille, assez court
+        // pour que le bloc ne devienne pas un historique. L'historique complet
+        // des taches n'est pas au perimetre du Lot 3.
+        const tachesFaites = await pool.query(
+            `SELECT id, type, detail, priorite, cree_le, fait_le, commande_id
+               FROM taches
+              WHERE client_id = $1
+                AND statut = 'fait'
+                AND fait_le >= now() - interval '24 hours'
+              ORDER BY fait_le DESC`,
+            [id]
+        );
+
         res.json({
             client: fiche.rows[0],
             taches: taches.rows,
+            taches_faites_recemment: tachesFaites.rows,
             commandes: commandes.rows.map((o) => ({
                 ...o,
                 lignes: lignes.rows.filter((l) => l.commande_id === o.id),
@@ -742,6 +770,215 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
         res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });
+
+
+// ---------------------------------------------------------------------
+// 4 ter. ECRITURE LEGERE — ETAPE 2.
+//
+// PREMIERES ECRITURES DE L'APPLI. Ce que crm_web peut faire, et rien d'autre :
+//   INSERT + UPDATE sur clients, taches, interactions
+//   AUCUN DELETE, nulle part, par conception (db/grants.sql, section 0)
+//
+// Trois pieges du schema, traites ici et rappeles a chaque route :
+//   - maj_le n'existe QUE sur clients et commandes, et n'a AUCUN trigger :
+//     toute ecriture sur clients doit le poser elle-meme ;
+//   - taches.fait_le n'a pas de trigger non plus. Une colonne prevue que
+//     personne n'alimente est pire qu'une colonne absente : elle donne
+//     l'illusion d'une information ;
+//   - uq_interactions_source est un index PARTIEL, `WHERE source_evenement_id
+//     IS NOT NULL`. Une note manuelle n'y entre donc jamais.
+// ---------------------------------------------------------------------
+
+const LONGUEUR_NOTE_MAX = 5000;
+const LONGUEUR_ETIQUETTE_MAX = 80;
+const NOMBRE_ETIQUETTES_MAX = 20;
+
+/** Rend un entier positif, ou null. Evite de laisser PostgreSQL trancher. */
+function identifiant(brut) {
+    const n = Number(brut);
+    return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+/**
+ * Nettoie un tableau d'etiquettes (aime, evite).
+ * Coupe les blancs, retire les vides et les doublons, plafonne.
+ */
+function etiquettes(brut) {
+    if (brut === undefined || brut === null) return [];
+    if (!Array.isArray(brut)) return null; // refus : la forme est fausse
+    const propres = [];
+    for (const valeur of brut) {
+        if (typeof valeur !== 'string') return null;
+        const v = valeur.trim();
+        if (v.length === 0) continue;
+        if (v.length > LONGUEUR_ETIQUETTE_MAX) return null;
+        if (!propres.includes(v)) propres.push(v);
+    }
+    return propres.length > NOMBRE_ETIQUETTES_MAX ? null : propres;
+}
+
+/**
+ * POST /api/clients/:id/note — la note apres appel.
+ *
+ * LIGNE `interactions` AUTONOME de type note_vocale, JAMAIS une modification
+ * de la ligne d'appel. Deux raisons, decidees au cadrage :
+ *   - ca evite la course avec le workflow n8n, qui ne cree l'interaction de
+ *     l'appel que jusqu'a DEUX MINUTES plus tard ;
+ *   - ca marche meme pour un appel qui n'est jamais remonte de Tasker.
+ *
+ * source_evenement_id reste NULL, et c'est ce qui rend l'insertion sure :
+ * uq_interactions_source est un index PARTIEL, `WHERE source_evenement_id IS
+ * NOT NULL`. Les notes manuelles n'y figurent pas, donc plusieurs notes le
+ * meme jour sur la meme fiche ne peuvent pas entrer en collision.
+ *
+ * date_interaction n'est pas passee : la colonne est en DEFAULT now().
+ */
+app.post('/api/clients/:id/note', exigerSession, express.json({ limit: '32kb' }), async (req, res) => {
+    const id = identifiant(req.params.id);
+    if (id === null) return res.status(400).json({ erreur: 'identifiant invalide' });
+
+    const contenu = typeof req.body?.contenu === 'string' ? req.body.contenu.trim() : '';
+    if (contenu.length === 0) {
+        return res.status(400).json({ erreur: 'note vide' });
+    }
+    if (contenu.length > LONGUEUR_NOTE_MAX) {
+        return res.status(400).json({ erreur: 'note trop longue' });
+    }
+
+    try {
+        const { rows } = await pool.query(
+            `INSERT INTO interactions (client_id, type, contenu)
+             VALUES ($1, 'note_vocale', $2)
+             RETURNING id, type, contenu, date_interaction, duree_sec, envoye_auto`,
+            [id, contenu]
+        );
+        const n = rows[0];
+        // Rendue dans la forme d'une entree de timeline, pour que le front
+        // l'ajoute en tete sans avoir a recharger toute la fiche — et sans
+        // avoir a connaitre deux formes pour la meme chose.
+        res.status(201).json({
+            entree: {
+                genre: 'interaction',
+                date: n.date_interaction,
+                type: n.type,
+                duree_sec: n.duree_sec,
+                contenu: n.contenu,
+                envoye_auto: n.envoye_auto,
+                cle: `i-${n.id}`,
+            },
+        });
+    } catch (err) {
+        // 23503 = violation de cle etrangere : la fiche n'existe pas.
+        if (err.code === '23503') {
+            return res.status(404).json({ erreur: 'fiche introuvable' });
+        }
+        console.error('[note] insertion impossible :', err.message);
+        res.status(503).json({ erreur: 'enregistrement impossible' });
+    }
+});
+
+/**
+ * PATCH /api/clients/:id — note_sav, aime, evite.
+ *
+ * LE TABLEAU COMPLET EST ENVOYE A CHAQUE FOIS, ET C'EST VOLONTAIRE.
+ * NE PAS « OPTIMISER » EN AJOUT OU RETRAIT INCREMENTIEL.
+ * Un ajout incrementiel ferait diverger deux onglets ouverts sur la meme
+ * fiche : chacun ajouterait a l'etat qu'il croit courant, et le dernier
+ * ecrirait un tableau amputé de ce que l'autre vient de poser. En envoyant
+ * l'etat complet, le dernier qui enregistre gagne — comportement simple,
+ * previsible, et explicable a Jay en une phrase.
+ *
+ * maj_le = now() est pose ICI : la colonne n'a AUCUN trigger. C'est la seule
+ * table de cette etape qui la possede — interactions et taches ne l'ont pas.
+ */
+app.patch('/api/clients/:id', exigerSession, express.json({ limit: '32kb' }), async (req, res) => {
+    const id = identifiant(req.params.id);
+    if (id === null) return res.status(400).json({ erreur: 'identifiant invalide' });
+
+    const brutNote = req.body?.note_sav;
+    if (brutNote !== null && brutNote !== undefined && typeof brutNote !== 'string') {
+        return res.status(400).json({ erreur: 'note_sav invalide' });
+    }
+    const noteSav = typeof brutNote === 'string' && brutNote.trim().length > 0
+        ? brutNote.trim()
+        : null; // une note vidée redevient NULL, pas une chaine vide
+
+    if (noteSav !== null && noteSav.length > LONGUEUR_NOTE_MAX) {
+        return res.status(400).json({ erreur: 'note_sav trop longue' });
+    }
+
+    const aime = etiquettes(req.body?.aime);
+    const evite = etiquettes(req.body?.evite);
+    if (aime === null || evite === null) {
+        return res.status(400).json({ erreur: 'liste aime ou evite invalide' });
+    }
+
+    try {
+        const { rows } = await pool.query(
+            `UPDATE clients
+                SET note_sav = $2,
+                    aime     = $3::text[],
+                    evite    = $4::text[],
+                    maj_le   = now()
+              WHERE id = $1
+          RETURNING id, note_sav, aime, evite, maj_le`,
+            [id, noteSav, aime, evite]
+        );
+        if (rows.length === 0) {
+            return res.status(404).json({ erreur: 'fiche introuvable' });
+        }
+        res.json({ client: rows[0] });
+    } catch (err) {
+        console.error('[client] mise a jour impossible :', err.message);
+        res.status(503).json({ erreur: 'enregistrement impossible' });
+    }
+});
+
+/**
+ * PATCH /api/taches/:id — passer une tache a « fait », ou la rouvrir.
+ *
+ * LES DEUX SENS SONT AUTORISES, deliberement. taches.statut n'accepte que
+ * a_faire et fait, il n'y a pas d'etat intermediaire — et l'appli n'a aucun
+ * DELETE. Sans reouverture, un clic sur la mauvaise ligne serait
+ * IRREPARABLE depuis l'appli : il faudrait ouvrir DBeaver, ce qui est exclu
+ * pour Jay.
+ *
+ * fait_le suit le statut, dans les deux sens. La colonne n'a AUCUN trigger :
+ * si l'appli ne la remplit pas, elle reste vide et donne l'illusion d'une
+ * information. A la reouverture elle repasse a NULL, sinon une tache ouverte
+ * porterait une date d'achevement — pire qu'un vide, parce que ca se lit.
+ */
+app.patch('/api/taches/:id', exigerSession, express.json({ limit: '4kb' }), async (req, res) => {
+    const id = identifiant(req.params.id);
+    if (id === null) return res.status(400).json({ erreur: 'identifiant invalide' });
+
+    const statut = req.body?.statut;
+    // Refuse ici plutot que de laisser la contrainte CHECK lever une erreur :
+    // le message est comprehensible, et la base n'est pas sollicitee pour rien.
+    if (statut !== 'fait' && statut !== 'a_faire') {
+        return res.status(400).json({ erreur: 'statut invalide' });
+    }
+
+    try {
+        const { rows } = await pool.query(
+            `UPDATE taches
+                SET statut  = $2,
+                    fait_le = CASE WHEN $2 = 'fait' THEN now() ELSE NULL END
+              WHERE id = $1
+          RETURNING id, type, detail, priorite, statut, cree_le, fait_le, commande_id`,
+            [id, statut]
+        );
+        if (rows.length === 0) {
+            return res.status(404).json({ erreur: 'tache introuvable' });
+        }
+        res.json({ tache: rows[0] });
+    } catch (err) {
+        console.error('[tache] mise a jour impossible :', err.message);
+        res.status(503).json({ erreur: 'enregistrement impossible' });
+    }
+});
+
+
 
 
 // ---------------------------------------------------------------------

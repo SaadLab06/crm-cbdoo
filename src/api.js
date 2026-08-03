@@ -24,10 +24,11 @@ export class SessionExpiree extends Error {
  * l'etape 1 devrait penser a gerer le cas.
  */
 export async function appelerApi(chemin, options = {}) {
+    const aUnCorps = options.corps !== undefined;
     const reponse = await fetch(chemin, {
-        headers: options.corps ? { 'Content-Type': 'application/json' } : undefined,
+        headers: aUnCorps ? { 'Content-Type': 'application/json' } : undefined,
         method: options.methode ?? 'GET',
-        body: options.corps ? JSON.stringify(options.corps) : undefined,
+        body: aUnCorps ? JSON.stringify(options.corps) : undefined,
     });
 
     if (reponse.status === 401) throw new SessionExpiree();
@@ -64,3 +65,24 @@ export const rechercherClients = (q) =>
     appelerApi(`/api/clients?q=${encodeURIComponent(q)}`);
 
 export const lireFiche = (id) => appelerApi(`/api/clients/${id}`);
+
+// --- Ecriture (etape 2) ----------------------------------------------
+//
+// Les trois seules ecritures de l'appli. crm_web n'a INSERT et UPDATE que sur
+// clients, taches et interactions, et aucun DELETE nulle part.
+
+/** Note apres appel : ligne interactions autonome, type note_vocale. */
+export const enregistrerNote = (id, contenu) =>
+    appelerApi(`/api/clients/${id}/note`, { methode: 'POST', corps: { contenu } });
+
+/**
+ * note_sav, aime, evite.
+ * LES TABLEAUX COMPLETS SONT ENVOYES, jamais un ajout incrementiel : voir le
+ * commentaire de PATCH /api/clients/:id dans server.js.
+ */
+export const modifierClient = (id, champs) =>
+    appelerApi(`/api/clients/${id}`, { methode: 'PATCH', corps: champs });
+
+/** statut vaut 'fait' ou 'a_faire' — les deux sens sont autorises. */
+export const modifierTache = (id, statut) =>
+    appelerApi(`/api/taches/${id}`, { methode: 'PATCH', corps: { statut } });

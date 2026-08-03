@@ -5,9 +5,10 @@
 // MODELE DE DONNEES. NE PAS « RANGER ».
 //
 //   1. Identite    — qui est au telephone
-//   2. Vigilance   — note_sav, evite, aime, taches ouvertes
-//   3. Commandes   — « ou est ma commande » est la question dominante
-//   4. Historique  — le contexte, en dernier car il se parcourt, il ne se
+//   2. Note        — ce que Jay tape en raccrochant
+//   3. Vigilance   — note_sav, evite, aime, taches ouvertes
+//   4. Commandes   — « ou est ma commande » est la question dominante
+//   5. Historique  — le contexte, en dernier car il se parcourt, il ne se
 //                    consulte pas d'un coup d'oeil
 //
 // La vigilance passe AVANT les commandes, et c'est contre-intuitif. Raison :
@@ -15,13 +16,22 @@
 // repond. Dire a quelqu'un une chose qu'il fallait eviter de lui dire ne se
 // rattrape pas. C'est le seul bloc ou l'ignorance cause un dommage ACTIF.
 //
-// Corollaire : rien d'essentiel ne doit demander de faire defiler. Les trois
-// premiers blocs tiennent sur un ecran de PC, cible prioritaire.
+// POURQUOI LA NOTE EST EN 2, ET PAS EN BAS PRES DE L'HISTORIQUE
+// C'est la seule position dont la distance au haut de l'ecran est FIXE. Sous
+// la vigilance, un client avec une longue note_sav et quatre taches ouvertes
+// pousserait le champ sous la ligne de flottaison — precisement le client sur
+// lequel une note est la plus utile.
+//
+// REGLE D'INTERFACE (CLAUDE.md, section 5)
+// Ce qui ajoute est toujours disponible : le champ de note reste ouvert en
+// permanence, une note n'ecrase jamais rien. Ce qui peut detruire demande un
+// geste explicite : la vigilance est en lecture seule derriere « Modifier ».
 // =====================================================================
 
 import { useEffect, useState } from 'react';
 import { C, font } from './palette.js';
-import { lireFiche } from './api.js';
+import { lireFiche, enregistrerNote, modifierClient, modifierTache } from './api.js';
+import { lireBrouillon, ecrireBrouillon, effacerBrouillon } from './brouillon.js';
 import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
 import {
     telephoneLisible, motifTelephone, dateCourte, dateHeure,
@@ -66,10 +76,29 @@ export default function Fiche({ clientId, surRetour, surErreurDonnees }) {
     }
 
     const { client, taches, commandes } = donnees;
+    const tachesFaites = donnees.taches_faites_recemment ?? [];
     const derniere = commandes[0] ?? null;
     const autres = commandes.slice(1);
-    const aVigilance = client.note_sav
-        || client.evite?.length > 0 || client.aime?.length > 0 || taches.length > 0;
+
+    /** La note enregistree apparait en tete de l'historique, sans recharger. */
+    function ajouterEntree(entree) {
+        setDonnees((d) => ({ ...d, timeline: [entree, ...(d.timeline ?? [])] }));
+    }
+
+    function remplacerClient(nouveau) {
+        setDonnees((d) => ({ ...d, client: { ...d.client, ...nouveau } }));
+    }
+
+    /** Deplace la tache entre « en cours » et « faites recemment ». */
+    function deplacerTache(tache) {
+        setDonnees((d) => {
+            const ouvertes = d.taches.filter((t) => t.id !== tache.id);
+            const faites = (d.taches_faites_recemment ?? []).filter((t) => t.id !== tache.id);
+            return tache.statut === 'fait'
+                ? { ...d, taches: ouvertes, taches_faites_recemment: [tache, ...faites] }
+                : { ...d, taches: [...ouvertes, tache], taches_faites_recemment: faites };
+        });
+    }
 
     return (
         <div style={styles.page}>
@@ -78,10 +107,24 @@ export default function Fiche({ clientId, surRetour, surErreurDonnees }) {
             {/* --- 1. IDENTITE ------------------------------------------- */}
             <Identite client={client} nbCommandes={commandes.length} />
 
-            {/* --- 2. VIGILANCE — avant les commandes, voir l'en-tete ----- */}
-            {aVigilance && <Vigilance client={client} taches={taches} />}
+            {/* --- 2. NOTE — toujours ouverte, voir l'en-tete ------------- */}
+            <ChampNote
+                clientId={clientId}
+                surAjout={ajouterEntree}
+                surErreurDonnees={surErreurDonnees}
+            />
 
-            {/* --- 3. COMMANDES ------------------------------------------ */}
+            {/* --- 3. VIGILANCE — avant les commandes, voir l'en-tete ----- */}
+            <Vigilance
+                client={client}
+                taches={taches}
+                tachesFaites={tachesFaites}
+                surClientModifie={remplacerClient}
+                surTacheModifiee={deplacerTache}
+                surErreurDonnees={surErreurDonnees}
+            />
+
+            {/* --- 4. COMMANDES ------------------------------------------ */}
             <section style={styles.section}>
                 <TitreSection titre="Dernière commande" />
                 {derniere
@@ -96,12 +139,109 @@ export default function Fiche({ clientId, surRetour, surErreurDonnees }) {
                 </section>
             )}
 
-            {/* --- 4. TIMELINE ------------------------------------------- */}
+            {/* --- 5. HISTORIQUE ----------------------------------------- */}
             <section style={styles.section}>
                 <TitreSection titre="Historique" />
                 <Timeline entrees={donnees.timeline ?? []} />
             </section>
         </div>
+    );
+}
+
+/**
+ * Champ de note apres appel.
+ *
+ * LE TEXTE NE DOIT JAMAIS DISPARAITRE. Jay vient de raccrocher et de taper
+ * trois lignes ; il n'y a pas de seconde chance pour s'en souvenir.
+ *   - le champ n'est vide qu'APRES confirmation du serveur ;
+ *   - a chaque frappe, le texte est ecrit dans localStorage, donc il survit a
+ *     un rechargement, a une fermeture d'onglet, a un plantage du navigateur
+ *     et a une session expiree — voir brouillon.js ;
+ *   - un echec laisse le texte en place avec un bouton « Réessayer ».
+ *
+ * Risque assume : si le serveur enregistre mais que la reponse se perd, un
+ * nouvel essai cree une note en double. On ne peut pas rendre l'insertion
+ * idempotente — le seul index qui s'y preterait, uq_interactions_source, doit
+ * rester nul pour les notes manuelles. Une note en double est visible et sans
+ * gravite ; une note perdue est invisible et definitive.
+ */
+function ChampNote({ clientId, surAjout, surErreurDonnees }) {
+    const [texte, setTexte] = useState(() => lireBrouillon(clientId));
+    const [ouvert, setOuvert] = useState(false);
+    const [enCours, setEnCours] = useState(false);
+    const [erreur, setErreur] = useState(null);
+
+    // Changement de fiche : on recharge le brouillon de CELLE-CI.
+    useEffect(() => {
+        setTexte(lireBrouillon(clientId));
+        setErreur(null);
+        setOuvert(false);
+    }, [clientId]);
+
+    function saisir(valeur) {
+        setTexte(valeur);
+        ecrireBrouillon(clientId, valeur);
+    }
+
+    async function envoyer() {
+        const contenu = texte.trim();
+        if (contenu.length === 0 || enCours) return;
+        setEnCours(true);
+        setErreur(null);
+        try {
+            const { entree } = await enregistrerNote(clientId, contenu);
+            // Dans cet ordre : on ne vide qu'une fois le serveur confirme.
+            effacerBrouillon(clientId);
+            setTexte('');
+            setOuvert(false);
+            surAjout(entree);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') {
+                // Le brouillon reste en localStorage : apres reconnexion,
+                // le texte est encore la.
+                surErreurDonnees(err);
+                return;
+            }
+            setErreur('La note n’a pas pu être enregistrée. Votre texte est conservé.');
+        } finally {
+            setEnCours(false);
+        }
+    }
+
+    const deploye = ouvert || texte.length > 0;
+
+    return (
+        <Carte style={styles.note}>
+            <textarea
+                value={texte}
+                onChange={(e) => saisir(e.target.value)}
+                onFocus={() => setOuvert(true)}
+                placeholder="Ce qui s’est dit, et la suite à donner"
+                rows={deploye ? 4 : 1}
+                style={styles.champNote}
+                disabled={enCours}
+            />
+            {deploye && (
+                <div style={styles.noteBas}>
+                    <span style={styles.noteAide}>
+                        {erreur
+                            ? <span style={styles.noteErreur}>{erreur}</span>
+                            : 'Enregistrée dans l’historique du client.'}
+                    </span>
+                    <button
+                        type="button"
+                        onClick={envoyer}
+                        disabled={enCours || texte.trim().length === 0}
+                        style={{
+                            ...styles.boutonPrincipal,
+                            ...(enCours || texte.trim().length === 0 ? styles.boutonInactif : null),
+                        }}
+                    >
+                        {enCours ? 'Enregistrement…' : erreur ? 'Réessayer' : 'Enregistrer la note'}
+                    </button>
+                </div>
+            )}
+        </Carte>
     );
 }
 
@@ -134,12 +274,83 @@ function Identite({ client, nbCommandes }) {
 }
 
 /**
- * Bloc de vigilance. Ne s'affiche QUE s'il contient quelque chose, et n'est
- * jamais replie : c'est le seul bloc dont l'ignorance cause un dommage actif.
+ * Bloc de vigilance — EN LECTURE SEULE PAR DEFAUT.
+ *
+ * C'est le seul bloc dont l'alteration cause un dommage actif : effacer un
+ * `evite` par inadvertance pendant un appel ne se remarquerait pas, et
+ * l'information qui empechait de dire une betise serait perdue. D'ou le
+ * bouton « Modifier » — voir la regle d'interface de CLAUDE.md, section 5.
+ *
+ * Le bloc reste affiche meme vide, pour que « Modifier » soit atteignable :
+ * sans ca, on ne pourrait jamais saisir la premiere consigne.
  */
-function Vigilance({ client, taches }) {
+function Vigilance({
+    client, taches, tachesFaites,
+    surClientModifie, surTacheModifiee, surErreurDonnees,
+}) {
+    const [edition, setEdition] = useState(false);
+    const [noteSav, setNoteSav] = useState(client.note_sav ?? '');
+    const [aime, setAime] = useState(client.aime ?? []);
+    const [evite, setEvite] = useState(client.evite ?? []);
+    const [enCours, setEnCours] = useState(false);
+    const [erreur, setErreur] = useState(null);
+
+    function ouvrirEdition() {
+        setNoteSav(client.note_sav ?? '');
+        setAime(client.aime ?? []);
+        setEvite(client.evite ?? []);
+        setErreur(null);
+        setEdition(true);
+    }
+
+    async function enregistrer() {
+        setEnCours(true);
+        setErreur(null);
+        try {
+            // Les TABLEAUX COMPLETS partent a chaque fois — jamais un ajout
+            // incrementiel. Voir le commentaire de PATCH /api/clients/:id.
+            const { client: maj } = await modifierClient(client.id, {
+                note_sav: noteSav,
+                aime,
+                evite,
+            });
+            surClientModifie(maj);
+            setEdition(false);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setErreur('Les modifications n’ont pas pu être enregistrées. Rien n’a été perdu.');
+        } finally {
+            setEnCours(false);
+        }
+    }
+
+    async function basculerTache(tache, statut) {
+        try {
+            const { tache: maj } = await modifierTache(tache.id, statut);
+            surTacheModifiee(maj);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setErreur('La tâche n’a pas pu être mise à jour.');
+        }
+    }
+
+    const rienASignaler = !client.note_sav
+        && (client.aime ?? []).length === 0
+        && (client.evite ?? []).length === 0
+        && taches.length === 0
+        && tachesFaites.length === 0;
+
     return (
         <Carte style={styles.vigilance}>
+            <div style={styles.vigilanceHaut}>
+                <div style={styles.titreBloc}>À savoir avant de parler</div>
+                {!edition && (
+                    <BoutonSecondaire onClick={ouvrirEdition}>Modifier</BoutonSecondaire>
+                )}
+            </div>
+
+            {erreur && <div style={styles.erreurBloc}>{erreur}</div>}
+
             {taches.length > 0 && (
                 <div style={styles.bloc}>
                     <div style={styles.titreBloc}>
@@ -155,36 +366,149 @@ function Vigilance({ client, taches }) {
                                 {t.detail && <> — {t.detail}</>}
                                 <span style={styles.tacheDate}> · depuis le {dateCourte(t.cree_le)}</span>
                             </span>
+                            <BoutonSecondaire onClick={() => basculerTache(t, 'fait')}>
+                                Fait
+                            </BoutonSecondaire>
                         </div>
                     ))}
                 </div>
             )}
 
-            {client.evite?.length > 0 && (
+            {tachesFaites.length > 0 && (
                 <div style={styles.bloc}>
-                    <div style={styles.titreBloc}>À éviter</div>
-                    <div style={styles.etiquettes}>
-                        {client.evite.map((e, i) => <Badge key={i} ton="red">{e}</Badge>)}
-                    </div>
+                    <div style={styles.titreBloc}>Faites récemment</div>
+                    {tachesFaites.map((t) => (
+                        <div key={t.id} style={styles.tache}>
+                            <span style={{ ...styles.tacheTexte, color: C.soft }}>
+                                {t.type}{t.detail && <> — {t.detail}</>}
+                                {t.fait_le && <span style={styles.tacheDate}> · le {dateCourte(t.fait_le)}</span>}
+                            </span>
+                            {/* Rouvrir est indispensable : sans DELETE ni
+                                reouverture, un clic sur la mauvaise ligne
+                                serait irreparable depuis l'appli. */}
+                            <BoutonSecondaire onClick={() => basculerTache(t, 'a_faire')}>
+                                Rouvrir
+                            </BoutonSecondaire>
+                        </div>
+                    ))}
                 </div>
             )}
 
-            {client.aime?.length > 0 && (
-                <div style={styles.bloc}>
-                    <div style={styles.titreBloc}>Apprécie</div>
-                    <div style={styles.etiquettes}>
-                        {client.aime.map((a, i) => <Badge key={i} ton="sage">{a}</Badge>)}
+            {edition ? (
+                <>
+                    <div style={styles.bloc}>
+                        <div style={styles.titreBloc}>À éviter</div>
+                        <Etiquettes valeurs={evite} ton="red" surChanger={setEvite} />
                     </div>
-                </div>
-            )}
-
-            {client.note_sav && (
-                <div style={styles.bloc}>
-                    <div style={styles.titreBloc}>Note SAV</div>
-                    <div style={styles.note}>{client.note_sav}</div>
-                </div>
+                    <div style={styles.bloc}>
+                        <div style={styles.titreBloc}>Apprécie</div>
+                        <Etiquettes valeurs={aime} ton="sage" surChanger={setAime} />
+                    </div>
+                    <div style={styles.bloc}>
+                        <div style={styles.titreBloc}>Note SAV</div>
+                        <textarea
+                            value={noteSav}
+                            onChange={(e) => setNoteSav(e.target.value)}
+                            rows={3}
+                            style={styles.champNote}
+                            placeholder="Ce qu’il faut savoir en permanence sur ce client"
+                        />
+                    </div>
+                    <div style={styles.actions}>
+                        <BoutonSecondaire onClick={() => setEdition(false)} disabled={enCours}>
+                            Annuler
+                        </BoutonSecondaire>
+                        <button
+                            type="button"
+                            onClick={enregistrer}
+                            disabled={enCours}
+                            style={{ ...styles.boutonPrincipal, ...(enCours ? styles.boutonInactif : null) }}
+                        >
+                            {enCours ? 'Enregistrement…' : 'Enregistrer'}
+                        </button>
+                    </div>
+                </>
+            ) : (
+                <>
+                    {client.evite?.length > 0 && (
+                        <div style={styles.bloc}>
+                            <div style={styles.titreBloc}>À éviter</div>
+                            <div style={styles.etiquettes}>
+                                {client.evite.map((e, i) => <Badge key={i} ton="red">{e}</Badge>)}
+                            </div>
+                        </div>
+                    )}
+                    {client.aime?.length > 0 && (
+                        <div style={styles.bloc}>
+                            <div style={styles.titreBloc}>Apprécie</div>
+                            <div style={styles.etiquettes}>
+                                {client.aime.map((a, i) => <Badge key={i} ton="sage">{a}</Badge>)}
+                            </div>
+                        </div>
+                    )}
+                    {client.note_sav && (
+                        <div style={styles.bloc}>
+                            <div style={styles.titreBloc}>Note SAV</div>
+                            <div style={styles.note_sav}>{client.note_sav}</div>
+                        </div>
+                    )}
+                    {rienASignaler && (
+                        <div style={styles.rienASignaler}>
+                            Aucune consigne particulière pour ce client.
+                        </div>
+                    )}
+                </>
             )}
         </Carte>
+    );
+}
+
+/**
+ * Editeur de tableau text[] : des pastilles qu'on retire d'une croix, un
+ * champ qui ajoute a Entree ou au bouton.
+ *
+ * Volontairement PAS un champ unique a virgules : la correspondance entre le
+ * texte et le tableau y serait implicite, et quelqu'un finirait par taper
+ * « le mardi, pas le lundi » en pensant saisir UNE valeur.
+ */
+function Etiquettes({ valeurs, ton, surChanger }) {
+    const [saisie, setSaisie] = useState('');
+
+    function ajouter() {
+        const v = saisie.trim();
+        if (v.length === 0 || valeurs.includes(v)) { setSaisie(''); return; }
+        surChanger([...valeurs, v]);
+        setSaisie('');
+    }
+
+    return (
+        <div>
+            <div style={styles.etiquettes}>
+                {valeurs.map((v, i) => (
+                    <span key={i} style={styles.etiquetteEditable}>
+                        <Badge ton={ton}>{v}</Badge>
+                        <button
+                            type="button"
+                            onClick={() => surChanger(valeurs.filter((_, j) => j !== i))}
+                            style={styles.retirer}
+                            title={`Retirer « ${v} »`}
+                        >×</button>
+                    </span>
+                ))}
+            </div>
+            <div style={styles.ajout}>
+                <input
+                    value={saisie}
+                    onChange={(e) => setSaisie(e.target.value)}
+                    onKeyDown={(e) => {
+                        if (e.key === 'Enter') { e.preventDefault(); ajouter(); }
+                    }}
+                    placeholder="Ajouter, puis Entrée"
+                    style={styles.champAjout}
+                />
+                <BoutonSecondaire onClick={ajouter}>Ajouter</BoutonSecondaire>
+            </div>
+        </div>
     );
 }
 
@@ -296,14 +620,41 @@ const styles = {
     telephone: { font: `600 20px ${font}`, color: C.forest, letterSpacing: '0.02em' },
     motif: { fontSize: 13, color: C.amber },
     secondaire: { fontSize: 14, color: C.soft },
+
+    note: { padding: '12px 14px', marginTop: 12 },
+    champNote: {
+        width: '100%', font: `15px/1.5 ${font}`, color: C.ink,
+        border: `1px solid ${C.sageLine}`, borderRadius: 8,
+        padding: '9px 11px', background: C.paper, resize: 'vertical',
+        outlineColor: C.forest,
+    },
+    noteBas: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginTop: 9, flexWrap: 'wrap' },
+    noteAide: { fontSize: 13, color: C.soft },
+    noteErreur: { color: C.red },
+
     vigilance: { padding: '16px 20px', marginTop: 14, background: '#FBFCFA', borderColor: C.sageLine },
+    vigilanceHaut: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 12 },
     bloc: { marginBottom: 14 },
     titreBloc: { fontSize: 11.5, textTransform: 'uppercase', letterSpacing: '0.06em', color: C.soft, fontWeight: 700, marginBottom: 7 },
-    etiquettes: { display: 'flex', gap: 6, flexWrap: 'wrap' },
-    note: { fontSize: 14.5, color: C.ink, lineHeight: 1.5, whiteSpace: 'pre-wrap' },
-    tache: { display: 'flex', alignItems: 'baseline', gap: 9, marginBottom: 6 },
-    tacheTexte: { fontSize: 14, color: C.ink },
+    etiquettes: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' },
+    etiquetteEditable: { display: 'inline-flex', alignItems: 'center', gap: 2 },
+    retirer: { border: 'none', background: 'transparent', color: C.soft, cursor: 'pointer', fontSize: 16, lineHeight: 1, padding: '0 2px' },
+    ajout: { display: 'flex', gap: 8, marginTop: 8, alignItems: 'center' },
+    champAjout: { flex: '0 1 260px', font: `14px ${font}`, color: C.ink, padding: '7px 10px', border: `1px solid ${C.sageLine}`, borderRadius: 8, background: C.card, outlineColor: C.forest },
+    note_sav: { fontSize: 14.5, color: C.ink, lineHeight: 1.5, whiteSpace: 'pre-wrap' },
+    rienASignaler: { fontSize: 14, color: C.soft, fontStyle: 'italic' },
+    erreurBloc: { fontSize: 13.5, color: C.red, marginBottom: 10 },
+    actions: { display: 'flex', gap: 8, justifyContent: 'flex-end' },
+    tache: { display: 'flex', alignItems: 'center', gap: 9, marginBottom: 6, flexWrap: 'wrap' },
+    tacheTexte: { fontSize: 14, color: C.ink, flex: 1, minWidth: 200 },
     tacheDate: { color: C.soft, fontSize: 13 },
+
+    boutonPrincipal: {
+        font: `600 14px ${font}`, color: '#FFFFFF', background: C.forest,
+        border: 'none', borderRadius: 8, padding: '8px 15px', cursor: 'pointer',
+    },
+    boutonInactif: { background: C.sageLine, color: C.soft, cursor: 'default' },
+
     section: { marginTop: 26 },
     commande: { padding: '14px 18px', marginBottom: 10 },
     commandeHaut: { display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' },

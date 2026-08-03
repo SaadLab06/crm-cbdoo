@@ -304,7 +304,56 @@ trancher a froid, hors etape 0.**
 
 ---
 
-## 5. Recapitulatif des controles au demarrage
+## 5. Ce que l'appli ecrit sur le poste de Jay
+
+Depuis l'etape 2, l'appli conserve des **brouillons de note** dans le
+`localStorage` du navigateur, sous les cles `crm-brouillon-note-<id>`.
+
+### Ce qu'ils contiennent
+
+Le texte que Jay est en train de taper apres un appel : **des donnees clients
+en clair, sur le disque du poste**. Ce n'est pas chiffre, et ca n'a pas a
+l'etre — le poste est le sien, et le navigateur y est deja connecte a
+l'application avec un cookie de 30 jours.
+
+### Pourquoi ils existent
+
+Jay vient de raccrocher et tape trois lignes. Sans brouillon, elles
+disparaissent si l'enregistrement echoue, si la session a expire, s'il ferme
+l'onglet par reflexe, ou si le navigateur plante. **Une note perdue est
+invisible et definitive** : personne ne saura jamais qu'elle a existe.
+
+### Quand ils sont effaces
+
+| Evenement | Brouillon efface ? |
+|---|---|
+| La note est enregistree avec succes | **oui**, immediatement |
+| Jay clique « Se deconnecter » | **oui**, tous les brouillons |
+| L'enregistrement echoue | non — c'est tout l'interet |
+| La session expire | non — le texte doit survivre a la reconnexion |
+| Rechargement, fermeture d'onglet, plantage | non |
+
+La deconnexion explicite est traitee comme un geste par lequel Jay dit qu'il
+quitte le poste. L'expiration de session, elle, ne veut rien dire de tel :
+elle arrive toute seule, souvent au mauvais moment.
+
+### Ce qui n'est PAS conserve sur le poste
+
+Ni mot de passe, ni empreinte, ni donnee de commande, ni contenu de fiche. Le
+cookie de session lui-meme ne contient que `{"ouvert":true,"vu":...}` —
+section 2. Seul le brouillon en cours de saisie est stocke.
+
+### A ne pas « corriger »
+
+`src/brouillon.js` porte un avertissement en tete. La restriction habituelle
+sur `localStorage` vise les artefacts executes en bac a sable, ou l'API
+n'existe pas. **Elle ne s'applique pas ici** : cette appli tourne sur son
+propre domaine, dans un vrai navigateur. Retirer `localStorage` de ce fichier
+retirerait la seule protection contre la perte d'une note.
+
+---
+
+## 6. Recapitulatif des controles au demarrage
 
 L'appli sort en **code 1**, sans servir une seule requete, si :
 
