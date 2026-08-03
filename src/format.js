@@ -100,6 +100,49 @@ export function prioriteTache(priorite) {
     }[priorite] ?? { texte: priorite, ton: 'ink' };
 }
 
+/** 154 -> « 2 min 34 s ». Les deux sources rendent des secondes. */
+export function duree(secondes) {
+    if (secondes === null || secondes === undefined) return null;
+    if (secondes < 60) return `${secondes} s`;
+    const m = Math.floor(secondes / 60);
+    const s = secondes % 60;
+    return s === 0 ? `${m} min` : `${m} min ${s} s`;
+}
+
+/**
+ * interactions.type accepte NEUF valeurs, contraintes par un CHECK en base.
+ * note_vocale est la note que Jay saisit apres un appel : c'est une ligne
+ * autonome, jamais une modification de la ligne d'appel.
+ *
+ * Contrairement a commandes.statut, cette liste EST fermee par le schema :
+ * une valeur inconnue serait un changement de contrainte, pas une surprise
+ * WooCommerce. On garde quand meme un repli, au meme prix.
+ */
+export function typeInteraction(type) {
+    return {
+        appel_entrant: { texte: 'Appel reçu', ton: 'sage' },
+        appel_sortant: { texte: 'Appel passé', ton: 'sage' },
+        appel_manque: { texte: 'Appel manqué', ton: 'red' },
+        sms_recu: { texte: 'SMS reçu', ton: 'blue' },
+        sms_envoye: { texte: 'SMS envoyé', ton: 'blue' },
+        mail_recu: { texte: 'E-mail reçu', ton: 'ink' },
+        mail_envoye: { texte: 'E-mail envoyé', ton: 'ink' },
+        chat: { texte: 'Chat', ton: 'ink' },
+        note_vocale: { texte: 'Note', ton: 'amber' },
+    }[type] ?? { texte: type, ton: 'ink' };
+}
+
+/**
+ * Appel venant de vue_appels_rattaches, pas encore repris dans interactions.
+ * issue vaut joint, manque ou sortant — en_cours est exclu par la vue, qui
+ * filtre sur est_termine.
+ */
+export function issueAppel(sens, issue) {
+    if (issue === 'manque') return { texte: 'Appel manqué', ton: 'red' };
+    if (sens === 'sortant') return { texte: 'Appel passé', ton: 'sage' };
+    return { texte: 'Appel reçu', ton: 'sage' };
+}
+
 export const tons = {
     sage: { bg: C.sage, fg: C.forestDark, bd: C.sageLine },
     amber: { bg: C.amberBg, fg: C.amber, bd: '#E8D3AE' },

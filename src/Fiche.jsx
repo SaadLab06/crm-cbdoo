@@ -7,7 +7,8 @@
 //   1. Identite    — qui est au telephone
 //   2. Vigilance   — note_sav, evite, aime, taches ouvertes
 //   3. Commandes   — « ou est ma commande » est la question dominante
-//   4. Timeline    — le contexte (a venir)
+//   4. Historique  — le contexte, en dernier car il se parcourt, il ne se
+//                    consulte pas d'un coup d'oeil
 //
 // La vigilance passe AVANT les commandes, et c'est contre-intuitif. Raison :
 // ignorer l'etat d'une commande coute une seconde de silence, on la lit et on
@@ -24,7 +25,7 @@ import { lireFiche } from './api.js';
 import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
 import {
     telephoneLisible, motifTelephone, dateCourte, dateHeure,
-    euros, statutCommande, prioriteTache,
+    euros, statutCommande, prioriteTache, duree, typeInteraction, issueAppel,
 } from './format.js';
 
 export default function Fiche({ clientId, surRetour, surErreurDonnees }) {
@@ -95,12 +96,10 @@ export default function Fiche({ clientId, surRetour, surErreurDonnees }) {
                 </section>
             )}
 
-            {/* --- 4. TIMELINE — a venir --------------------------------- */}
+            {/* --- 4. TIMELINE ------------------------------------------- */}
             <section style={styles.section}>
-                <TitreSection titre="Historique des échanges" />
-                <Carte><Vide>
-                    L’historique des appels, SMS et messages sera disponible prochainement.
-                </Vide></Carte>
+                <TitreSection titre="Historique" />
+                <Timeline entrees={donnees.timeline ?? []} />
             </section>
         </div>
     );
@@ -208,7 +207,13 @@ function CarteCommande({ commande, complete }) {
                     ? <>Transporteur : <strong>{commande.transporteur}</strong></>
                     : 'Transporteur non renseigné'}
                 {commande.tracking && <> · suivi <strong>{commande.tracking}</strong></>}
-                {commande.mode_livraison && <> · {commande.mode_livraison}</>}
+                {/* transporteur et mode_livraison portent souvent la MEME
+                    valeur — « Colissimo Domicile (1 a 3 jours) » dans les deux
+                    colonnes. Les afficher tous les deux donnait un doublon.
+                    On ne montre le mode que s'il apporte quelque chose. */}
+                {commande.mode_livraison
+                    && commande.mode_livraison !== commande.transporteur
+                    && <> · {commande.mode_livraison}</>}
             </div>
 
             {complete && (
@@ -225,6 +230,59 @@ function CarteCommande({ commande, complete }) {
             )}
         </Carte>
     );
+}
+
+/**
+ * Historique : appels, SMS, mails, notes et commandes, du plus recent au plus
+ * ancien. Le serveur a deja trie et dedoublonne — voir le commentaire de
+ * GET /api/clients/:id, qui explique pourquoi les appels viennent de DEUX
+ * sources et pourquoi il ne faut pas en supprimer une.
+ */
+function Timeline({ entrees }) {
+    if (entrees.length === 0) {
+        return <Carte><Vide>
+            Aucun échange enregistré avec ce client pour le moment.
+        </Vide></Carte>;
+    }
+
+    return (
+        <Carte>
+            {entrees.map((e, i) => (
+                <div key={e.cle} style={{
+                    ...styles.entree,
+                    borderTop: i === 0 ? 'none' : `1px solid ${C.line}`,
+                }}>
+                    <div style={styles.entreeDate}>{dateHeure(e.date)}</div>
+                    <div style={styles.entreeCorps}>
+                        <div style={styles.entreeHaut}>
+                            <EtiquetteEntree entree={e} />
+                            {e.duree_sec !== null && e.duree_sec !== undefined && (
+                                <span style={styles.entreeMeta}>{duree(e.duree_sec)}</span>
+                            )}
+                            {e.envoye_auto && <Badge ton="ink">automatique</Badge>}
+                        </div>
+                        {e.genre === 'commande' && (
+                            <div style={styles.entreeTexte}>
+                                Commande {e.reference} — {statutCommande(e.statut).texte}
+                                {e.total_cts !== null && <> · {euros(e.total_cts)}</>}
+                            </div>
+                        )}
+                        {e.contenu && <div style={styles.entreeTexte}>{e.contenu}</div>}
+                    </div>
+                </div>
+            ))}
+        </Carte>
+    );
+}
+
+function EtiquetteEntree({ entree }) {
+    if (entree.genre === 'commande') return <Badge ton="blue">Commande</Badge>;
+    if (entree.genre === 'appel') {
+        const a = issueAppel(entree.sens, entree.issue);
+        return <Badge ton={a.ton}>{a.texte}</Badge>;
+    }
+    const t = typeInteraction(entree.type);
+    return <Badge ton={t.ton}>{t.texte}</Badge>;
 }
 
 const styles = {
@@ -255,4 +313,10 @@ const styles = {
     livraison: { marginTop: 8, fontSize: 13.5, color: C.soft },
     lignes: { marginTop: 12, borderTop: `1px solid ${C.line}`, paddingTop: 10 },
     ligneProduit: { display: 'flex', justifyContent: 'space-between', gap: 12, fontSize: 14, padding: '3px 0' },
+    entree: { display: 'flex', gap: 16, padding: '12px 18px' },
+    entreeDate: { flex: '0 0 132px', fontSize: 13, color: C.soft, paddingTop: 2 },
+    entreeCorps: { flex: 1, minWidth: 0 },
+    entreeHaut: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
+    entreeMeta: { fontSize: 13, color: C.soft },
+    entreeTexte: { marginTop: 5, fontSize: 14, color: C.ink, whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
 };

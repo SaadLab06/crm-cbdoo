@@ -389,6 +389,7 @@ app.get('/api/sante', exigerSession, async (req, res) => {
 // ---------------------------------------------------------------------
 
 const LIMITE_RECHERCHE = 50;
+const LIMITE_TIMELINE = 200;
 const MINIMUM_TELEPHONE = 3;
 
 /**
@@ -626,6 +627,107 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
             )
             : { rows: [] };
 
+        // =============================================================
+        // TIMELINE — DEUX SOURCES POUR LES APPELS, ET C'EST VOULU.
+        //
+        // NE SUPPRIME PAS vue_appels_rattaches EN LA CROYANT REDONDANTE.
+        //
+        // Les appels apparaissent a deux endroits :
+        //   - dans `interactions`, ligne creee par n8n depuis les evenements
+        //     Tasker — mais JUSQU'A DEUX MINUTES PLUS TARD ;
+        //   - dans `vue_appels_rattaches`, construite directement sur les
+        //     evenements Tasker bruts, donc disponible immediatement.
+        //
+        // L'appel qui vient de se terminer — celui sur lequel Jay rappelle,
+        // celui qui compte — n'est PAS encore dans `interactions`. Il n'est
+        // visible que par la vue. Retirer cette source ferait disparaitre de
+        // la fiche les appels des deux dernieres minutes, et personne ne s'en
+        // apercevrait avant longtemps.
+        //
+        // Precision utile : la vue filtre sur `est_termine`. L'appel EN COURS
+        // n'est donc dans aucune des deux sources. Ce que la vue apporte,
+        // c'est l'appel qui vient de raccrocher, et celui qui n'a jamais
+        // donne lieu a une interaction.
+        // =============================================================
+        const interactions = await pool.query(
+            `SELECT id, type, date_interaction, duree_sec, contenu,
+                    envoye_auto, source_evenement_id
+               FROM interactions
+              WHERE client_id = $1
+              ORDER BY date_interaction DESC
+              LIMIT $2`,
+            [id, LIMITE_TIMELINE]
+        );
+
+        // client_id = $1 exclut par construction les appels sans fiche.
+        // On ne se sert JAMAIS de nb_fiches_rattachees : ce compteur vaut 1,
+        // et non 0, pour un appel sans fiche — c'est un count(*) calcule
+        // apres un LEFT JOIN, la ligne orpheline se compte elle-meme.
+        // Le test d'un appel orphelin est client_id IS NULL, jamais ce nombre.
+        //
+        // EXTRACT(EPOCH ...) rend des secondes plutot qu'un interval : `pg`
+        // transforme un interval en objet, ce qui obligerait le front a
+        // connaitre sa forme. Les deux sources rendent ainsi la meme unite.
+        const appels = await pool.query(
+            `SELECT appel_id, premier_evenement_id, numero, sens, issue,
+                    t_debut, EXTRACT(EPOCH FROM duree)::int AS duree_sec
+               FROM vue_appels_rattaches
+              WHERE client_id = $1
+              ORDER BY t_debut DESC
+              LIMIT $2`,
+            [id, LIMITE_TIMELINE]
+        );
+
+        // --- Deduplication -------------------------------------------
+        //
+        // n8n inscrit dans interactions.source_evenement_id le PREMIER
+        // evenement de la session d'appel — celui de la sonnerie — ce qui
+        // correspond au min(id) que la vue expose en premier_evenement_id.
+        // Verifie le 03/08/2026 sur 20 lignes, sans exception.
+        //
+        // MAIS AUCUNE CONTRAINTE NE LE GARANTIT. La deduplication est donc
+        // ecrite pour DEGRADER DU BON COTE : on retire une ligne de la VUE
+        // quand une interaction la represente deja. Si la correspondance
+        // cessait d'etre vraie, plus rien ne serait retire et les appels
+        // s'afficheraient EN DOUBLE — genant, mais lisible.
+        // L'ecrire dans l'autre sens ferait DISPARAITRE des appels, ce qui ne
+        // se verrait pas. En cas de doute, on MONTRE.
+        const dejaDansInteractions = new Set(
+            interactions.rows
+                .filter((i) => i.source_evenement_id !== null)
+                .map((i) => String(i.source_evenement_id))
+        );
+
+        const timeline = [
+            ...interactions.rows.map((i) => ({
+                genre: 'interaction',
+                date: i.date_interaction,
+                type: i.type,
+                duree_sec: i.duree_sec,
+                contenu: i.contenu,
+                envoye_auto: i.envoye_auto,
+                cle: `i-${i.id}`,
+            })),
+            ...appels.rows
+                .filter((a) => !dejaDansInteractions.has(String(a.premier_evenement_id)))
+                .map((a) => ({
+                    genre: 'appel',
+                    date: a.t_debut,
+                    sens: a.sens,
+                    issue: a.issue,
+                    duree_sec: a.duree_sec,
+                    cle: `a-${a.appel_id}`,
+                })),
+            ...commandes.rows.map((o) => ({
+                genre: 'commande',
+                date: o.date_commande,
+                reference: o.numero_affiche ?? o.id,
+                statut: o.statut,
+                total_cts: o.total_cts,
+                cle: `c-${o.id}`,
+            })),
+        ].sort((a, b) => new Date(b.date) - new Date(a.date));
+
         res.json({
             client: fiche.rows[0],
             taches: taches.rows,
@@ -633,9 +735,7 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
                 ...o,
                 lignes: lignes.rows.filter((l) => l.commande_id === o.id),
             })),
-            // La timeline arrivera ici, une fois tranchee la deduplication
-            // entre interactions et vue_appels_rattaches.
-            timeline: null,
+            timeline,
         });
     } catch (err) {
         console.error('[clients] fiche impossible :', err.message);
