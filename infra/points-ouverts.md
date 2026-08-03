@@ -54,7 +54,15 @@ sur `taches (client_id, type) WHERE statut = 'a_faire'`. Il ferait echouer
 l'insertion de n8n au lieu de la prevenir, ce qui casserait le workflow au
 lieu de le corriger.
 
-**Hors perimetre du Lot 3.** A traiter avant l'etape 3, pas avant.
+**STATUT AU 03/08/2026 : la voie retenue est la seconde, et l'echeance a
+avance.** Ce n'est plus un sujet d'etape 3 mais un **PREREQUIS DE L'ETAPE 2** :
+livrer la cloture de tache sans ce correctif livrerait une fonctionnalite qui
+frustre des le premier usage.
+
+La specification complete de la modification n8n — emplacement, requete,
+verifications — est dans **`infra/n8n-tache-rappeler.md`**. La modification
+elle-meme est faite par l'humain : Claude ne touche pas aux workflows de
+production.
 
 ### 2. Autres points ouverts, documentes ailleurs
 
