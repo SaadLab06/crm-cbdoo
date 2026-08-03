@@ -381,6 +381,270 @@ app.get('/api/sante', exigerSession, async (req, res) => {
 
 
 // ---------------------------------------------------------------------
+// 4 bis. Lecture seule — recherche et fiche client. ETAPE 1.
+//
+// AUCUNE ECRITURE ici, et ce n'est pas seulement une convention : crm_web n'a
+// d'INSERT et d'UPDATE que sur clients, taches et interactions, et l'etape 1
+// ne s'en sert pas. La note apres appel et les taches sont l'etape 2.
+// ---------------------------------------------------------------------
+
+const LIMITE_RECHERCHE = 50;
+const MINIMUM_TELEPHONE = 3;
+
+/**
+ * Neutralise les jokers de LIKE dans une saisie utilisateur.
+ * Sans ca, un `%` tape par Jay renvoie tout le fichier client, et un `_`
+ * remplace silencieusement un caractere quelconque.
+ * L'antislash passe en premier, sinon il echapperait les echappements poses
+ * juste apres.
+ */
+function echapperLike(saisie) {
+    return saisie.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+}
+
+/**
+ * Reduit une saisie de telephone au suffixe significatif.
+ *
+ * ON NORMALISE LA SAISIE, JAMAIS LA COLONNE. clients.telephone est en E.164
+ * sans separateur — +33642187703 — donc une comparaison par suffixe suffit et
+ * aucune fonction n'est appliquee a la colonne.
+ *
+ *   06 42 18 77 03  ->  0642187703  ->  642187703
+ *   +33 6 42 18 77 03 -> 33642187703 -> 33642187703
+ *   42 18 77 03     ->  42187703    ->  42187703
+ *
+ * Le prefixe 33 n'est deliberement PAS retire : ca casserait les numeros
+ * etrangers, dont l'existence est attestee par le motif pays_hors_perimetre:XX
+ * de clients.telephone_motif.
+ *
+ * Rend null en dessous de MINIMUM_TELEPHONE chiffres : sinon `LIKE '%0'`
+ * ramenerait presque tout le fichier.
+ */
+function suffixeTelephone(saisie) {
+    let chiffres = saisie.replace(/\D/g, '');
+    if (chiffres.startsWith('0')) chiffres = chiffres.slice(1);
+    return chiffres.length >= MINIMUM_TELEPHONE ? chiffres : null;
+}
+
+/**
+ * GET /api/clients?q=
+ *
+ * DEUX REQUETES, PAS UNE. La premiere cherche des clients, la seconde des
+ * commandes par leur numero. Les fusionner en une seule imposerait un OR sur
+ * une jointure et rendrait illisible le cas de la commande orpheline.
+ * Assemblage en JS, comme pour la timeline : a 15 clients et 16 commandes,
+ * le cout est nul et chaque requete se rejoue seule dans DBeaver.
+ *
+ * Les concatenations '%' || $1 || '%' ont lieu DANS PostgreSQL, sur des
+ * parametres lies. Ce n'est pas de la concatenation de chaine cote JS : la
+ * regle des requetes parametrees est respectee, meme si ca y ressemble.
+ */
+app.get('/api/clients', exigerSession, async (req, res) => {
+    const saisie = String(req.query.q ?? '').trim();
+
+    if (saisie.length === 0) {
+        return res.json({ requete: '', resultats: [], tronque: false });
+    }
+
+    const motif = echapperLike(saisie);
+    const suffixe = suffixeTelephone(saisie);
+
+    try {
+        // --- 1. Clients par nom, email, telephone, telephone_brut ---------
+        //
+        // telephone_brut n'est pas du zele : clients.telephone est NULL quand
+        // la normalisation a echoue, et c'est exactement le cas ou Jay ne
+        // retrouve pas la fiche. Elle est vide sur les fiches anterieures au
+        // 31/07/2026, donc inutile aujourd'hui et decisive le jour venu.
+        // Le regexp_replace impose un balayage complet : sans importance sur
+        // 15 lignes, a savoir si la table grossit.
+        const clients = await pool.query(
+            `SELECT c.id, c.nom, c.email, c.telephone, c.telephone_motif, c.ville,
+                    (SELECT count(*)::int FROM commandes o WHERE o.client_id = c.id)
+                        AS nb_commandes,
+                    (SELECT max(o.date_commande) FROM commandes o WHERE o.client_id = c.id)
+                        AS derniere_commande
+               FROM clients c
+              WHERE c.nom   ILIKE '%' || $1 || '%' ESCAPE '\\'
+                 OR c.email ILIKE '%' || $1 || '%' ESCAPE '\\'
+                 OR ($2::text IS NOT NULL AND c.telephone LIKE '%' || $2)
+                 OR ($2::text IS NOT NULL AND regexp_replace(
+                        coalesce(c.telephone_brut, ''), '[^0-9]', '', 'g') LIKE '%' || $2)
+              ORDER BY c.nom
+              LIMIT $3`,
+            [motif, suffixe, LIMITE_RECHERCHE]
+        );
+
+        // --- 2. Commandes par numero -------------------------------------
+        //
+        // commandes.id et numero_affiche sont tous deux du texte. Jay a l'un
+        // ou l'autre sous les yeux selon qu'il lit un mail client ou Woo.
+        // LEFT JOIN volontaire : une commande peut n'avoir AUCUN client, la
+        // cle etrangere etant en ON DELETE SET NULL.
+        const commandes = suffixe || saisie.length >= MINIMUM_TELEPHONE
+            ? await pool.query(
+                `SELECT o.id, o.numero_affiche, o.date_commande, o.statut,
+                        o.total_cts, o.transporteur, o.tracking,
+                        o.client_id, c.nom AS client_nom
+                   FROM commandes o
+                   LEFT JOIN clients c ON c.id = o.client_id
+                  WHERE o.id             ILIKE '%' || $1 || '%' ESCAPE '\\'
+                     OR o.numero_affiche ILIKE '%' || $1 || '%' ESCAPE '\\'
+                  ORDER BY o.date_commande DESC
+                  LIMIT $2`,
+                [motif, LIMITE_RECHERCHE]
+            )
+            : { rows: [] };
+
+        // --- 3. Assemblage ------------------------------------------------
+        const resultats = clients.rows.map((c) => ({ type: 'client', ...c }));
+        const dejaLa = new Set(resultats.map((r) => r.id));
+        const orphelines = [];
+
+        for (const o of commandes.rows) {
+            if (o.client_id === null) {
+                // Commande sans fiche. Elle EXISTE, il faut donc afficher
+                // quelque chose d'utile plutot que rien : le detail part avec
+                // le resultat pour que Jay puisse repondre au telephone.
+                orphelines.push(o);
+            } else if (!dejaLa.has(o.client_id)) {
+                dejaLa.add(o.client_id);
+                resultats.push({
+                    type: 'client',
+                    id: o.client_id,
+                    nom: o.client_nom,
+                    email: null, telephone: null, telephone_motif: null, ville: null,
+                    nb_commandes: null, derniere_commande: o.date_commande,
+                    // Explique pourquoi cette fiche apparait alors que la
+                    // saisie ne ressemble ni a un nom ni a un numero.
+                    trouve_par_commande: o.numero_affiche ?? o.id,
+                });
+            }
+        }
+
+        // Les lignes des commandes orphelines, pour que la carte soit utile.
+        // Une requete de plus, et seulement s'il y en a.
+        if (orphelines.length > 0) {
+            const lignes = await pool.query(
+                `SELECT commande_id, produit, quantite, prix_unitaire_cts
+                   FROM lignes_commande
+                  WHERE commande_id = ANY($1::text[])
+                  ORDER BY id`,
+                [orphelines.map((o) => o.id)]
+            );
+            for (const o of orphelines) {
+                o.lignes = lignes.rows.filter((l) => l.commande_id === o.id);
+            }
+        }
+
+        res.json({
+            requete: saisie,
+            resultats,
+            commandes_orphelines: orphelines,
+            tronque: clients.rows.length >= LIMITE_RECHERCHE
+                  || commandes.rows.length >= LIMITE_RECHERCHE,
+        });
+    } catch (err) {
+        console.error('[clients] recherche impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * GET /api/clients/:id — la fiche.
+ *
+ * L'ORDRE DES DONNEES RENDUES SUIT L'ORDRE D'AFFICHAGE, et cet ordre est
+ * classe PAR COUT DE L'ERREUR, pas par logique du modele de donnees.
+ * NE PAS « RANGER » CES BLOCS :
+ *
+ *   1. identite       — qui est au telephone
+ *   2. vigilance      — note_sav, evite, aime, taches ouvertes
+ *   3. commandes      — « ou est ma commande » est la question dominante
+ *   4. timeline       — le contexte, a l'etape 1 bis
+ *
+ * La vigilance passe AVANT les commandes. Ignorer l'etat d'une commande coute
+ * une seconde de silence, on la lit et on repond. Dire a quelqu'un une chose
+ * qu'il fallait eviter de lui dire ne se rattrape pas. C'est le seul bloc ou
+ * l'ignorance cause un dommage actif.
+ *
+ * Requetes SEQUENTIELLES et non paralleles : le pool est a max 5, et une
+ * seule fiche en consommerait presque tout. A cette volumetrie l'enchainement
+ * coute quelques millisecondes.
+ */
+app.get('/api/clients/:id', exigerSession, async (req, res) => {
+    // clients.id est un integer. On refuse ici plutot que de laisser
+    // PostgreSQL lever une erreur de type sur un parametre invalide.
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+
+    try {
+        const fiche = await pool.query(
+            `SELECT id, nom, email, telephone, telephone_brut, telephone_type,
+                    telephone_motif, ville, note_sav, aime, evite, cree_le, maj_le
+               FROM clients WHERE id = $1`,
+            [id]
+        );
+        if (fiche.rows.length === 0) {
+            return res.status(404).json({ erreur: 'fiche introuvable' });
+        }
+
+        // Taches ouvertes. Ajoutees au perimetre : une tache a_faire est une
+        // PROMESSE faite a ce client, et ne pas la voir pendant qu'on lui
+        // parle est exactement ce que le CRM existe pour eviter.
+        // statut n'a que deux valeurs, a_faire et fait : pas d'etat
+        // intermediaire a gerer.
+        const taches = await pool.query(
+            `SELECT id, type, detail, priorite, cree_le, commande_id
+               FROM taches
+              WHERE client_id = $1 AND statut = 'a_faire'
+              ORDER BY CASE priorite WHEN 'haute' THEN 0 WHEN 'moyenne' THEN 1 ELSE 2 END,
+                       cree_le`,
+            [id]
+        );
+
+        const commandes = await pool.query(
+            `SELECT id, numero_affiche, date_commande, date_paiement, statut, primo,
+                    paiement, transporteur, tracking, mode_livraison,
+                    total_cts, port_cts, source
+               FROM commandes
+              WHERE client_id = $1
+              ORDER BY date_commande DESC`,
+            [id]
+        );
+
+        // Les lignes de TOUTES les commandes en une requete, redistribuees en
+        // JS. Une requete par commande serait N+1 pour rien.
+        const lignes = commandes.rows.length > 0
+            ? await pool.query(
+                `SELECT id, commande_id, produit, quantite, prix_unitaire_cts
+                   FROM lignes_commande
+                  WHERE commande_id = ANY($1::text[])
+                  ORDER BY id`,
+                [commandes.rows.map((o) => o.id)]
+            )
+            : { rows: [] };
+
+        res.json({
+            client: fiche.rows[0],
+            taches: taches.rows,
+            commandes: commandes.rows.map((o) => ({
+                ...o,
+                lignes: lignes.rows.filter((l) => l.commande_id === o.id),
+            })),
+            // La timeline arrivera ici, une fois tranchee la deduplication
+            // entre interactions et vue_appels_rattaches.
+            timeline: null,
+        });
+    } catch (err) {
+        console.error('[clients] fiche impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+
+// ---------------------------------------------------------------------
 // 5. Replis.
 // ---------------------------------------------------------------------
 

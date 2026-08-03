@@ -82,6 +82,7 @@ export default function App() {
             surReessayer={verifierBase}
             verificationEnCours={verificationEnCours}
             surDeconnexion={deconnecter}
+            surSessionExpiree={() => setConnecte(false)}
         />
     );
 }

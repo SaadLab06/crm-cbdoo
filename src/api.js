@@ -52,3 +52,15 @@ export const seDeconnecter = () =>
     appelerApi('/api/logout', { methode: 'POST' });
 
 export const lireSante = () => appelerApi('/api/sante');
+
+/**
+ * Recherche clients — nom, e-mail, telephone, numero de commande.
+ *
+ * encodeURIComponent est indispensable : sans lui, un `&` ou un `+` tape par
+ * Jay serait interprete comme un separateur d'URL. Un `+` est frequent, les
+ * numeros etant parfois copies au format international.
+ */
+export const rechercherClients = (q) =>
+    appelerApi(`/api/clients?q=${encodeURIComponent(q)}`);
+
+export const lireFiche = (id) => appelerApi(`/api/clients/${id}`);
