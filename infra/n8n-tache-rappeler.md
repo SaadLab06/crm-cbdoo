@@ -72,8 +72,51 @@ WHERE NOT EXISTS (
        AND ( c.telephone     = $5
           OR t.numero_inconnu = $5 )
 )
+ON CONFLICT DO NOTHING
 RETURNING id;
 ```
+
+### LES DEUX GARDE-FOUS SONT NECESSAIRES. NE PAS EN RETIRER UN.
+
+**Correction du 03/08/2026.** La premiere version de cette specification
+proposait de REMPLACER l'insertion existante par le `NOT EXISTS`, ce qui
+aurait supprime le `ON CONFLICT DO NOTHING` d'origine. **Ca aurait introduit
+une boucle de recreation toutes les deux minutes.** L'erreur venait d'avoir lu
+`ON CONFLICT` comme une simple protection contre les doublons, alors qu'il
+remplit une seconde fonction, invisible tant qu'on ne regarde pas le
+declencheur.
+
+Le workflow est declenche **toutes les 2 minutes** et **balaie
+`vue_appels_rattaches` en entier, sans filtre de date**. Chaque passage
+reexamine donc tous les appels manques de l'historique, y compris ceux traites
+il y a des semaines.
+
+Les deux clauses repondent a deux questions differentes :
+
+| Clause | Question posee | Ce qu'elle empeche |
+|---|---|---|
+| `ON CONFLICT DO NOTHING` sur `uq_taches_source` | **Cet EVENEMENT a-t-il deja produit une tache ?** | Le RETRAITEMENT : recreer une tache pour un appel deja traite, a chaque balayage |
+| `NOT EXISTS` sur le numero | **Cette PERSONNE a-t-elle deja un rappel ouvert ?** | L'EMPILEMENT : sept taches pour sept appels manques du meme numero |
+
+**Le point qui rend le `ON CONFLICT` irremplacable** : le `NOT EXISTS` filtre
+sur `t.statut = 'a_faire'`. Des que Jay **clot** la tache, ce filtre ne trouve
+plus rien — la condition redevient vraie, et le balayage suivant recreerait une
+tache pour chacun des appels manques historiques de ce numero. Une tache close
+reviendrait donc au bout de deux minutes, indefiniment, et clore ne servirait
+plus a rien.
+
+`ON CONFLICT`, lui, s'appuie sur `uq_taches_source (source_evenement_id,
+COALESCE(client_id, 0))` — une cle **immuable**, qui ne depend pas du statut.
+La ligne close reste en base, l'index la voit toujours, la reinsertion est donc
+refusee pour toujours.
+
+Autrement dit : `NOT EXISTS` seul serait **strictement pire que l'existant**.
+Il reglerait l'empilement et creerait une panne plus grave a sa place.
+
+> Si un jour quelqu'un juge le `ON CONFLICT` redondant parce que le `NOT
+> EXISTS` « fait deja le travail » : les deux ne portent pas sur la meme
+> chose. L'un identifie un evenement, l'autre un etat. L'etat change, pas
+> l'evenement.
 
 | Parametre | Contenu |
 |---|---|
@@ -233,11 +276,37 @@ SELECT count(*) FROM interactions
 ramene la tache a 1 mais l'interaction a 1 aussi n'a pas dedoublonne : il a
 supprime de l'historique.
 
-### 6.3 Essai apres cloture
+### 6.3 Essai apres cloture — DEUX controles, pas un
 
-Passer la tache a `fait`, puis provoquer un troisieme appel manque. **Une
-nouvelle tache doit apparaitre** : le garde-fou ne regarde que les taches
-`a_faire`, une promesse tenue ne doit pas empecher la suivante.
+**Premier controle : la cloture ne doit RIEN ressusciter.**
+
+Passer la tache a `fait`, puis **attendre au moins 4 minutes**, soit deux
+balayages complets. **Aucune tache ne doit reapparaitre.**
+
+C'est le test du garde-fou `ON CONFLICT`, et le seul qui detecte la boucle de
+recreation decrite en section 3. Le `NOT EXISTS` seul echouerait ici : la
+tache close ne satisfait plus son filtre `statut = 'a_faire'`, et tous les
+appels manques historiques de ce numero redeviendraient eligibles.
+
+```sql
+SELECT count(*) FROM taches
+ WHERE type = 'rappeler' AND statut = 'a_faire'
+   AND numero_inconnu = '+33XXXXXXXXX';
+```
+
+Attendu : `0`, et il doit le rester au balayage suivant. Si le compte remonte
+a 1 sans nouvel appel, le `ON CONFLICT` a ete perdu.
+
+**Second controle : un NOUVEL appel doit bien creer une tache.**
+
+Provoquer ensuite un troisieme appel manque. **Une nouvelle tache doit
+apparaitre** : c'est un evenement inedit, absent de `uq_taches_source`, et le
+`NOT EXISTS` ne trouve aucune tache ouverte. Une promesse tenue ne doit pas
+empecher la suivante.
+
+Les deux controles ensemble prouvent que les garde-fous se completent au lieu
+de se recouvrir : le premier verifie qu'on ne retraite pas le passe, le second
+qu'on n'ignore pas le present.
 
 ### 6.4 Detecteur de regression, a rejouer plus tard
 
