@@ -390,7 +390,12 @@ app.get('/api/sante', exigerSession, async (req, res) => {
 
 const LIMITE_RECHERCHE = 50;
 const LIMITE_TIMELINE = 200;
+const LIMITE_FILE = 200;
 const MINIMUM_TELEPHONE = 3;
+
+// Au-dela de ce silence, pendant les heures ouvrees, le telephone est
+// presume deconnecte. Voir GET /api/file-du-jour.
+const SILENCE_TASKER_ALERTE = '2 hours';
 
 /**
  * Neutralise les jokers de LIKE dans une saisie utilisateur.
@@ -767,6 +772,100 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
         });
     } catch (err) {
         console.error('[clients] fiche impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+
+/**
+ * GET /api/file-du-jour — l'ecran d'accueil de Jay. ETAPE 3.
+ *
+ * Toutes les taches `a_faire`, avec de quoi decider laquelle traiter en
+ * premier. Aucune ecriture : on ouvre la fiche pour agir.
+ *
+ * DEUX REQUETES, pas une jointure de plus : la file d'un cote, la sante du
+ * canal Tasker de l'autre. Elles repondent a deux questions independantes, et
+ * la seconde doit arriver MEME si la premiere ne rend rien — c'est tout
+ * l'interet, voir plus bas.
+ */
+app.get('/api/file-du-jour', exigerSession, async (req, res) => {
+    try {
+        // --- 1. Les taches -----------------------------------------------
+        //
+        // LEFT JOIN : une tache peut n'avoir AUCUN client. taches_check impose
+        // seulement qu'un de client_id / numero_inconnu soit renseigne. Ces
+        // lignes-la sont des appels manques de gens sans fiche — souvent les
+        // plus urgents a rappeler, justement parce qu'on ne sait rien d'eux.
+        //
+        // Le compte d'appels manques se lit dans vue_appels_tasker et NON dans
+        // vue_appels_rattaches : la seconde joint les clients, donc un numero
+        // partage par plusieurs fiches y produirait plusieurs lignes pour un
+        // meme appel et gonflerait le compte. vue_appels_tasker a exactement
+        // une ligne par session d'appel. `issue = 'manque'` implique de toute
+        // facon une session terminee.
+        //
+        // t_debut >= t.cree_le : on compte les appels DEPUIS la creation de la
+        // tache, pas depuis toujours. Sinon un client qui appelle souvent
+        // trainerait un compteur historique qui ne dirait plus rien de sa
+        // journee.
+        const taches = await pool.query(
+            `SELECT t.id, t.type, t.detail, t.priorite, t.cree_le, t.commande_id,
+                    t.client_id, t.numero_inconnu,
+                    c.nom AS client_nom, c.ville AS client_ville,
+                    COALESCE(c.telephone, t.numero_inconnu) AS numero,
+                    (SELECT count(*)::int
+                       FROM vue_appels_tasker a
+                      WHERE a.issue = 'manque'
+                        AND a.numero = COALESCE(c.telephone, t.numero_inconnu)
+                        AND a.t_debut >= t.cree_le) AS nb_appels_manques
+               FROM taches t
+               LEFT JOIN clients c ON c.id = t.client_id
+              WHERE t.statut = 'a_faire'
+              ORDER BY CASE t.priorite WHEN 'haute' THEN 0 WHEN 'moyenne' THEN 1 ELSE 2 END,
+                       nb_appels_manques DESC,
+                       t.cree_le
+              LIMIT $1`,
+            [LIMITE_FILE]
+        );
+
+        // --- 2. La sante du canal Tasker ---------------------------------
+        //
+        // CE BLOC EST LA PARTIE LA PLUS IMPORTANTE DE L'ECRAN, et c'est
+        // contre-intuitif puisqu'il ne concerne aucune tache.
+        //
+        // Une file vide est une bonne nouvelle — sauf si elle est vide parce
+        // que le telephone de Jay ne parle plus au serveur. Les deux
+        // produisent le MEME ecran serein. Sans ce bloc, une chaine morte
+        // depuis trois jours ressemble a une journee calme, et Jay rentre chez
+        // lui.
+        //
+        // L'alerte ne se declenche que pendant la fenetre 8h-20h59, heure de
+        // Paris : hors de ces heures, le silence est normal et une alerte
+        // permanente la nuit apprendrait a l'ignorer le jour.
+        // Le seuil passe en PARAMETRE et non par interpolation, bien qu'il
+        // vienne d'une constante du code et non d'une saisie : la regle est
+        // « requetes parametrees, sans exception ». Une exception tolerée
+        // pour une valeur reputee sure est exactement ce qui rend la suivante
+        // discutable. $1::interval convertit le texte en intervalle.
+        const sante = await pool.query(
+            `SELECT max(recu_le) AS dernier_evenement,
+                    (EXTRACT(HOUR FROM now() AT TIME ZONE 'Europe/Paris') BETWEEN 8 AND 20)
+                        AS fenetre_ouverte,
+                    (EXTRACT(HOUR FROM now() AT TIME ZONE 'Europe/Paris') BETWEEN 8 AND 20)
+                        AND (max(recu_le) IS NULL
+                             OR max(recu_le) < now() - $1::interval)
+                        AS silence_anormal
+               FROM evenements_tasker`,
+            [SILENCE_TASKER_ALERTE]
+        );
+
+        res.json({
+            taches: taches.rows,
+            tasker: sante.rows[0],
+            tronque: taches.rows.length >= LIMITE_FILE,
+        });
+    } catch (err) {
+        console.error('[file] lecture impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });

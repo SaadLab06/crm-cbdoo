@@ -38,7 +38,7 @@ import {
     euros, statutCommande, prioriteTache, duree, typeInteraction, issueAppel,
 } from './format.js';
 
-export default function Fiche({ clientId, surRetour, surErreurDonnees }) {
+export default function Fiche({ clientId, surRetour, libelleRetour, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(null);
 
@@ -59,7 +59,7 @@ export default function Fiche({ clientId, surRetour, surErreurDonnees }) {
     if (echec) {
         return (
             <div style={styles.page}>
-                <BoutonSecondaire onClick={surRetour}>← Retour à la recherche</BoutonSecondaire>
+                <BoutonSecondaire onClick={surRetour}>{libelleRetour ?? '← Retour'}</BoutonSecondaire>
                 <Carte style={styles.alerte}>
                     {/* Deux pannes differentes, deux messages differents : une
                         fiche qui n'existe pas n'est pas une base en panne. */}
@@ -102,7 +102,7 @@ export default function Fiche({ clientId, surRetour, surErreurDonnees }) {
 
     return (
         <div style={styles.page}>
-            <BoutonSecondaire onClick={surRetour}>← Retour à la recherche</BoutonSecondaire>
+            <BoutonSecondaire onClick={surRetour}>{libelleRetour ?? '← Retour'}</BoutonSecondaire>
 
             {/* --- 1. IDENTITE ------------------------------------------- */}
             <Identite client={client} nbCommandes={commandes.length} />

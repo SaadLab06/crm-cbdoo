@@ -3,9 +3,9 @@
 // L'ecran affiche est decide ici, pas dans App.jsx : App tranche la SESSION,
 // Accueil tranche la NAVIGATION. Deux questions differentes.
 //
-// A l'etape 1, deux ecrans seulement : la recherche et la fiche. La file du
-// jour viendra a l'etape 3 — elle serait vide aujourd'hui, la tache « Appeler
-// le nouveau client » dependant du Lot 4.
+// Trois ecrans : la FILE DU JOUR — l'accueil —, la recherche, et la fiche.
+// La recherche s'atteint depuis la file, jamais l'inverse : Jay commence sa
+// journee par ce qu'il a a faire, pas devant un champ vide.
 //
 // Les six onglets hors perimetre du prototype — Mails, Regles SAV, Retours,
 // Renvois, Chronopost, Avis — ne sont pas repris : ni visibles, ni vides.
@@ -13,6 +13,7 @@
 
 import { useCallback, useState } from 'react';
 import { C, font } from './palette.js';
+import FileDuJour from './FileDuJour.jsx';
 import Recherche from './Recherche.jsx';
 import Fiche from './Fiche.jsx';
 
@@ -43,23 +44,40 @@ function BandeauBaseInjoignable({ surReessayer, enCours }) {
 export default function Accueil({
     baseJoignable, surReessayer, verificationEnCours, surDeconnexion, surSessionExpiree,
 }) {
-    // null = ecran de recherche ; un identifiant = fiche de ce client.
-    // Pas de routeur : deux ecrans, et l'URL n'a pas a etre partageable —
-    // l'appli est mono-utilisateur et sert a un seul poste.
-    const [ficheOuverte, setFicheOuverte] = useState(null);
+    // Trois ecrans, pas de routeur : l'appli est mono-utilisateur sur un seul
+    // poste, une URL partageable n'a aucun usage.
+    //
+    // LA FILE EST L'ACCUEIL. La recherche s'atteint depuis la file, jamais
+    // l'inverse : Jay commence sa journee par ce qu'il a a faire, pas par un
+    // champ vide.
+    //
+    // { nom: 'file' } | { nom: 'recherche' } | { nom: 'fiche', clientId }
+    const [ecran, setEcran] = useState({ nom: 'file' });
 
     const surErreurDonnees = useCallback((err) => {
         if (err?.name === 'SessionExpiree') surSessionExpiree();
     }, [surSessionExpiree]);
+
+    // Ouvrir une fiche MEMORISE l'ecran d'ou l'on vient : revenir depuis une
+    // fiche ouverte par la recherche doit ramener a la recherche, pas a la
+    // file. Sans ca, chercher un client puis revenir renverrait ailleurs.
+    const ouvrirFiche = useCallback((clientId) => {
+        setEcran((precedent) => ({
+            nom: 'fiche',
+            clientId,
+            origine: precedent.nom === 'recherche' ? 'recherche' : 'file',
+        }));
+    }, []);
+    const retourFile = useCallback(() => setEcran({ nom: 'file' }), []);
 
     return (
         <div style={styles.page}>
             <header style={styles.entete}>
                 <button
                     type="button"
-                    onClick={() => setFicheOuverte(null)}
+                    onClick={retourFile}
                     style={styles.marque}
-                    title="Revenir à la recherche"
+                    title="Revenir à la file du jour"
                 >
                     CRM SAV CBDOO
                 </button>
@@ -72,17 +90,37 @@ export default function Accueil({
                 <BandeauBaseInjoignable surReessayer={surReessayer} enCours={verificationEnCours} />
             )}
 
+            {/*
+              Rendu CONDITIONNEL et non masquage : quitter un ecran le demonte,
+              y revenir le remonte, donc le recharge. C'est ce qui garantit
+              qu'une tache close depuis une fiche ne reapparait pas dans la
+              file au retour, sans aucun code de synchronisation.
+            */}
             <main style={styles.contenu}>
-                {ficheOuverte === null
-                    ? <Recherche
-                        surOuvrirFiche={setFicheOuverte}
+                {ecran.nom === 'file' && (
+                    <FileDuJour
+                        surOuvrirFiche={ouvrirFiche}
+                        surChercher={() => setEcran({ nom: 'recherche' })}
                         surErreurDonnees={surErreurDonnees}
-                      />
-                    : <Fiche
-                        clientId={ficheOuverte}
-                        surRetour={() => setFicheOuverte(null)}
+                    />
+                )}
+                {ecran.nom === 'recherche' && (
+                    <Recherche
+                        surOuvrirFiche={ouvrirFiche}
+                        surRetour={retourFile}
                         surErreurDonnees={surErreurDonnees}
-                      />}
+                    />
+                )}
+                {ecran.nom === 'fiche' && (
+                    <Fiche
+                        clientId={ecran.clientId}
+                        surRetour={() => setEcran({ nom: ecran.origine ?? 'file' })}
+                        libelleRetour={ecran.origine === 'recherche'
+                            ? '← Retour à la recherche'
+                            : '← Retour à la file'}
+                        surErreurDonnees={surErreurDonnees}
+                    />
+                )}
             </main>
         </div>
     );

@@ -66,6 +66,13 @@ export const rechercherClients = (q) =>
 
 export const lireFiche = (id) => appelerApi(`/api/clients/${id}`);
 
+/**
+ * File du jour : les taches a_faire, plus la sante du canal Tasker.
+ * Les deux arrivent ensemble parce qu'une file vide ne veut rien dire sans
+ * la preuve que la chaine est vivante.
+ */
+export const lireFileDuJour = () => appelerApi('/api/file-du-jour');
+
 // --- Ecriture (etape 2) ----------------------------------------------
 //
 // Les trois seules ecritures de l'appli. crm_web n'a INSERT et UPDATE que sur
