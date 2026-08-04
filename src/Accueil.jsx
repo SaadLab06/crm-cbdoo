@@ -18,7 +18,8 @@ import { useCallback, useState } from 'react';
 import { C, font } from './palette.js';
 import { Onglets } from './composants.jsx';
 import FileDuJour from './FileDuJour.jsx';
-import Recherche from './Recherche.jsx';
+import Clients from './Clients.jsx';
+import Commandes from './Commandes.jsx';
 import Fiche from './Fiche.jsx';
 
 /**
@@ -47,13 +48,11 @@ function BandeauBaseInjoignable({ surReessayer, enCours }) {
 
 /**
  * Ordre repris du prototype. `actif: false` = pas rendu du tout.
- * Commandes est visible dans le prototype mais appartient au Lot 3 seulement
- * en lecture depuis la fiche : pas d'ecran dedie a cette etape.
  */
 const ONGLETS = [
     { id: 'file', libelle: 'File du jour', actif: true },
-    { id: 'recherche', libelle: 'Clients', actif: true },
-    { id: 'commandes', libelle: 'Commandes', actif: false },
+    { id: 'clients', libelle: 'Clients', actif: true },
+    { id: 'commandes', libelle: 'Commandes', actif: true },
     { id: 'telephone', libelle: 'Téléphone', actif: false },
     { id: 'mails', libelle: 'Mails', actif: false },      // Lot 5
     { id: 'retours', libelle: 'Retours', actif: false },   // Lot 6
@@ -80,7 +79,7 @@ export default function Accueil({
     // l'inverse : Jay commence sa journee par ce qu'il a a faire, pas par un
     // champ vide.
     //
-    // { nom: 'file' } | { nom: 'recherche' } | { nom: 'fiche', clientId }
+    // { nom: 'file' } | { nom: 'clients' } | { nom: 'fiche', clientId }
     const [ecran, setEcran] = useState({ nom: 'file' });
 
     const surErreurDonnees = useCallback((err) => {
@@ -94,7 +93,7 @@ export default function Accueil({
         setEcran((precedent) => ({
             nom: 'fiche',
             clientId,
-            origine: precedent.nom === 'recherche' ? 'recherche' : 'file',
+            origine: ['clients', 'commandes'].includes(precedent.nom) ? precedent.nom : 'file',
         }));
     }, []);
 
@@ -146,8 +145,14 @@ export default function Accueil({
                         surErreurDonnees={surErreurDonnees}
                     />
                 )}
-                {ecran.nom === 'recherche' && (
-                    <Recherche
+                {ecran.nom === 'clients' && (
+                    <Clients
+                        surOuvrirFiche={ouvrirFiche}
+                        surErreurDonnees={surErreurDonnees}
+                    />
+                )}
+                {ecran.nom === 'commandes' && (
+                    <Commandes
                         surOuvrirFiche={ouvrirFiche}
                         surErreurDonnees={surErreurDonnees}
                     />
@@ -156,9 +161,10 @@ export default function Accueil({
                     <Fiche
                         clientId={ecran.clientId}
                         surRetour={() => setEcran({ nom: ecran.origine ?? 'file' })}
-                        libelleRetour={ecran.origine === 'recherche'
-                            ? '← Retour à la recherche'
-                            : '← Retour à la file'}
+                        libelleRetour={{
+                            clients: '← Retour aux clients',
+                            commandes: '← Retour aux commandes',
+                        }[ecran.origine] ?? '← Retour à la file'}
                         surErreurDonnees={surErreurDonnees}
                     />
                 )}

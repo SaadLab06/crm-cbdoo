@@ -391,6 +391,7 @@ app.get('/api/sante', exigerSession, async (req, res) => {
 const LIMITE_RECHERCHE = 50;
 const LIMITE_TIMELINE = 200;
 const LIMITE_FILE = 200;
+const LIMITE_COMMANDES = 200;
 const MINIMUM_TELEPHONE = 3;
 
 // Au-dela de ce silence, pendant les heures ouvrees, le telephone est
@@ -448,10 +449,11 @@ function suffixeTelephone(saisie) {
 app.get('/api/clients', exigerSession, async (req, res) => {
     const saisie = String(req.query.q ?? '').trim();
 
-    if (saisie.length === 0) {
-        return res.json({ requete: '', resultats: [], tronque: false });
-    }
-
+    // SAISIE VIDE = TOUS LES CLIENTS, et non plus une liste vide.
+    // L'onglet Clients est un TABLEAU de tout le fichier, que le champ de
+    // recherche filtre. Une page qui s'ouvre sur du vide n'apprend rien ;
+    // 15 clients tiennent a l'ecran.
+    const toutLister = saisie.length === 0;
     const motif = echapperLike(saisie);
     const suffixe = suffixeTelephone(saisie);
 
@@ -466,19 +468,29 @@ app.get('/api/clients', exigerSession, async (req, res) => {
         // 15 lignes, a savoir si la table grossit.
         const clients = await pool.query(
             `SELECT c.id, c.nom, c.email, c.telephone, c.telephone_motif, c.ville,
+                    c.aime, c.evite,
                     (SELECT count(*)::int FROM commandes o WHERE o.client_id = c.id)
                         AS nb_commandes,
                     (SELECT max(o.date_commande) FROM commandes o WHERE o.client_id = c.id)
-                        AS derniere_commande
+                        AS derniere_commande,
+                    -- Statut de la commande la plus recente. Sous-requete
+                    -- plutot que jointure : une jointure sur « la derniere »
+                    -- demanderait un DISTINCT ON ou une fenetre, illisible
+                    -- pour une colonne d'affichage.
+                    (SELECT o.statut FROM commandes o
+                      WHERE o.client_id = c.id
+                      ORDER BY o.date_commande DESC LIMIT 1)
+                        AS derniere_commande_statut
                FROM clients c
-              WHERE c.nom   ILIKE '%' || $1 || '%' ESCAPE '\\'
+              WHERE $4::boolean
+                 OR c.nom   ILIKE '%' || $1 || '%' ESCAPE '\\'
                  OR c.email ILIKE '%' || $1 || '%' ESCAPE '\\'
                  OR ($2::text IS NOT NULL AND c.telephone LIKE '%' || $2)
                  OR ($2::text IS NOT NULL AND regexp_replace(
                         coalesce(c.telephone_brut, ''), '[^0-9]', '', 'g') LIKE '%' || $2)
               ORDER BY c.nom
               LIMIT $3`,
-            [motif, suffixe, LIMITE_RECHERCHE]
+            [motif, suffixe, LIMITE_RECHERCHE, toutLister]
         );
 
         // --- 2. Commandes par numero -------------------------------------
@@ -487,7 +499,7 @@ app.get('/api/clients', exigerSession, async (req, res) => {
         // ou l'autre sous les yeux selon qu'il lit un mail client ou Woo.
         // LEFT JOIN volontaire : une commande peut n'avoir AUCUN client, la
         // cle etrangere etant en ON DELETE SET NULL.
-        const commandes = suffixe || saisie.length >= MINIMUM_TELEPHONE
+        const commandes = !toutLister && (suffixe || saisie.length >= MINIMUM_TELEPHONE)
             ? await pool.query(
                 `SELECT o.id, o.numero_affiche, o.date_commande, o.statut,
                         o.total_cts, o.transporteur, o.tracking,
@@ -778,6 +790,46 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
 
 
 /**
+ * GET /api/commandes — les dernieres commandes, en tableau.
+ *
+ * LEFT JOIN sur clients : une commande peut n'avoir AUCUN client, la cle
+ * etrangere etant en ON DELETE SET NULL. Ces lignes s'affichent quand meme,
+ * sans lien vers une fiche — meme traitement que partout ailleurs.
+ *
+ * `paiement` et `transporteur` existent bien dans le schema : verifie sur
+ * db/schema.sql avant d'ecrire cette route, les deux colonnes sont du texte
+ * libre et peuvent etre nulles.
+ *
+ * Les lignes de produits remontent en JSON plutot qu'en texte assemble : la
+ * mise en forme appartient a l'affichage, pas a SQL.
+ */
+app.get('/api/commandes', exigerSession, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT o.id, o.numero_affiche, o.date_commande, o.statut, o.primo,
+                    o.paiement, o.transporteur, o.tracking, o.total_cts,
+                    o.client_id, c.nom AS client_nom,
+                    COALESCE(
+                        (SELECT json_agg(
+                                    json_build_object('produit', l.produit,
+                                                      'quantite', l.quantite)
+                                    ORDER BY l.id)
+                           FROM lignes_commande l WHERE l.commande_id = o.id),
+                        '[]'::json) AS lignes
+               FROM commandes o
+               LEFT JOIN clients c ON c.id = o.client_id
+              ORDER BY o.date_commande DESC
+              LIMIT $1`,
+            [LIMITE_COMMANDES]
+        );
+        res.json({ commandes: rows, tronque: rows.length >= LIMITE_COMMANDES });
+    } catch (err) {
+        console.error('[commandes] lecture impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
  * GET /api/file-du-jour — l'ecran d'accueil de Jay. ETAPE 3.
  *
  * Toutes les taches `a_faire`, avec de quoi decider laquelle traiter en
@@ -859,8 +911,35 @@ app.get('/api/file-du-jour', exigerSession, async (req, res) => {
             [SILENCE_TASKER_ALERTE]
         );
 
+        // --- 3. Ce qui a ete fait AUJOURD'HUI ----------------------------
+        //
+        // Une tache cochee ne disparait pas de l'ecran : elle passe sous
+        // « Fait aujourd'hui », barree et decochable. C'est ce qui rend la
+        // case a cocher acceptable — l'erreur de clic se repare sur place, et
+        // Jay voit sa journee avancer au lieu de voir des lignes s'evanouir.
+        //
+        // « Aujourd'hui » au sens de Jay, pas au sens d'UTC : on tronque a
+        // minuit HEURE DE PARIS. Sans ca, entre minuit et 2h du matin l'heure
+        // locale, la liste se viderait alors que la journee n'est pas finie —
+        // ou garderait la veille selon la saison.
+        const faites = await pool.query(
+            `SELECT t.id, t.type, t.detail, t.priorite, t.cree_le, t.fait_le,
+                    t.client_id, t.numero_inconnu,
+                    c.nom AS client_nom, c.ville AS client_ville,
+                    COALESCE(c.telephone, t.numero_inconnu) AS numero
+               FROM taches t
+               LEFT JOIN clients c ON c.id = t.client_id
+              WHERE t.statut = 'fait'
+                AND t.fait_le >= date_trunc('day', now() AT TIME ZONE 'Europe/Paris')
+                                 AT TIME ZONE 'Europe/Paris'
+              ORDER BY t.fait_le DESC
+              LIMIT $1`,
+            [LIMITE_FILE]
+        );
+
         res.json({
             taches: taches.rows,
+            taches_faites: faites.rows,
             tasker: sante.rows[0],
             tronque: taches.rows.length >= LIMITE_FILE,
         });

@@ -73,6 +73,9 @@ export const lireFiche = (id) => appelerApi(`/api/clients/${id}`);
  */
 export const lireFileDuJour = () => appelerApi('/api/file-du-jour');
 
+/** Les dernieres commandes, tous clients confondus. */
+export const lireCommandes = () => appelerApi('/api/commandes');
+
 // --- Ecriture (etape 2) ----------------------------------------------
 //
 // Les trois seules ecritures de l'appli. crm_web n'a INSERT et UPDATE que sur

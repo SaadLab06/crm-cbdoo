@@ -19,22 +19,27 @@
 // cher.
 // =====================================================================
 //
-// ON N'AGIT PAS DEPUIS CETTE LISTE. Un clic ouvre la fiche, il ne clot rien.
-// Entre le clic et la cloture, il y a un appel telephonique : Jay doit
-// d'abord savoir POURQUOI il rappelle — quelle commande, ce qui s'est dit,
-// ce qu'il faut eviter de dire — puis appeler, puis seulement clore. Un
-// bouton « Fait » ici inviterait a clore au moment ou l'on planifie, pas au
-// moment ou l'on a tenu la promesse.
+// DEUX GESTES DISTINCTS SUR CHAQUE LIGNE :
+//   - un clic sur la CARTE ouvre la fiche ;
+//   - un clic sur la CASE coche la tache.
+// La case arrete la propagation, sinon cocher ouvrirait aussi la fiche.
+//
+// L'objection au fait de clore depuis la file — on risque de cocher avant
+// d'avoir appele — tombe grace au BARRE : la tache cochee ne disparait pas,
+// elle passe sous « Fait aujourd'hui », decochable d'un clic sans quitter
+// l'ecran. Voir sa journee avancer vaut mieux que voir des lignes
+// s'evanouir, et une erreur reparable sur place n'est plus une erreur.
 
 import { useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
-import { lireFileDuJour } from './api.js';
+import { lireFileDuJour, modifierTache } from './api.js';
 import { Badge, Carte, TitreSection, Vide } from './composants.jsx';
 import { telephoneLisible, dateCourte, dateHeure, prioriteTache, detailTache } from './format.js';
 
 export default function FileDuJour({ surOuvrirFiche, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(false);
+    const [echecBascule, setEchecBascule] = useState(null);
 
     // Rechargement a chaque montage. Accueil.jsx demonte cet ecran quand une
     // fiche s'ouvre : revenir le remonte, donc le rafraichit. Une tache close
@@ -51,6 +56,33 @@ export default function FileDuJour({ surOuvrirFiche, surErreurDonnees }) {
         return () => { vivant = false; };
     }, [surErreurDonnees]);
 
+    /**
+     * Coche ou decoche. On ne deplace la ligne QU'APRES confirmation du
+     * serveur : cocher optimiste puis echouer laisserait Jay croire une tache
+     * close alors qu'elle est toujours due.
+     */
+    async function basculer(tache, statut) {
+        setEchecBascule(null);
+        try {
+            const { tache: maj } = await modifierTache(tache.id, statut);
+            setDonnees((d) => {
+                const ouvertes = d.taches.filter((t) => t.id !== tache.id);
+                const faites = d.taches_faites.filter((t) => t.id !== tache.id);
+                const fusion = { ...tache, ...maj };
+                return statut === 'fait'
+                    ? { ...d, taches: ouvertes, taches_faites: [fusion, ...faites] }
+                    : { ...d, taches: [...ouvertes, fusion], taches_faites: faites };
+            });
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setEchecBascule(statut === 'fait'
+                ? 'La tâche n’a pas pu être marquée comme faite.'
+                : 'La tâche n’a pas pu être rouverte.');
+        }
+    }
+
+    // Le compteur ne compte QUE les taches a faire : ce qui est fait n'est
+    // plus « a traiter », meme si la ligne reste affichee.
     const nombre = donnees?.taches.length;
     const titre = (echec || donnees === null)
         ? 'File du jour'
@@ -81,15 +113,36 @@ export default function FileDuJour({ surOuvrirFiche, surErreurDonnees }) {
             {!echec && donnees !== null && (
                 <>
                     <EtatTasker tasker={donnees.tasker} />
+                    {echecBascule && (
+                        <Carte style={styles.alerte}>{echecBascule}</Carte>
+                    )}
+
                     {donnees.taches.length === 0
                         ? <Carte><Vide>Rien à rappeler.</Vide></Carte>
                         : donnees.taches.map((t) => (
                             <LigneTache
                                 key={t.id}
                                 tache={t}
+                                faite={false}
+                                surBasculer={() => basculer(t, 'fait')}
                                 surOuvrir={t.client_id ? () => surOuvrirFiche(t.client_id) : null}
                             />
                         ))}
+
+                    {(donnees.taches_faites ?? []).length > 0 && (
+                        <>
+                            <div style={styles.titreFaites}>Fait aujourd’hui</div>
+                            {donnees.taches_faites.map((t) => (
+                                <LigneTache
+                                    key={t.id}
+                                    tache={t}
+                                    faite
+                                    surBasculer={() => basculer(t, 'a_faire')}
+                                    surOuvrir={t.client_id ? () => surOuvrirFiche(t.client_id) : null}
+                                />
+                            ))}
+                        </>
+                    )}
                     {donnees.tronque && (
                         <div style={styles.note}>Liste tronquée : toutes les tâches ne sont pas affichées.</div>
                     )}
@@ -137,14 +190,18 @@ function EtatTasker({ tasker }) {
     );
 }
 
-function LigneTache({ tache, surOuvrir }) {
+function LigneTache({ tache, faite, surBasculer, surOuvrir }) {
     const priorite = prioriteTache(tache.priorite);
     const tel = telephoneLisible(tache.numero);
     const cliquable = surOuvrir !== null;
 
     return (
         <Carte
-            style={{ ...styles.ligne, ...(cliquable ? styles.cliquable : styles.orpheline) }}
+            style={{
+                ...styles.ligne,
+                ...(cliquable ? styles.cliquable : styles.orpheline),
+                ...(faite ? styles.ligneFaite : null),
+            }}
             {...(cliquable
                 ? {
                     onClick: surOuvrir,
@@ -156,16 +213,33 @@ function LigneTache({ tache, surOuvrir }) {
                 }
                 : {})}
         >
+          <div style={styles.corps}>
+            {/* stopPropagation : sans lui, cocher declencherait AUSSI le clic
+                de la carte et ouvrirait la fiche dans le meme geste. */}
+            <input
+                type="checkbox"
+                checked={faite}
+                onChange={surBasculer}
+                onClick={(e) => e.stopPropagation()}
+                onKeyDown={(e) => e.stopPropagation()}
+                style={styles.case}
+                aria-label={faite ? 'Rouvrir la tâche' : 'Marquer la tâche comme faite'}
+            />
+            <div style={{ flex: 1, minWidth: 0 }}>
             <div style={styles.ligneHaut}>
-                {tache.client_nom && <span style={styles.nom}>{tache.client_nom}</span>}
-                <Badge ton={priorite.ton}>{priorite.texte}</Badge>
+                {tache.client_nom && (
+                    <span style={{ ...styles.nom, ...(faite ? styles.barre : null) }}>
+                        {tache.client_nom}
+                    </span>
+                )}
+                {!faite && <Badge ton={priorite.ton}>{priorite.texte}</Badge>}
 
                 {/* A PARTIR DE 2 SEULEMENT. « 1 appel manqué » est le cas
                     normal : l'afficher partout noierait l'exception. Au-dela,
                     la personne a insiste, et c'est la seule information qui
                     distingue vraiment les lignes — elles ont toutes la meme
                     priorite. C'est aussi le critere de tri, apres priorite. */}
-                {tache.nb_appels_manques >= 2 && (
+                {!faite && tache.nb_appels_manques >= 2 && (
                     <Badge ton="red">{tache.nb_appels_manques} appels manqués</Badge>
                 )}
 
@@ -177,7 +251,7 @@ function LigneTache({ tache, surOuvrir }) {
                 composer — la seule information de la carte dont il a besoin
                 les yeux sur son telephone plutot que sur l'ecran. Il est donc
                 en gros pour toutes les lignes, avec fiche ou non. */}
-            <div style={styles.telephone}>
+            <div style={{ ...styles.telephone, ...(faite ? styles.barre : null) }}>
                 <span aria-hidden="true">📞</span> {tel ?? 'numéro inconnu'}
             </div>
 
@@ -189,7 +263,9 @@ function LigneTache({ tache, surOuvrir }) {
                 {[
                     tache.client_ville,
                     detailTache(tache.detail, Boolean(tache.client_id)),
-                    `depuis le ${dateCourte(tache.cree_le)}`,
+                    faite && tache.fait_le
+                        ? `fait à ${dateHeure(tache.fait_le).slice(-5)}`
+                        : `depuis le ${dateCourte(tache.cree_le)}`,
                 ]
                     .filter(Boolean)
                     .map((morceau, i) => (
@@ -200,12 +276,14 @@ function LigneTache({ tache, surOuvrir }) {
             {/* Meme traitement que la commande orpheline de la recherche :
                 la ligne existe, on montre ce que la base sait plutot que rien,
                 et on dit pourquoi rien ne s'ouvre au clic. */}
-            {!cliquable && (
+            {!cliquable && !faite && (
                 <div style={styles.noteOrpheline}>
                     Ce numéro n’est rattaché à aucune fiche. Les informations
                     ci-dessus sont tout ce que la base contient à son sujet.
                 </div>
             )}
+            </div>
+          </div>
         </Carte>
     );
 }
@@ -218,6 +296,14 @@ const styles = {
     panneDetail: { marginTop: 5, fontSize: 13.5 },
     viePaisible: { fontSize: 13, color: C.soft, margin: '0 2px 14px' },
     ligne: { padding: '14px 16px', marginBottom: 10 },
+    ligneFaite: { opacity: 0.55, borderColor: C.line },
+    corps: { display: 'flex', gap: 14, alignItems: 'flex-start' },
+    case: { marginTop: 3, width: 17, height: 17, accentColor: C.forest, cursor: 'pointer', flex: '0 0 auto' },
+    barre: { textDecoration: 'line-through' },
+    titreFaites: {
+        fontSize: 11.5, textTransform: 'uppercase', letterSpacing: '0.06em',
+        color: C.soft, fontWeight: 700, margin: '22px 2px 10px',
+    },
     cliquable: { cursor: 'pointer' },
     orpheline: { borderColor: '#E8D3AE' },
     ligneHaut: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' },
