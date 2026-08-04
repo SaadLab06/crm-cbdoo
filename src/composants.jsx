@@ -60,6 +60,19 @@ export const Carte = ({ children, style, ...reste }) => (
     >{children}</div>
 );
 
+/**
+ * En-tete de section.
+ *
+ * REGLE DE PLACEMENT, valable pour tous les ecrans a venir :
+ * LE TITRE DIT OU L'ON EST, LA DROITE DU TITRE DIT CE QU'ON PEUT Y FAIRE.
+ *
+ * Le creneau `droite` accueille l'action principale de l'ecran, et elle
+ * seule : la recherche sur l'onglet Clients, « Ajouter une tache » sur la
+ * file. Une action posee ailleurs — au milieu d'une liste, en bas de page —
+ * oblige a la chercher ; posee toujours au meme endroit, elle se trouve sans
+ * y penser. Ne pas y empiler plusieurs boutons : s'il en faut deux, c'est
+ * qu'il y a deux ecrans.
+ */
 export const TitreSection = ({ titre, droite, ...reste }) => (
     <div
         style={{

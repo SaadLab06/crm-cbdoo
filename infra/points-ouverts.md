@@ -171,7 +171,34 @@ logiquement la creation.
 **Hors perimetre du Lot 3.** A traiter a froid, comme le correctif de
 deduplication : c'est le meme workflow, et la meme prudence.
 
-### 3. Autres points ouverts, documentes ailleurs
+### 3. Une tache sans interlocuteur est impossible
+
+**Contrainte du schema, pas defaut de l'appli.** `taches_check` impose
+`client_id IS NOT NULL OR numero_inconnu IS NOT NULL` : une tache doit porter
+sur quelqu'un.
+
+**La plupart des cas rentrent dans le cadre.** « Verifier le colis de Mme X »
+a un client. Et « rappeler le transporteur » **a un numero** — celui du
+transporteur — qui va dans `numero_inconnu`, dont c'est exactement le sens :
+un numero sans fiche. Ces deux-la se creent normalement depuis l'appli.
+
+**Ce qui reste impossible** : les taches sans aucun interlocuteur, du genre
+« commander des cartons » ou « relire les regles SAV ». C'est accepte pour
+l'instant.
+
+**Deux contournements ecartes, et pourquoi :**
+
+| Contournement | Pourquoi non |
+|---|---|
+| Une valeur sentinelle dans `numero_inconnu` (`interne`, `-`) | Cette colonne est **affichee comme un numero de telephone** dans la file, et **lue par le garde-fou n8n** qui la compare a un E.164. On corromprait une colonne au sens defini pour contourner une contrainte. |
+| Relacher le `CHECK` | Une migration sur une table en production, pour un besoin qui ne s'est pas encore presente. |
+
+**Si le besoin devient reel**, la bonne voie est la migration — retirer
+`taches_check` — et non un marqueur dans une colonne qui veut dire autre
+chose. A decider a froid, avec un rejeu de `db/grants.sql` derriere puisque
+toute migration en demande un.
+
+### 4. Autres points ouverts, documentes ailleurs
 
 | Sujet | Ou |
 |---|---|

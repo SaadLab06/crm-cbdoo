@@ -33,6 +33,7 @@ import { C, font } from './palette.js';
 import { lireFiche, enregistrerNote, modifierClient, modifierTache } from './api.js';
 import { lireBrouillon, ecrireBrouillon, effacerBrouillon } from './brouillon.js';
 import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
+import FormulaireTache from './FormulaireTache.jsx';
 import {
     telephoneLisible, motifTelephone, dateCourte, dateHeure,
     euros, statutCommande, prioriteTache, duree, typeInteraction, issueAppel,
@@ -89,6 +90,11 @@ export default function Fiche({ clientId, surRetour, libelleRetour, surErreurDon
         setDonnees((d) => ({ ...d, client: { ...d.client, ...nouveau } }));
     }
 
+    /** Une tache creee depuis la fiche rejoint les promesses en cours. */
+    function ajouterTache(tache) {
+        setDonnees((d) => ({ ...d, taches: [...d.taches, tache] }));
+    }
+
     /** Deplace la tache entre « en cours » et « faites recemment ». */
     function deplacerTache(tache) {
         setDonnees((d) => {
@@ -121,6 +127,7 @@ export default function Fiche({ clientId, surRetour, libelleRetour, surErreurDon
                 tachesFaites={tachesFaites}
                 surClientModifie={remplacerClient}
                 surTacheModifiee={deplacerTache}
+                surTacheCreee={ajouterTache}
                 surErreurDonnees={surErreurDonnees}
             />
 
@@ -286,8 +293,13 @@ function Identite({ client, nbCommandes }) {
  */
 function Vigilance({
     client, taches, tachesFaites,
-    surClientModifie, surTacheModifiee, surErreurDonnees,
+    surClientModifie, surTacheModifiee, surTacheCreee, surErreurDonnees,
 }) {
+    // Formulaire d'ajout, replie par defaut. Le bloc de vigilance est le seul
+    // endroit coherent : c'est la que vivent deja les promesses faites a ce
+    // client, et il se rend inconditionnellement — le bouton est donc visible
+    // meme sur une fiche vierge, justement le cas ou l'on cree la premiere.
+    const [ajout, setAjout] = useState(false);
     const [edition, setEdition] = useState(false);
     const [noteSav, setNoteSav] = useState(client.note_sav ?? '');
     const [aime, setAime] = useState(client.aime ?? []);
@@ -350,6 +362,26 @@ function Vigilance({
             </div>
 
             {erreur && <div style={styles.erreurBloc}>{erreur}</div>}
+
+            <div style={styles.enteteVigilance}>
+                <div style={styles.titreBloc}>
+                    {taches.length === 0 ? 'Aucune promesse en cours' : ''}
+                </div>
+                {!ajout && (
+                    <BoutonSecondaire onClick={() => setAjout(true)}>
+                        + Ajouter une tâche
+                    </BoutonSecondaire>
+                )}
+            </div>
+
+            {ajout && (
+                <FormulaireTache
+                    client={client}
+                    surAnnuler={() => setAjout(false)}
+                    surErreurDonnees={surErreurDonnees}
+                    surCreee={(tache) => { setAjout(false); surTacheCreee(tache); }}
+                />
+            )}
 
             {taches.length > 0 && (
                 <div style={styles.bloc}>
@@ -647,6 +679,7 @@ const styles = {
     vigilance: { padding: '16px 20px', marginTop: 14, background: '#FBFCFA', borderColor: C.sageLine },
     vigilanceHaut: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 12 },
     bloc: { marginBottom: 14 },
+    enteteVigilance: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 10, flexWrap: 'wrap' },
     titreBloc: { fontSize: 11.5, textTransform: 'uppercase', letterSpacing: '0.06em', color: C.soft, fontWeight: 700, marginBottom: 7 },
     etiquettes: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' },
     etiquetteEditable: { display: 'inline-flex', alignItems: 'center', gap: 2 },

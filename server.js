@@ -844,6 +844,12 @@ app.get('/api/file-du-jour', exigerSession, async (req, res) => {
     try {
         // --- 1. Les taches -----------------------------------------------
         //
+        // AUCUN FILTRE DE DATE, et ce n'est pas un oubli : la file affiche
+        // toutes les taches `a_faire`, quelle que soit leur anciennete. Le nom
+        // « File du jour » vient du cahier des charges et decrit mal ce
+        // qu'elle fait — une promesse non tenue ne s'efface pas a minuit.
+        // Seule la requete 3, « fait aujourd'hui », est quotidienne.
+        //
         // LEFT JOIN : une tache peut n'avoir AUCUN client. taches_check impose
         // seulement qu'un de client_id / numero_inconnu soit renseigne. Ces
         // lignes-la sont des appels manques de gens sans fiche — souvent les
@@ -994,6 +1000,141 @@ function etiquettes(brut) {
     }
     return propres.length > NOMBRE_ETIQUETTES_MAX ? null : propres;
 }
+
+const PRIORITES = ['haute', 'moyenne', 'basse'];
+const LONGUEUR_TYPE_MAX = 60;
+
+/**
+ * Normalise un numero saisi a la main en E.164, ou rend `null`.
+ *
+ * AUCUNE NORMALISATION E.164 N'EXISTAIT DANS CETTE APPLI avant celle-ci.
+ * `suffixeTelephone()` fait l'operation INVERSE et destructrice : elle reduit
+ * une saisie a un suffixe pour chercher. Ne pas la reutiliser ici.
+ * libphonenumber-js, qui fait ce travail dans n8n, n'est pas une dependance
+ * de l'appli — l'ajouter serait une decision a part entiere.
+ *
+ * CETTE FONCTION REFUSE PLUTOT QUE DE DEVINER. Chaque branche est exacte ;
+ * tout ce qui n'y entre pas rend `null` et l'appel echoue avec un message.
+ * C'est la regle de CLAUDE.md appliquee ici : « un mauvais numero est une
+ * panne silencieuse, un NULL est visible ». Un numero approximatif dans
+ * `numero_inconnu` casserait DEUX choses sans rien signaler — le garde-fou
+ * n8n, qui compare ce champ au numero E.164 de l'appelant, et le compteur
+ * d'appels manques de la file, qui joint sur la meme valeur.
+ *
+ *   +33 6 42 18 77 03  -> +33642187703   (indicatif explicite, on garde)
+ *   0642187703         -> +33642187703   (10 chiffres commencant par 0 = FR)
+ *   0048533910267      -> +48533910267   (00 international = +)
+ *   533910267          -> null           (sans indicatif ni 0 : ambigu)
+ *   06 42 18          -> null           (incomplet)
+ */
+function normaliserE164(saisie) {
+    if (typeof saisie !== 'string') return null;
+    let v = saisie.trim().replace(/[\s.\-()/]/g, '');
+    if (v.startsWith('00')) v = `+${v.slice(2)}`;
+
+    // Indicatif explicite : on fait confiance a ce que Jay a tape, on ne
+    // reinterprete pas. 8 a 15 chiffres est la plage E.164.
+    if (/^\+\d{8,15}$/.test(v)) return v;
+
+    // Numero national francais : exactement 10 chiffres commencant par 0.
+    // C'est la SEULE deduction de pays qu'on s'autorise, et elle est sure —
+    // aucun autre format ne correspond a ce motif.
+    if (/^0\d{9}$/.test(v)) return `+33${v.slice(1)}`;
+
+    return null;
+}
+
+/**
+ * POST /api/taches — creer une tache a la main.
+ *
+ * Le seul moyen pour Jay d'organiser son travail au-dela de ce que n8n lui
+ * envoie : « rappeler ce client jeudi », « verifier le colis de Mme X ».
+ *
+ * LE TYPE EST NORMALISE EN MINUSCULES, ET CE N'EST PAS COSMETIQUE.
+ * `taches.type` est du texte libre, mais le garde-fou anti-doublons de n8n
+ * compare `t.type = 'rappeler'` de facon STRICTE. Une tache creee ici en
+ * « Rappeler » avec une majuscule serait invisible pour lui : il recreerait
+ * une tache a chaque appel manque de ce numero, et l'on retomberait sur les
+ * sept taches empilees qu'on vient de corriger — a cause d'une majuscule que
+ * personne ne voit. Voir infra/n8n-tache-rappeler.md, section 3 bis.
+ *
+ * taches_check impose au moins un de client_id / numero_inconnu : une tache
+ * sans interlocuteur est donc impossible. Voir infra/points-ouverts.md n° 3.
+ *
+ * source_evenement_id reste NULL : uq_taches_source est un index PARTIEL
+ * `WHERE source_evenement_id IS NOT NULL`, les taches manuelles n'y entrent
+ * pas et plusieurs peuvent coexister sur le meme client.
+ */
+app.post('/api/taches', exigerSession, express.json({ limit: '16kb' }), async (req, res) => {
+    const brut = req.body ?? {};
+
+    // --- type ---------------------------------------------------------
+    const type = typeof brut.type === 'string' ? brut.type.trim().toLowerCase() : '';
+    if (type.length === 0) {
+        return res.status(400).json({ erreur: 'type manquant' });
+    }
+    if (type.length > LONGUEUR_TYPE_MAX) {
+        return res.status(400).json({ erreur: 'type trop long' });
+    }
+
+    // --- priorite -----------------------------------------------------
+    // Les trois valeurs viennent du CHECK taches_priorite_check. On valide
+    // ici pour rendre un message clair plutot qu'une erreur PostgreSQL.
+    const priorite = typeof brut.priorite === 'string' ? brut.priorite.trim() : 'moyenne';
+    if (!PRIORITES.includes(priorite)) {
+        return res.status(400).json({ erreur: `priorite doit valoir ${PRIORITES.join(', ')}` });
+    }
+
+    const detail = typeof brut.detail === 'string' ? brut.detail.trim() : '';
+    if (detail.length > LONGUEUR_NOTE_MAX) {
+        return res.status(400).json({ erreur: 'detail trop long' });
+    }
+
+    // --- destinataire : un client OU un numero, jamais ni l'un ni l'autre --
+    const clientId = brut.client_id === undefined || brut.client_id === null
+        ? null : Number(brut.client_id);
+    const numeroSaisi = typeof brut.numero === 'string' ? brut.numero.trim() : '';
+
+    if (clientId !== null && (!Number.isInteger(clientId) || clientId <= 0)) {
+        return res.status(400).json({ erreur: 'identifiant client invalide' });
+    }
+    if (clientId === null && numeroSaisi.length === 0) {
+        return res.status(400).json({
+            erreur: 'une tâche doit porter sur un client ou sur un numéro',
+        });
+    }
+
+    let numero = null;
+    if (clientId === null) {
+        numero = normaliserE164(numeroSaisi);
+        if (numero === null) {
+            return res.status(400).json({
+                erreur: 'numéro non reconnu : saisir 10 chiffres (0X XX XX XX XX) '
+                      + 'ou un format international (+33…)',
+            });
+        }
+    }
+
+    try {
+        const { rows } = await pool.query(
+            `INSERT INTO taches
+                 (client_id, numero_inconnu, type, detail, priorite, statut, source_evenement_id)
+             VALUES ($1, $2, $3, NULLIF($4, ''), $5, 'a_faire', NULL)
+             RETURNING id, client_id, numero_inconnu, type, detail, priorite,
+                       statut, cree_le, fait_le, commande_id`,
+            [clientId, numero, type, detail, priorite]
+        );
+        console.log(`[tache] creee : ${type} / ${priorite} / ${clientId ? `client ${clientId}` : numero}`);
+        res.status(201).json({ tache: rows[0] });
+    } catch (err) {
+        // 23503 = cle etrangere : le client n'existe pas.
+        if (err.code === '23503') {
+            return res.status(404).json({ erreur: 'fiche introuvable' });
+        }
+        console.error('[tache] creation impossible :', err.message);
+        res.status(503).json({ erreur: 'enregistrement impossible' });
+    }
+});
 
 /**
  * POST /api/clients/:id/note — la note apres appel.

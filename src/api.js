@@ -93,6 +93,14 @@ export const enregistrerNote = (id, contenu) =>
 export const modifierClient = (id, champs) =>
     appelerApi(`/api/clients/${id}`, { methode: 'PATCH', corps: champs });
 
+/**
+ * Creer une tache a la main. Le corps porte SOIT client_id, SOIT numero.
+ * Le serveur normalise le type en minuscules et refuse un numero dont il
+ * n'est pas sur — voir POST /api/taches.
+ */
+export const creerTache = (champs) =>
+    appelerApi('/api/taches', { methode: 'POST', corps: champs });
+
 /** statut vaut 'fait' ou 'a_faire' — les deux sens sont autorises. */
 export const modifierTache = (id, statut) =>
     appelerApi(`/api/taches/${id}`, { methode: 'PATCH', corps: { statut } });

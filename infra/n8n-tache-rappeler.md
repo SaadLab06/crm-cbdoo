@@ -158,6 +158,35 @@ jour les lignes existantes.
 
 ---
 
+## 3 bis. TOUTE ECRITURE DE `taches.type` DOIT ETRE NORMALISEE
+
+**Regle absolue, valable pour l'appli et pour toute voie d'ecriture future.**
+
+Le garde-fou ci-dessus repose sur une comparaison **stricte** :
+`t.type = 'rappeler'`. Or `taches.type` n'a **aucune contrainte**, c'est du
+texte libre. Une tache ecrite `Rappeler`, `RAPPELER` ou `rappeler ` avec une
+espace finale est donc **invisible** pour ce garde-fou.
+
+Consequence : n8n recreerait une tache a chaque appel manque de ce numero, et
+l'on retomberait exactement sur les sept taches empilees que ce correctif
+elimine — **a cause d'une majuscule que personne ne voit a l'ecran**.
+
+**`POST /api/taches` normalise donc le type COTE SERVEUR : `trim()` puis
+minuscules.** Pas seulement dans le formulaire : un champ de saisie libre
+finira toujours par recevoir une majuscule, et une validation qui ne vit que
+dans l'interface se contourne au premier appel direct.
+
+**Si une autre voie d'ecriture est ajoutee un jour** — import, second
+workflow, script de reprise — elle doit appliquer la meme normalisation. Le
+garde-fou n'est pas dans la base, il est dans une comparaison de chaine : il
+ne protege que ce qui lui ressemble.
+
+> Contrepartie assumee : `Rappeler` et `rappeler` ne peuvent pas coexister
+> comme deux types distincts. La casse n'a aucun sens metier ici, l'echange
+> est bon.
+
+---
+
 ## 4. Sur le NUMERO, pas sur le client_id
 
 **C'est la decision structurante de cette specification.**

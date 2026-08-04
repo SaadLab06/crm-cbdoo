@@ -1,6 +1,21 @@
 // La file du jour — ecran d'ACCUEIL de Jay.
 //
 // =====================================================================
+// LE NOM EST TROMPEUR, ET IL VIENT DU CAHIER DES CHARGES.
+//
+// CETTE FILE N'EST PAS QUOTIDIENNE. Elle affiche TOUTES les taches
+// `a_faire`, sans aucun filtre de date : une tache non faite reste affichee
+// jusqu'a ce qu'on la coche, qu'elle date d'aujourd'hui ou du mois dernier.
+// C'est voulu — une promesse non tenue ne s'efface pas a minuit.
+//
+// SEULE la section « Fait aujourd'hui » est quotidienne, bornee a minuit
+// HEURE DE PARIS cote serveur. Elle se vide donc chaque nuit, pas la file.
+//
+// Ne pas « corriger » l'un pour le faire ressembler a l'autre : ce sont deux
+// intentions differentes qui partagent un ecran.
+// =====================================================================
+//
+// =====================================================================
 // CE QUE CET ECRAN DOIT REUSSIR, ET OU IL PEUT MENTIR
 //
 // Une file vide est une bonne nouvelle. Une file vide parce que le telephone
@@ -30,31 +45,34 @@
 // l'ecran. Voir sa journee avancer vaut mieux que voir des lignes
 // s'evanouir, et une erreur reparable sur place n'est plus une erreur.
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
 import { lireFileDuJour, modifierTache } from './api.js';
-import { Badge, Carte, TitreSection, Vide } from './composants.jsx';
+import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
+import FormulaireTache from './FormulaireTache.jsx';
 import { telephoneLisible, dateCourte, dateHeure, prioriteTache, detailTache } from './format.js';
 
 export default function FileDuJour({ surOuvrirFiche, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(false);
     const [echecBascule, setEchecBascule] = useState(null);
+    const [formulaire, setFormulaire] = useState(false);
+
+    const charger = useCallback(async () => {
+        try {
+            const d = await lireFileDuJour();
+            setDonnees(d);
+            setEchec(false);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setEchec(true);
+        }
+    }, [surErreurDonnees]);
 
     // Rechargement a chaque montage. Accueil.jsx demonte cet ecran quand une
     // fiche s'ouvre : revenir le remonte, donc le rafraichit. Une tache close
     // sur la fiche ne peut pas reapparaitre ici.
-    useEffect(() => {
-        let vivant = true;
-        lireFileDuJour()
-            .then((d) => { if (vivant) { setDonnees(d); setEchec(false); } })
-            .catch((err) => {
-                if (!vivant) return;
-                if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
-                setEchec(true);
-            });
-        return () => { vivant = false; };
-    }, [surErreurDonnees]);
+    useEffect(() => { charger(); }, [charger]);
 
     /**
      * Coche ou decoche. On ne deplace la ligne QU'APRES confirmation du
@@ -96,7 +114,36 @@ export default function FileDuJour({ surOuvrirFiche, surErreurDonnees }) {
                 « rien a traiter » pendant un chargement ou un echec serait
                 exactement le mensonge que cet ecran doit eviter : Jay lirait
                 qu'il n'a rien a faire alors qu'on n'en sait rien. */}
-            <TitreSection titre={titre} />
+            {/* Creneau droit du titre : l'action de l'ecran, et elle seule.
+                Voir la regle sur TitreSection dans composants.jsx. */}
+            <TitreSection
+                titre={titre}
+                droite={!formulaire && (
+                    <BoutonSecondaire onClick={() => setFormulaire(true)}>
+                        + Ajouter une tâche
+                    </BoutonSecondaire>
+                )}
+            />
+
+            {formulaire && (
+                <FormulaireTache
+                    client={null}
+                    surAnnuler={() => setFormulaire(false)}
+                    surErreurDonnees={surErreurDonnees}
+                    surCreee={() => {
+                        setFormulaire(false);
+                        // On RECHARGE au lieu d'inserer la reponse dans la
+                        // liste. POST /api/taches rend la ligne `taches`
+                        // brute : ni le nom du client, ni sa ville, ni le
+                        // compteur d'appels manques, tous calcules par la
+                        // requete de la file. Fabriquer un objet partiel
+                        // afficherait une ligne incomplete jusqu'au prochain
+                        // chargement — un rechargement coute une requete et
+                        // rend l'ecran exact.
+                        charger();
+                    }}
+                />
+            )}
 
             {echec && (
                 <Carte style={styles.alerte}>
