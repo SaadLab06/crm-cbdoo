@@ -117,6 +117,37 @@ export const Vide = ({ children, ...reste }) => (
     >{children}</div>
 );
 
+/**
+ * Barre d'onglets, forme visuelle reprise de
+ * reference/crm_sav_cbdoo_prototype.jsx : soulignement de 3 px sous l'onglet
+ * actif, graisse et couleur renforcees, le reste en gris.
+ *
+ * Un vrai <button> par onglet, pas un <div role="button"> : on obtient le
+ * clavier, le focus et Entree/Espace sans les reecrire.
+ */
+export const Onglets = ({ onglets, actif, surChanger }) => (
+    <nav style={{
+        background: C.card, borderBottom: `1px solid ${C.line}`,
+        padding: '0 14px', display: 'flex', gap: 2, overflowX: 'auto',
+    }}>
+        {onglets.map((o) => (
+            <button
+                key={o.id}
+                type="button"
+                onClick={() => surChanger(o.id)}
+                aria-current={actif === o.id ? 'page' : undefined}
+                style={{
+                    border: 'none', background: 'transparent', font: `${actif === o.id ? 800 : 600} 14px ${font}`,
+                    cursor: 'pointer', padding: '13px 14px',
+                    color: actif === o.id ? C.forestDark : C.soft,
+                    borderBottom: `3px solid ${actif === o.id ? C.forest : 'transparent'}`,
+                    whiteSpace: 'nowrap',
+                }}
+            >{o.libelle}</button>
+        ))}
+    </nav>
+);
+
 export const BoutonSecondaire = ({ children, ...reste }) => (
     <button
         type="button"

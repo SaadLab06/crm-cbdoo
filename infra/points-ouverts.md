@@ -64,7 +64,114 @@ verifications — est dans **`infra/n8n-tache-rappeler.md`**. La modification
 elle-meme est faite par l'humain : Claude ne touche pas aux workflows de
 production.
 
-### 2. Autres points ouverts, documentes ailleurs
+### 2. Une tache orpheline ne se rattache jamais quand la fiche apparait ensuite
+
+**Constate le 04/08/2026.** La tache `id 2` porte `client_id = NULL` et
+`numero_inconnu = +48533910267`. La fiche `73` (ZZZ CRM TEST) existe, avec ce
+meme numero. La tache a ete creee le 30/07 a 18:01, **avant** la fiche.
+
+Corrige a la main pour ce cas. **Le mecanisme, lui, reste entier.**
+
+**Ce n'est pas un defaut de l'appli.** Elle affiche fidelement la base : la
+tache n'est rattachee a personne, elle le dit. Mais rien, nulle part, ne
+repare le rattachement quand la fiche apparait apres coup.
+
+**Ca va se reproduire souvent.** Environ 15 nouveaux clients par jour, et
+l'ordre naturel est precisement celui-la : **on appelle avant de commander.**
+Quelqu'un telephone pour poser une question, ne joint personne — tache
+orpheline —, puis commande dans la foulee, et WooCommerce cree sa fiche. C'est
+le scenario decrit dans `n8n-tache-rappeler.md` section 4, « l'appelant passe
+d'inconnu a connu » : la deduplication le gere pour les taches FUTURES, rien
+ne repare les taches DEJA creees.
+
+**Ce que ca coute a Jay.** La file affiche « Aucune fiche client » sur
+quelqu'un qui en a une, la ligne n'est pas cliquable, et tout l'historique —
+commandes, echanges, note SAV, ce qu'il faut eviter de dire — reste
+inaccessible au moment ou il en a besoin. Il peut le retrouver par la
+recherche, a condition de penser a chercher un numero que l'ecran vient de lui
+presenter comme inconnu.
+
+#### Les deux voies
+
+| | **A. Rattachement au vol** (jointure a l'affichage) | **B. Rattrapage periodique** (n8n) |
+|---|---|---|
+| Principe | `LEFT JOIN clients ON telephone = numero_inconnu` dans la requete de la file | Un `UPDATE` qui pose `client_id` quand un client correspond |
+| Ecriture | aucune | repare la donnee une fois pour toutes |
+| Portee | **l'ecran ou la jointure est ecrite, et lui seul** | tous les consommateurs : appli, workflows, exports |
+| Cout | recalcule a chaque affichage — negligeable a cette volumetrie | un traitement de plus dans un workflow de production |
+
+#### Le defaut de la voie A que le tableau ne montre pas
+
+La fiche lit ses taches par `WHERE client_id = $1`. Une jointure posee dans la
+seule requete de la file **ferait diverger les deux ecrans** : la file
+afficherait « Rappeler Teo Confortola », le clic ouvrirait sa fiche, et le
+bloc « promesses en cours » y serait VIDE. Jay verrait la tache disparaitre en
+cliquant dessus.
+
+C'est pire que l'etat actuel. Un « Aucune fiche client » est desagreable mais
+**vrai** ; deux ecrans qui se contredisent ressemblent a une panne et
+n'apprennent rien.
+
+Pour que la voie A tienne, la resolution devrait etre ecrite **a chaque
+endroit qui lit `taches`** — la file, la fiche, et tout ecran a venir. Une
+regle qu'il faut se rappeler d'appliquer partout est une regle qu'on oubliera
+quelque part.
+
+#### Le piege de la voie B, que CLAUDE.md avait deja vu
+
+`CLAUDE.md`, section 4 : *« Toute reaffectation de `client_id` sur ces tables
+entre en collision avec [les index d'idempotence]. Sujet reporte. »*
+
+Concretement, `uq_taches_source` porte sur
+`(source_evenement_id, COALESCE(client_id, 0))`. Passer `client_id` de `NULL`
+a `73` fait passer la cle indexee de `(291, 0)` a `(291, 73)`. **Si une ligne
+existe deja avec `(291, 73)`, l'`UPDATE` echoue.** Ce n'est pas theorique : si
+la tache orpheline a ete CLOTUREE, le garde-fou `NOT EXISTS` de n8n ne la voit
+plus, et un balayage ulterieur a pu creer une seconde tache pour le meme
+evenement, cette fois avec le client connu.
+
+Un `UPDATE` naif casserait donc, de facon intermittente, sur les cas les plus
+anciens — exactement ceux qu'on cherche a reparer.
+
+#### Le risque commun aux deux voies
+
+`clients.telephone` **n'est ni unique ni contraint**. Rattacher sur le numero,
+c'est affirmer une identite que la base n'affirme pas. Deux fiches partageant
+un numero — ou un numero de mobile recycle, ce qui existe — feraient rattacher
+la tache a la mauvaise personne, ou aux deux.
+
+C'est precisement ce que surveille le compteur « numeros partages par
+plusieurs fiches » de `/api/sante`, a zero aujourd'hui. **Aucune des deux voies
+ne doit rattacher quand plusieurs fiches correspondent.**
+
+#### Recommandation : la voie B, avec trois garde-fous
+
+L'identite d'un appelant appartient a la DONNEE, pas a chaque ecran qui la
+lit. La voie A la recalculerait indefiniment, a autant d'endroits qu'il y a de
+lectures, et la premiere omission produirait une contradiction visible.
+
+Trois conditions, sans lesquelles le rattrapage fait plus de mal que de bien :
+
+1. **Une seule fiche correspondante.** Ne rattacher que si exactement un
+   client porte ce numero. Zero ou plusieurs : ne rien faire, laisser
+   l'orpheline visible.
+2. **Ne pas heurter `uq_taches_source`.** Ecarter les lignes dont la cle
+   cible existe deja. Un rattachement saute vaut mieux qu'un traitement qui
+   echoue.
+3. **Seulement les taches `a_faire`.** Reparer une tache close ne sert a
+   personne — Jay ne la verra pas — et elargit inutilement la surface de
+   collision.
+
+**Emplacement naturel** : un noeud SQL de plus dans le workflow existant
+« CRM CBDOO - Lot 2 - Appels vers interactions et taches », **avant** la
+creation des taches. Il tourne deja toutes les 2 minutes et balaie deja tout :
+ni nouvelle planification, ni nouveau workflow, et le rattrapage precede
+logiquement la creation.
+
+**Hors perimetre du Lot 3.** A traiter a froid, comme le correctif de
+deduplication : c'est le meme workflow, et la meme prudence.
+
+### 3. Autres points ouverts, documentes ailleurs
 
 | Sujet | Ou |
 |---|---|

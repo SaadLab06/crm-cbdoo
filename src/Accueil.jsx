@@ -7,12 +7,16 @@
 // La recherche s'atteint depuis la file, jamais l'inverse : Jay commence sa
 // journee par ce qu'il a a faire, pas devant un champ vide.
 //
-// Les six onglets hors perimetre du prototype — Mails, Regles SAV, Retours,
-// Renvois, Chronopost, Avis — ne sont pas repris : ni visibles, ni vides.
-// Ils appartiennent aux Lots 5, 6 et 7.
+// LES ONGLETS HORS PERIMETRE RESTENT MASQUES, `actif: false` ci-dessous.
+// Ni visibles, ni grises, ni cliquables-mais-vides. Un onglet sur lequel on
+// clique et ou il n'y a rien fait perdre confiance dans tout le reste de
+// l'appli — c'est la decision de CLAUDE.md, section 7. Le code des entrees
+// est conserve pour que l'ordre du prototype se retrouve le jour ou un lot
+// les ouvre, mais rien ne s'affiche tant que `actif` est faux.
 
 import { useCallback, useState } from 'react';
 import { C, font } from './palette.js';
+import { Onglets } from './composants.jsx';
 import FileDuJour from './FileDuJour.jsx';
 import Recherche from './Recherche.jsx';
 import Fiche from './Fiche.jsx';
@@ -40,6 +44,26 @@ function BandeauBaseInjoignable({ surReessayer, enCours }) {
         </div>
     );
 }
+
+/**
+ * Ordre repris du prototype. `actif: false` = pas rendu du tout.
+ * Commandes est visible dans le prototype mais appartient au Lot 3 seulement
+ * en lecture depuis la fiche : pas d'ecran dedie a cette etape.
+ */
+const ONGLETS = [
+    { id: 'file', libelle: 'File du jour', actif: true },
+    { id: 'recherche', libelle: 'Clients', actif: true },
+    { id: 'commandes', libelle: 'Commandes', actif: false },
+    { id: 'telephone', libelle: 'Téléphone', actif: false },
+    { id: 'mails', libelle: 'Mails', actif: false },      // Lot 5
+    { id: 'retours', libelle: 'Retours', actif: false },   // Lot 6
+    { id: 'renvois', libelle: 'Renvois', actif: false },   // Lot 6
+    { id: 'chrono', libelle: 'Chronopost', actif: false }, // Lot 6
+    { id: 'avis', libelle: 'Avis', actif: false },         // Lot 7
+    { id: 'regles', libelle: 'Règles SAV', actif: false }, // Lot 6
+];
+
+const ONGLETS_VISIBLES = ONGLETS.filter((o) => o.actif);
 
 export default function Accueil({
     baseJoignable, surReessayer, verificationEnCours, surDeconnexion, surSessionExpiree,
@@ -86,6 +110,15 @@ export default function Accueil({
                 </button>
             </header>
 
+            {/* L'onglet actif d'une fiche est celui d'ou elle a ete ouverte :
+                l'ecran garde son contexte, et recliquer l'onglet actif ramene
+                a la liste — un retour naturel, en plus du bouton dedie. */}
+            <Onglets
+                onglets={ONGLETS_VISIBLES}
+                actif={ecran.nom === 'fiche' ? (ecran.origine ?? 'file') : ecran.nom}
+                surChanger={(id) => setEcran({ nom: id })}
+            />
+
             {!baseJoignable && (
                 <BandeauBaseInjoignable surReessayer={surReessayer} enCours={verificationEnCours} />
             )}
@@ -100,14 +133,12 @@ export default function Accueil({
                 {ecran.nom === 'file' && (
                     <FileDuJour
                         surOuvrirFiche={ouvrirFiche}
-                        surChercher={() => setEcran({ nom: 'recherche' })}
                         surErreurDonnees={surErreurDonnees}
                     />
                 )}
                 {ecran.nom === 'recherche' && (
                     <Recherche
                         surOuvrirFiche={ouvrirFiche}
-                        surRetour={retourFile}
                         surErreurDonnees={surErreurDonnees}
                     />
                 )}

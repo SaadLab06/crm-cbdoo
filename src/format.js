@@ -143,6 +143,36 @@ export function issueAppel(sens, issue) {
     return { texte: 'Appel reçu', ton: 'sage' };
 }
 
+/**
+ * Nettoie le `detail` d'une tache a l'AFFICHAGE.
+ *
+ * `taches.detail` est fige par n8n au moment de la creation et ne se met
+ * jamais a jour. Quand l'appelant etait inconnu, le detail porte une mention
+ * du genre « (aucune fiche client) ». Si la fiche apparait ensuite — cas
+ * courant, on appelle avant de commander — la ligne affiche le nom du client
+ * ET « aucune fiche client » dans la meme phrase.
+ *
+ * ON NE CORRIGE PAS LA BASE : ce detail est une trace historique, vraie au
+ * moment ou elle a ete ecrite. On retire seulement la mention a l'affichage,
+ * et uniquement quand une fiche existe reellement.
+ *
+ * Le rattachement de fond — poser `client_id` sur les taches orphelines dont
+ * la fiche est apparue depuis — est un point ouvert, voir
+ * infra/points-ouverts.md, section 2.
+ */
+export function detailTache(detail, aUneFiche) {
+    if (!detail) return null;
+    if (!aUneFiche) return detail;
+    const nettoye = detail
+        // Entre parentheses : « ... (aucune fiche client) ».
+        .replace(/\s*\([^)]*aucune?\s+fiche[^)]*\)/giu, '')
+        // Apres un separateur : « ... — aucune fiche client », « ..., aucune fiche »
+        .replace(/\s*[—–,-]\s*aucune?\s+fiche[^,;.]*/giu, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+    return nettoye.length > 0 ? nettoye : null;
+}
+
 export const tons = {
     sage: { bg: C.sage, fg: C.forestDark, bd: C.sageLine },
     amber: { bg: C.amberBg, fg: C.amber, bd: '#E8D3AE' },

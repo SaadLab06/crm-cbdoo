@@ -11,10 +11,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { C, font } from './palette.js';
 import { rechercherClients } from './api.js';
-import { Badge, Carte, Vide, BoutonSecondaire } from './composants.jsx';
+import { Badge, Carte, Vide } from './composants.jsx';
 import { telephoneLisible, motifTelephone, dateCourte, euros, statutCommande } from './format.js';
 
-export default function Recherche({ surOuvrirFiche, surRetour, surErreurDonnees }) {
+export default function Recherche({ surOuvrirFiche, surErreurDonnees }) {
     const [saisie, setSaisie] = useState('');
     const [reponse, setReponse] = useState(null);
     const [enCours, setEnCours] = useState(false);
@@ -59,13 +59,6 @@ export default function Recherche({ surOuvrirFiche, surRetour, surErreurDonnees 
 
     return (
         <div style={styles.page}>
-            {/* La file est l'accueil : on y revient, on n'y arrive pas par
-                hasard. Le titre en en-tete y ramene aussi. */}
-            {surRetour && (
-                <div style={styles.retour}>
-                    <BoutonSecondaire onClick={surRetour}>← Retour à la file</BoutonSecondaire>
-                </div>
-            )}
             <input
                 ref={champ}
                 type="search"
@@ -189,8 +182,7 @@ function CommandeOrpheline({ commande }) {
 }
 
 const styles = {
-    page: { maxWidth: 900, margin: '0 auto', padding: '20px 24px 48px' },
-    retour: { marginBottom: 16 },
+    page: { maxWidth: 900, margin: '0 auto', padding: '28px 24px 48px' },
     champ: {
         width: '100%', font: `17px ${font}`, color: C.ink,
         padding: '13px 16px', border: `1px solid ${C.sageLine}`,

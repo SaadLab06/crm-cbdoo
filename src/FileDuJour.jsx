@@ -29,10 +29,10 @@
 import { useEffect, useState } from 'react';
 import { C, font } from './palette.js';
 import { lireFileDuJour } from './api.js';
-import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
-import { telephoneLisible, dateCourte, dateHeure, prioriteTache } from './format.js';
+import { Badge, Carte, TitreSection, Vide } from './composants.jsx';
+import { telephoneLisible, dateCourte, dateHeure, prioriteTache, detailTache } from './format.js';
 
-export default function FileDuJour({ surOuvrirFiche, surChercher, surErreurDonnees }) {
+export default function FileDuJour({ surOuvrirFiche, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(false);
 
@@ -53,10 +53,10 @@ export default function FileDuJour({ surOuvrirFiche, surChercher, surErreurDonne
 
     return (
         <div style={styles.page}>
-            <TitreSection
-                titre="À rappeler"
-                droite={<BoutonSecondaire onClick={surChercher}>Rechercher un client</BoutonSecondaire>}
-            />
+            {/* Plus de bouton « Rechercher un client » ici : l'onglet Clients
+                de la barre du haut remplit ce role, et deux chemins vers le
+                meme ecran donnent deux endroits ou chercher au lieu d'un. */}
+            <TitreSection titre="À rappeler" />
 
             {echec && (
                 <Carte style={styles.alerte}>
@@ -164,11 +164,22 @@ function LigneTache({ tache, surOuvrir }) {
                 {!cliquable && <Badge ton="amber">Aucune fiche client</Badge>}
             </div>
 
+            {/* Les separateurs sont poses ENTRE les morceaux presents, jamais
+                devant chacun : ecrire « · {x} » sur chaque element fait
+                apparaitre une puce orpheline en tete de ligne des que le
+                premier morceau est absent — ce qui est le cas de toutes les
+                taches sans fiche, ou le telephone sert deja de titre. */}
             <div style={styles.ligneBas}>
-                {tache.client_nom && tel && <span>{tel}</span>}
-                {tache.client_ville && <span>· {tache.client_ville}</span>}
-                {tache.detail && <span>· {tache.detail}</span>}
-                <span>· depuis le {dateCourte(tache.cree_le)}</span>
+                {[
+                    tache.client_nom && tel ? tel : null,
+                    tache.client_ville,
+                    detailTache(tache.detail, Boolean(tache.client_id)),
+                    `depuis le ${dateCourte(tache.cree_le)}`,
+                ]
+                    .filter(Boolean)
+                    .map((morceau, i) => (
+                        <span key={i}>{i > 0 && '· '}{morceau}</span>
+                    ))}
             </div>
 
             {/* Meme traitement que la commande orpheline de la recherche :
