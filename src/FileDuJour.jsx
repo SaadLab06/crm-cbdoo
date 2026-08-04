@@ -27,7 +27,7 @@
 // moment ou l'on a tenu la promesse.
 
 import { useEffect, useState } from 'react';
-import { C, font } from './palette.js';
+import { C, font, mono } from './palette.js';
 import { lireFileDuJour } from './api.js';
 import { Badge, Carte, TitreSection, Vide } from './composants.jsx';
 import { telephoneLisible, dateCourte, dateHeure, prioriteTache, detailTache } from './format.js';
@@ -51,12 +51,20 @@ export default function FileDuJour({ surOuvrirFiche, surErreurDonnees }) {
         return () => { vivant = false; };
     }, [surErreurDonnees]);
 
+    const nombre = donnees?.taches.length;
+    const titre = (echec || donnees === null)
+        ? 'File du jour'
+        : nombre === 0
+            ? 'File du jour — rien à traiter'
+            : `File du jour — ${nombre} tâche${nombre > 1 ? 's' : ''} à traiter`;
+
     return (
         <div style={styles.page}>
-            {/* Plus de bouton « Rechercher un client » ici : l'onglet Clients
-                de la barre du haut remplit ce role, et deux chemins vers le
-                meme ecran donnent deux endroits ou chercher au lieu d'un. */}
-            <TitreSection titre="À rappeler" />
+            {/* Le compteur n'apparait QUE lorsque le nombre est connu. Ecrire
+                « rien a traiter » pendant un chargement ou un echec serait
+                exactement le mensonge que cet ecran doit eviter : Jay lirait
+                qu'il n'a rien a faire alors qu'on n'en sait rien. */}
+            <TitreSection titre={titre} />
 
             {echec && (
                 <Carte style={styles.alerte}>
@@ -149,7 +157,7 @@ function LigneTache({ tache, surOuvrir }) {
                 : {})}
         >
             <div style={styles.ligneHaut}>
-                <span style={styles.nom}>{tache.client_nom ?? tel ?? 'Numéro inconnu'}</span>
+                {tache.client_nom && <span style={styles.nom}>{tache.client_nom}</span>}
                 <Badge ton={priorite.ton}>{priorite.texte}</Badge>
 
                 {/* A PARTIR DE 2 SEULEMENT. « 1 appel manqué » est le cas
@@ -164,14 +172,21 @@ function LigneTache({ tache, surOuvrir }) {
                 {!cliquable && <Badge ton="amber">Aucune fiche client</Badge>}
             </div>
 
+            {/* LE NUMERO EST L'ELEMENT DOMINANT DE LA LIGNE, forme reprise du
+                prototype : chasse fixe, 19 px, gras. C'est ce que Jay va
+                composer — la seule information de la carte dont il a besoin
+                les yeux sur son telephone plutot que sur l'ecran. Il est donc
+                en gros pour toutes les lignes, avec fiche ou non. */}
+            <div style={styles.telephone}>
+                <span aria-hidden="true">📞</span> {tel ?? 'numéro inconnu'}
+            </div>
+
             {/* Les separateurs sont poses ENTRE les morceaux presents, jamais
                 devant chacun : ecrire « · {x} » sur chaque element fait
                 apparaitre une puce orpheline en tete de ligne des que le
-                premier morceau est absent — ce qui est le cas de toutes les
-                taches sans fiche, ou le telephone sert deja de titre. */}
+                premier morceau est absent. */}
             <div style={styles.ligneBas}>
                 {[
-                    tache.client_nom && tel ? tel : null,
                     tache.client_ville,
                     detailTache(tache.detail, Boolean(tache.client_id)),
                     `depuis le ${dateCourte(tache.cree_le)}`,
@@ -206,7 +221,11 @@ const styles = {
     cliquable: { cursor: 'pointer' },
     orpheline: { borderColor: '#E8D3AE' },
     ligneHaut: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' },
-    nom: { fontWeight: 600, fontSize: 16, color: C.ink },
+    nom: { fontWeight: 700, fontSize: 16, color: C.ink },
+    telephone: {
+        font: `700 19px ${mono}`, letterSpacing: '0.02em',
+        color: C.ink, marginTop: 8,
+    },
     ligneBas: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6, fontSize: 13.5, color: C.soft },
     noteOrpheline: { marginTop: 10, fontSize: 12.5, color: C.amber },
     note: { marginTop: 12, fontSize: 13, color: C.soft },

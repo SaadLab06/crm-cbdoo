@@ -65,6 +65,11 @@ const ONGLETS = [
 
 const ONGLETS_VISIBLES = ONGLETS.filter((o) => o.actif);
 
+// Numero du telephone SAV, celui que Tasker fait remonter. Il vient du cahier
+// des charges, pas d'un reglage : en constante plutot qu'au milieu du JSX,
+// pour qu'il se trouve du premier coup le jour ou il change.
+const TELEPHONE_SAV = '07 83 34 82 95';
+
 export default function Accueil({
     baseJoignable, surReessayer, verificationEnCours, surDeconnexion, surSessionExpiree,
 }) {
@@ -92,22 +97,27 @@ export default function Accueil({
             origine: precedent.nom === 'recherche' ? 'recherche' : 'file',
         }));
     }, []);
-    const retourFile = useCallback(() => setEcran({ nom: 'file' }), []);
 
     return (
         <div style={styles.page}>
+            {/* Bandeau repris du prototype : vert fonce pleine largeur, marque
+                en gros a gauche, etat de session a droite. C'est lui qui donne
+                a l'ecran son air de logiciel installe plutot que de page web.
+                La marque n'est plus cliquable : les onglets, juste dessous,
+                sont desormais la navigation. */}
             <header style={styles.entete}>
-                <button
-                    type="button"
-                    onClick={retourFile}
-                    style={styles.marque}
-                    title="Revenir à la file du jour"
-                >
-                    CRM SAV CBDOO
-                </button>
-                <button type="button" onClick={surDeconnexion} style={styles.boutonSecondaire}>
-                    Se déconnecter
-                </button>
+                <div style={styles.marqueBloc}>
+                    <span style={styles.marque}>CBDOO</span>
+                    <span style={styles.sousMarque}>CRM SAV</span>
+                </div>
+                <div style={styles.enteteDroite}>
+                    <span style={styles.session}>
+                        Connecté : Jay · téléphone SAV {TELEPHONE_SAV}
+                    </span>
+                    <button type="button" onClick={surDeconnexion} style={styles.boutonDeconnexion}>
+                        Se déconnecter
+                    </button>
+                </div>
             </header>
 
             {/* L'onglet actif d'une fiche est celui d'ou elle a ete ouverte :
@@ -165,17 +175,24 @@ const styles = {
     },
     entete: {
         display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-        padding: '14px 24px', background: C.card,
-        borderBottom: `1px solid ${C.line}`,
+        gap: 12, flexWrap: 'wrap',
+        background: C.forestDark, color: '#FFFFFF', padding: '14px 22px',
     },
-    marque: {
-        font: `600 16px ${font}`, color: C.forest, letterSpacing: '0.04em',
-        background: 'transparent', border: 'none', padding: 0, cursor: 'pointer',
+    marqueBloc: { display: 'flex', alignItems: 'baseline', gap: 10 },
+    marque: { font: `800 19px ${font}`, letterSpacing: '-0.02em' },
+    sousMarque: {
+        font: `600 13px ${font}`, opacity: 0.75,
+        letterSpacing: '0.08em', textTransform: 'uppercase',
     },
-    boutonSecondaire: {
-        font: `14px ${font}`, color: C.soft, background: 'transparent',
-        border: `1px solid ${C.line}`, borderRadius: 8,
-        padding: '7px 14px', cursor: 'pointer',
+    enteteDroite: { display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap' },
+    session: { fontSize: 12.5, opacity: 0.8 },
+    // Le bouton passe sur fond vert fonce : les couleurs de bordure et de
+    // texte du reste de l'appli y seraient illisibles.
+    boutonDeconnexion: {
+        font: `13px ${font}`, color: '#FFFFFF',
+        background: 'rgba(255, 255, 255, 0.10)',
+        border: '1px solid rgba(255, 255, 255, 0.28)',
+        borderRadius: 8, padding: '6px 12px', cursor: 'pointer',
     },
     bandeau: {
         display: 'flex', alignItems: 'center', justifyContent: 'space-between',
