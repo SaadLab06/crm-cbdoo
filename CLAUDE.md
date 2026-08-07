@@ -408,6 +408,12 @@ un **secret aléatoire** dans `.env`, jamais une chaîne choisie à la main.
 - `POST /api/sms`
 - `GET /api/sms/:id`
 
+**Actualisation** — `GET /api/pouls` : compteurs et dates **uniquement**, aucune
+donnée métier, regroupés par écran. Les écrans ne se rafraîchissent pas seuls :
+ils comparent et affichent un bandeau « du neuf · Actualiser ». Répond **503**
+quand la base ne répond pas, contrairement à `/api/sante` — ici la panne n'est
+pas l'information demandée.
+
 **Santé** — `GET /api/sante` : dernier événement Tasker reçu, SMS en attente, SMS bloqués
 à 3 tentatives, **dernière commande Woo**, **nombre de numéros partagés par plusieurs
 fiches** (zéro aujourd'hui ; le jour où ça passe à 1, il faudra un écran de fusion).

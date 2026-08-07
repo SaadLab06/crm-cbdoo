@@ -380,6 +380,142 @@ app.get('/api/sante', exigerSession, async (req, res) => {
     res.json(reponse);
 });
 
+/**
+ * GET /api/pouls — « est-ce qu'il y a du neuf ? », et rien d'autre.
+ *
+ * =====================================================================
+ * AUCUNE DONNEE METIER NE SORT D'ICI. Que des compteurs et des dates.
+ *
+ * C'est la condition qui rend le sondage acceptable : la route peut etre
+ * appelee toutes les 60 secondes sans transporter un nom, un texte de SMS ni
+ * un numero. Si un jour quelqu'un a besoin d'un contenu, il appelle la route
+ * de l'ecran concerne — il n'elargit pas celle-ci.
+ * =====================================================================
+ *
+ * A QUOI CA SERT. Les ecrans NE SE RAFRAICHISSENT PAS TOUT SEULS. Ils
+ * comparent ce pouls a celui qu'ils avaient au moment de leur dernier
+ * chargement, et affichent un bandeau « du neuf · Actualiser » quand ca
+ * differe. La liste ne bouge que sur un clic de Jay.
+ *
+ * CONTRAT POUR CELUI QUI CONSOMMERA CETTE ROUTE — a lire avant l'etape 2.
+ * La reference de comparaison se REETALONNE a chaque ecriture faite par Jay,
+ * pas seulement au clic sur « Actualiser ». Sans ca, cocher une tache fait
+ * changer `file.taches`, et le bandeau annonce a Jay son propre geste.
+ *
+ *     UN BANDEAU QUI SIGNALE DU BRUIT APPREND A ETRE IGNORE.
+ *
+ * C'est la seule facon de rater un vrai appel manque : avoir appris a ne plus
+ * regarder. Le bandeau ne vaut que par la confiance qu'on lui accorde.
+ *
+ * REGROUPE PAR ECRAN, PAS PAR TABLE. Chaque ecran ne compare que son groupe.
+ * Un regroupement par table obligerait chacun a savoir de quelles tables il
+ * depend — c'est exactement le genre de couplage qui se perime en silence.
+ *
+ * POURQUOI UN COMPTEUR *ET* UNE DATE PARTOUT, et pas l'un des deux.
+ * Ils attrapent des choses differentes, et le cas mixte n'est pas rare :
+ *   - une creation change la date maximale ET le compteur ;
+ *   - une cloture change le compteur, pas la date maximale ;
+ *   - une creation ET une cloture entre deux sondages laissent le compteur
+ *     inchange — seule la date bouge.
+ * Avec une seule des deux mesures, ce dernier cas passe inapercu : Jay croit
+ * sa file a jour alors qu'une tache a ete remplacee par une autre.
+ *
+ * DEUX SOURCES POUR LES APPELS, ET C'EST VOULU. L'onglet Telephone assemble
+ * `interactions` et `vue_appels_rattaches`, cette derniere venant de
+ * `evenements_tasker`. n8n ne cree l'interaction que jusqu'a 2 minutes apres
+ * l'evenement : ne surveiller que `interactions` ferait apparaitre l'appel
+ * dans la liste AVANT que le bandeau l'annonce. Un bandeau en retard sur ce
+ * qu'il decrit est pire qu'aucun bandeau.
+ *
+ * DIFFERENCE ASSUMEE AVEC /api/sante, QUI LUI RESSEMBLE : cette route repond
+ * 503 quand la base ne repond pas, la ou /api/sante repond 200 avec
+ * base_joignable a false. Ce n'est pas une incoherence. Pour /api/sante la
+ * panne EST l'information demandee ; ici elle ne l'est pas — le front doit
+ * simplement ne pas mettre a jour sa reference, et le bandeau de degradation
+ * de Accueil.jsx dit deja que la base est injoignable.
+ *
+ * COUT MESURE SUR LE SCHEMA, pour que personne n'ait a le supposer :
+ *   - `max(recu_le)` sur evenements_tasker suit idx_evt_tasker_recu ;
+ *   - `count(*) WHERE statut = 'a_faire'` suit idx_taches_statut ;
+ *   - les autres agregats sont des parcours complets. interactions et
+ *     sms_sortants sont petites (une centaine de lignes le 07/08/2026) et
+ *     grandissent de quelques dizaines par jour : c'est sans effet.
+ *     Le jour ou `interactions` depassera la centaine de milliers de lignes,
+ *     l'index qui manque est (type, date_interaction). Pas avant : un index
+ *     pose « au cas ou » coute a chaque INSERT de n8n, et il y en a beaucoup
+ *     plus que de sondages.
+ *
+ * Aucun parametre : rien a parametrer, aucune saisie utilisateur n'entre ici.
+ * La fiche client, qui aura besoin d'un signal PAR CLIENT, n'est pas traitee :
+ * c'est l'etape 3, et un `?client_id=` facultatif s'ajoutera sans rien casser.
+ */
+app.get('/api/pouls', exigerSession, async (req, res) => {
+    try {
+        const { rows } = await pool.query(`
+            SELECT
+                -- FILE DU JOUR. Toutes les taches a faire, y compris celles
+                -- sans fiche : c'est le perimetre exact de /api/file-du-jour.
+                (SELECT count(*)::int FROM taches WHERE statut = 'a_faire')
+                    AS file_taches,
+                (SELECT max(cree_le) FROM taches WHERE statut = 'a_faire')
+                    AS file_derniere,
+
+                -- HISTORIQUE D'APPELS, ses deux sources.
+                (SELECT count(*)::int FROM interactions
+                  WHERE type IN ('appel_entrant', 'appel_sortant', 'appel_manque'))
+                    AS appels_total,
+                (SELECT max(date_interaction) FROM interactions
+                  WHERE type IN ('appel_entrant', 'appel_sortant', 'appel_manque'))
+                    AS appels_dernier,
+                (SELECT max(recu_le) FROM evenements_tasker)
+                    AS appels_dernier_tasker,
+
+                -- CONVERSATIONS SMS, ses deux sources : les recus sont des
+                -- interactions, les sortants sont dans sms_sortants. Voir le
+                -- commentaire de SQL_MESSAGES.
+                (SELECT count(*)::int FROM interactions WHERE type = 'sms_recu')
+                    AS sms_recus,
+                (SELECT max(date_interaction) FROM interactions WHERE type = 'sms_recu')
+                    AS sms_dernier_recu,
+                (SELECT count(*)::int FROM sms_sortants)
+                    AS sms_envoyes,
+                (SELECT max(cree_le) FROM sms_sortants)
+                    AS sms_dernier_envoye,
+
+                -- Un sortant qui PART ne cree aucune ligne et ne change aucune
+                -- date : seul ce compteur baisse. Sans lui, le passage de
+                -- « en attente d'envoi » a « parti » resterait invisible.
+                (SELECT count(*)::int FROM sms_sortants
+                  WHERE envoye_le IS NULL AND tentatives < 3)
+                    AS sms_en_attente
+        `);
+
+        const l = rows[0];
+        res.json({
+            horodatage: new Date().toISOString(),
+            file: {
+                taches: l.file_taches,
+                derniere: l.file_derniere,
+            },
+            appels: {
+                total: l.appels_total,
+                dernier: l.appels_dernier,
+                dernier_tasker: l.appels_dernier_tasker,
+            },
+            sms: {
+                recus: l.sms_recus,
+                dernier_recu: l.sms_dernier_recu,
+                envoyes: l.sms_envoyes,
+                dernier_envoye: l.sms_dernier_envoye,
+                en_attente: l.sms_en_attente,
+            },
+        });
+    } catch (err) {
+        console.error('[pouls] lecture impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
 
 // ---------------------------------------------------------------------
 // 4 bis. Lecture seule — recherche et fiche client. ETAPE 1.
