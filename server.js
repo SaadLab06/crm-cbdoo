@@ -1301,6 +1301,209 @@ app.get('/api/numero', exigerSession, async (req, res) => {
     }
 });
 
+// ---------------------------------------------------------------------
+// Mails — vue conversation sur les interactions Gmail, LECTURE SEULE.
+//
+// L'ingestion est faite par n8n (poll Gmail toutes les 2 minutes) qui cree
+// les lignes `interactions` de type mail_recu / mail_envoye avec les
+// colonnes gmail_*. L'appli ne fait que lire. Pas d'envoi, pas de brouillon.
+//
+// TOUT EST ORGANISE PAR gmail_thread_id, le pendant du numero pour les SMS :
+// c'est la cle stable, la que Gmail regroupe deja les echanges, et client_id
+// est rarement rempli. Les mails SANS gmail_thread_id (lignes anterieures a
+// l'ingestion, ou echec d'ingestion) sont EXCLUS de cette vue — decision du
+// 07/08/2026 : ils restent visibles dans la timeline de la fiche, c'est
+// suffisant, et un fil orphelin par message serait plus dur a deboguer.
+// ---------------------------------------------------------------------
+
+/**
+ * Le socle commun des deux routes mails, comme SQL_MESSAGES pour les SMS.
+ * N'interpole AUCUNE constante : pas de zone morte temporelle possible.
+ *
+ * `correspondant` est l'adresse du client dans l'echange : celui qui ecrit
+ * pour un mail recu, celui a qui Jay ecrit pour un mail envoye.
+ */
+const SQL_MAILS = `
+    SELECT i.gmail_thread_id,
+           i.type,
+           i.date_interaction,
+           i.contenu,
+           i.sujet,
+           i.email_expediteur,
+           i.email_destinataire,
+           i.transfere_par,
+           i.client_id,
+           CASE WHEN i.type = 'mail_recu' THEN i.email_expediteur
+                ELSE i.email_destinataire END AS correspondant
+      FROM interactions i
+     WHERE i.type IN ('mail_recu', 'mail_envoye')
+       AND i.gmail_thread_id IS NOT NULL`;
+
+/**
+ * GET /api/mails/conversations — le volet gauche : une ligne par FIL Gmail.
+ *
+ * Trois lectures DISTINCT ON par fil, chacune pour une raison validee le
+ * 07/08/2026 :
+ *   - dernier  : la date et l'adresse affichees sont celles du message le
+ *                plus recent — la moins fausse quand un fil en mele plusieurs;
+ *   - premier  : le sujet est celui du message d'ORIGINE, sans les « Re: »
+ *                accumules, avec repli sur le plus recent non nul ;
+ *   - rattache : client_id non nul le plus recent — la colonne est rarement
+ *                remplie et peut differer d'un message a l'autre.
+ */
+app.get('/api/mails/conversations', exigerSession, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `WITH mails AS (${SQL_MAILS}),
+             dernier AS (
+                 SELECT DISTINCT ON (gmail_thread_id)
+                        gmail_thread_id, date_interaction, correspondant
+                   FROM mails
+                  ORDER BY gmail_thread_id, date_interaction DESC
+             ),
+             premier AS (
+                 SELECT DISTINCT ON (gmail_thread_id) gmail_thread_id, sujet
+                   FROM mails
+                  ORDER BY gmail_thread_id, date_interaction ASC
+             ),
+             repli AS (
+                 SELECT DISTINCT ON (gmail_thread_id) gmail_thread_id, sujet
+                   FROM mails
+                  WHERE sujet IS NOT NULL
+                  ORDER BY gmail_thread_id, date_interaction DESC
+             ),
+             rattache AS (
+                 SELECT DISTINCT ON (gmail_thread_id) gmail_thread_id, client_id
+                   FROM mails
+                  WHERE client_id IS NOT NULL
+                  ORDER BY gmail_thread_id, date_interaction DESC
+             )
+             SELECT d.gmail_thread_id AS thread,
+                    d.date_interaction AS derniere_date,
+                    d.correspondant,
+                    COALESCE(p.sujet, r.sujet) AS sujet,
+                    ra.client_id, cl.nom AS client_nom,
+                    (SELECT count(*)::int FROM mails m
+                      WHERE m.gmail_thread_id = d.gmail_thread_id) AS nb_messages
+               FROM dernier d
+               JOIN premier p USING (gmail_thread_id)
+               LEFT JOIN repli r USING (gmail_thread_id)
+               LEFT JOIN rattache ra USING (gmail_thread_id)
+               LEFT JOIN clients cl ON cl.id = ra.client_id
+              ORDER BY d.date_interaction DESC
+              LIMIT $1`,
+            [LIMITE_CONVERSATIONS]
+        );
+
+        // TODO(traite) : l'etat « traite » portera sur le FIL entier — un fil
+        // est traite quand TOUS ses messages le sont. La colonne n'existe pas
+        // encore en base ; d'ici la, tout fil est « a traiter ». C'est ICI
+        // que la vraie logique s'appliquera, et nulle part ailleurs.
+        res.json({
+            conversations: rows.map((r) => ({ ...r, traite: false })),
+            tronque: rows.length >= LIMITE_CONVERSATIONS,
+        });
+    } catch (err) {
+        console.error('[mails] conversations impossibles :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * GET /api/mails/fil?thread=… — le volet droit, un fil complet.
+ *
+ * Le thread passe en PARAMETRE DE REQUETE, meme convention que ?numero= :
+ * un identifiant opaque n'a rien a faire dans un segment de chemin.
+ *
+ * Le bloc client remonte avec ses commandes COMPACTES (pas de lignes
+ * produits) : l'en-tete du fil les affiche comme la fiche, et le nom
+ * cliquable donne acces au reste.
+ */
+app.get('/api/mails/fil', exigerSession, async (req, res) => {
+    const thread = String(req.query.thread ?? '').trim();
+    // Identifiant Gmail : opaque mais jamais vide, jamais d'espace, court.
+    if (!/^\S{1,128}$/.test(thread)) {
+        return res.status(400).json({ erreur: 'fil invalide' });
+    }
+
+    try {
+        const { rows: messages } = await pool.query(
+            `WITH mails AS (${SQL_MAILS})
+             SELECT type, date_interaction, contenu, sujet,
+                    email_expediteur, email_destinataire, transfere_par
+               FROM mails
+              WHERE gmail_thread_id = $1
+              ORDER BY date_interaction ASC
+              LIMIT $2`,
+            [thread, LIMITE_TIMELINE]
+        );
+
+        // Adresse et sujet du fil, calcules sur le fil ENTIER et non sur les
+        // messages renvoyes : LIMIT tronque la fin d'un tres long fil, et
+        // l'adresse retenue est celle du message le plus recent.
+        const { rows: entete } = await pool.query(
+            `WITH mails AS (${SQL_MAILS}),
+             dernier AS (
+                 SELECT correspondant FROM mails
+                  WHERE gmail_thread_id = $1
+                  ORDER BY date_interaction DESC LIMIT 1
+             ),
+             premier AS (
+                 SELECT sujet FROM mails
+                  WHERE gmail_thread_id = $1
+                  ORDER BY date_interaction ASC LIMIT 1
+             ),
+             repli AS (
+                 SELECT sujet FROM mails
+                  WHERE gmail_thread_id = $1 AND sujet IS NOT NULL
+                  ORDER BY date_interaction DESC LIMIT 1
+             ),
+             rattache AS (
+                 SELECT client_id FROM mails
+                  WHERE gmail_thread_id = $1 AND client_id IS NOT NULL
+                  ORDER BY date_interaction DESC LIMIT 1
+             )
+             SELECT (SELECT correspondant FROM dernier) AS correspondant,
+                    COALESCE((SELECT sujet FROM premier),
+                             (SELECT sujet FROM repli)) AS sujet,
+                    (SELECT client_id FROM rattache) AS client_id`,
+            [thread]
+        );
+
+        const clientId = entete[0]?.client_id ?? null;
+        let client = null;
+        if (clientId) {
+            const { rows: c } = await pool.query(
+                `SELECT id, nom FROM clients WHERE id = $1`,
+                [clientId]
+            );
+            if (c.length > 0) {
+                const { rows: commandes } = await pool.query(
+                    `SELECT id, numero_affiche, date_commande, statut, primo,
+                            transporteur, tracking, mode_livraison, total_cts
+                       FROM commandes
+                      WHERE client_id = $1
+                      ORDER BY date_commande DESC
+                      LIMIT $2`,
+                    [clientId, LIMITE_COMMANDES]
+                );
+                client = { id: c[0].id, nom: c[0].nom, commandes };
+            }
+        }
+
+        res.json({
+            thread,
+            sujet: entete[0]?.sujet ?? null,
+            correspondant: entete[0]?.correspondant ?? null,
+            messages,
+            client,
+        });
+    } catch (err) {
+        console.error('[mails] fil impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
 /**
  * GET /api/commandes — les dernieres commandes, en tableau.
  *

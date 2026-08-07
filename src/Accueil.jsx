@@ -22,6 +22,7 @@ import FileDuJour from './FileDuJour.jsx';
 import Clients from './Clients.jsx';
 import Commandes from './Commandes.jsx';
 import Telephone from './Telephone.jsx';
+import Mails from './Mails.jsx';
 import Fiche from './Fiche.jsx';
 
 /**
@@ -56,7 +57,7 @@ const ONGLETS = [
     { id: 'clients', libelle: 'Clients', actif: true },
     { id: 'commandes', libelle: 'Commandes', actif: true },
     { id: 'telephone', libelle: 'Téléphone', actif: true },
-    { id: 'mails', libelle: 'Mails', actif: false },      // Lot 5
+    { id: 'mails', libelle: 'Mails', actif: true },
     { id: 'retours', libelle: 'Retours', actif: false },   // Lot 6
     { id: 'renvois', libelle: 'Renvois', actif: false },   // Lot 6
     { id: 'chrono', libelle: 'Chronopost', actif: false }, // Lot 6
@@ -111,7 +112,7 @@ export default function Accueil({
         setEcran((precedent) => ({
             nom: 'fiche',
             clientId,
-            origine: ['clients', 'commandes', 'telephone'].includes(precedent.nom)
+            origine: ['clients', 'commandes', 'telephone', 'mails'].includes(precedent.nom)
                 ? precedent.nom : 'file',
         }));
     }, []);
@@ -186,6 +187,12 @@ export default function Accueil({
                         surErreurDonnees={surErreurDonnees}
                     />
                 )}
+                {ecran.nom === 'mails' && (
+                    <Mails
+                        surOuvrirFiche={ouvrirFiche}
+                        surErreurDonnees={surErreurDonnees}
+                    />
+                )}
                 {ecran.nom === 'fiche' && (
                     <Fiche
                         clientId={ecran.clientId}
@@ -195,6 +202,7 @@ export default function Accueil({
                             clients: '← Retour aux clients',
                             commandes: '← Retour aux commandes',
                             telephone: '← Retour au téléphone',
+                            mails: '← Retour aux mails',
                         }[ecran.origine] ?? '← Retour à la file'}
                         surErreurDonnees={surErreurDonnees}
                     />

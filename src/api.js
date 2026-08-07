@@ -117,6 +117,16 @@ export const resoudreNumero = (saisie) =>
 /** Les dernieres commandes, tous clients confondus. */
 export const lireCommandes = () => appelerApi('/api/commandes');
 
+/** Volet gauche des mails : une conversation par FIL Gmail, jamais par client. */
+export const lireMailsConversations = () => appelerApi('/api/mails/conversations');
+
+/**
+ * Fil Gmail complet. L'identifiant est opaque et passe en parametre de
+ * requete, encode — meme convention que le numero d'un fil SMS.
+ */
+export const lireMailFil = (thread) =>
+    appelerApi(`/api/mails/fil?thread=${encodeURIComponent(thread)}`);
+
 // --- Ecriture (etape 2) ----------------------------------------------
 //
 // Les trois seules ecritures de l'appli. crm_web n'a INSERT et UPDATE que sur

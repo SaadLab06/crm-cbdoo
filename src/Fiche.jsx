@@ -675,7 +675,7 @@ function Etiquettes({ valeurs, ton, surChanger }) {
     );
 }
 
-function CarteCommande({ commande, complete }) {
+export function CarteCommande({ commande, complete }) {
     const statut = statutCommande(commande.statut);
     return (
         <Carte style={styles.commande}>

@@ -281,6 +281,18 @@ sans validation explicite.**
 `appel_manque`, `sms_recu`, `sms_envoye`, `mail_recu`, `mail_envoye`, `chat`,
 **`note_vocale`**. La note de Jay après un appel utilise `note_vocale`.
 
+**Les mails sont en production depuis le 07/08/2026.** Un workflow n8n interroge
+Gmail toutes les 2 minutes et crée les lignes `interactions` de type `mail_recu`
+(du client) et `mail_envoye` (de Jay), avec les colonnes dédiées, toutes
+nullables : `sujet`, `email_expediteur`, `email_destinataire`, `transfere_par`
+(l'adresse interne qui a transféré, sinon NULL), `gmail_message_id` (index
+unique partiel — c'est l'idempotence de l'ingestion), `gmail_thread_id` (le fil
+Gmail, indexé). **L'appli lit seulement, n8n écrit** — même partage que pour les
+colonnes de normalisation téléphone. La contrainte `interactions_check` accepte
+depuis un `email_expediteur` seul : une ligne mail n'a souvent ni `client_id` ni
+`numero_inconnu`. Les mails **sans `gmail_thread_id`** (antérieurs à l'ingestion)
+n'apparaissent pas dans l'onglet Mails, seulement dans la timeline de la fiche.
+
 **`taches.type`** n'a aucune contrainte, c'est du texte libre.
 `taches.statut` ∈ `a_faire` | `fait` seulement — il n'y a pas d'état intermédiaire.
 
@@ -408,6 +420,16 @@ un **secret aléatoire** dans `.env`, jamais une chaîne choisie à la main.
 - `POST /api/sms`
 - `GET /api/sms/:id`
 
+**Mails** — vue conversation en **lecture seule**, un fil par `gmail_thread_id`.
+Pas d'envoi, pas de brouillon (le brouillon IA reste au Lot 6).
+- `GET /api/mails/conversations` — une ligne par fil : client rattaché ou
+  adresse du correspondant, sujet d'origine, date du dernier message. L'état
+  « traité » porte sur le **fil entier** ; la colonne n'existe pas encore, tout
+  fil est « à traiter » (TODO posé dans la route).
+- `GET /api/mails/fil?thread=` — le fil complet (identifiant opaque en
+  paramètre de requête, comme `?numero=`), plus le client rattaché et ses
+  commandes compactes.
+
 **Actualisation** — `GET /api/pouls` : compteurs et dates **uniquement**, aucune
 donnée métier, regroupés par écran. Les écrans ne se rafraîchissent pas seuls :
 ils comparent et affichent un bandeau « du neuf · Actualiser ». Répond **503**
@@ -525,13 +547,18 @@ constante de module passée en props, pas un état — le flux de données de ch
 Son modèle de données diffère de la base : commandes imbriquées dans le client,
 téléphones au format national. **La base fait foi.**
 
-Dix onglets, dont **quatre seulement relèvent de ce lot** : File du jour, Clients,
-Commandes, Téléphone.
+Dix onglets. **Cinq sont actifs** : File du jour, Clients, Commandes, Téléphone,
+et **Mails** — sorti du Lot 5 le 07/08/2026, l'ordre des lots ayant été réordonné
+hors dépôt ; l'ingestion Gmail est en production et l'onglet (vue conversation en
+lecture seule) est en cours de construction. Le brouillon IA que le prototype
+montre sur cet onglet reste hors périmètre (Lot 6) : le prototype n'y sert que de
+repère visuel pour la liste.
 
-Les six autres — Mails, Règles SAV, Retours, Renvois, Chronopost, Avis — appartiennent aux
-Lots 5, 6 et 7. **On les masque** derrière une constante `ONGLETS_ACTIFS`, sans supprimer
-le code. Ni visibles-mais-vides (Jay cliquerait dans le vide et perdrait confiance), ni
-livrés (rien ne remplit ces tables, et trois d'entre elles n'existent même pas).
+Les cinq autres — Règles SAV, Retours, Renvois, Chronopost, Avis — appartiennent
+aux lots suivants. **On les masque** derrière `actif: false` dans `Accueil.jsx`,
+sans supprimer le code. Ni visibles-mais-vides (Jay cliquerait dans le vide et
+perdrait confiance), ni livrés (rien ne remplit ces tables, et certaines
+n'existent même pas).
 
 ---
 
