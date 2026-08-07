@@ -255,7 +255,13 @@ CREATE TABLE public.interactions (
     contenu text,
     envoye_auto boolean DEFAULT false NOT NULL,
     source_evenement_id bigint,
-    CONSTRAINT interactions_check CHECK (((client_id IS NOT NULL) OR (numero_inconnu IS NOT NULL))),
+    email_expediteur text,
+    email_destinataire text,
+    sujet text,
+    gmail_message_id text,
+    gmail_thread_id text,
+    transfere_par text,
+    CONSTRAINT interactions_check CHECK (((client_id IS NOT NULL) OR (numero_inconnu IS NOT NULL) OR (email_expediteur IS NOT NULL))),
     CONSTRAINT interactions_type_check CHECK ((type = ANY (ARRAY['appel_entrant'::text, 'appel_sortant'::text, 'appel_manque'::text, 'sms_recu'::text, 'sms_envoye'::text, 'mail_recu'::text, 'mail_envoye'::text, 'chat'::text, 'note_vocale'::text])))
 );
 
@@ -847,6 +853,20 @@ CREATE INDEX idx_sms_a_envoyer ON public.sms_sortants USING btree (cree_le) WHER
 --
 
 CREATE INDEX idx_taches_statut ON public.taches USING btree (statut, priorite);
+
+
+--
+-- Name: interactions_gmail_message_id_uniq; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX interactions_gmail_message_id_uniq ON public.interactions USING btree (gmail_message_id) WHERE (gmail_message_id IS NOT NULL);
+
+
+--
+-- Name: interactions_gmail_thread_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX interactions_gmail_thread_id_idx ON public.interactions USING btree (gmail_thread_id) WHERE (gmail_thread_id IS NOT NULL);
 
 
 --
