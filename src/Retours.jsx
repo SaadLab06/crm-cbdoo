@@ -210,7 +210,16 @@ function LigneRetour({
 
     return (
         <tr>
-            <Td style={{ fontWeight: 700 }}>{retour.client_nom ?? '—'}</Td>
+            {/* Nom de FICHE en gras, nom LIBRE en italique maigre : Jay voit
+                d'un coup d'oeil si le retour est rattache a une fiche ou si
+                c'est du texte tape tel quel — la plupart des retours n'ont
+                pas de fiche. */}
+            <Td style={{ fontWeight: 700 }}>
+                {retour.client_nom
+                    ?? (retour.nom_libre
+                        ? <span style={styles.nomLibre}>{retour.nom_libre}</span>
+                        : '—')}
+            </Td>
             <Td style={styles.mono}>{retour.commande_numero ?? retour.commande_id ?? '—'}</Td>
             <Td>{retour.transporteur}</Td>
             <Td style={styles.mono}>{retour.tracking ?? '—'}</Td>
@@ -340,6 +349,10 @@ function FormulaireRetour({ surCree, surErreurDonnees }) {
         try {
             await creerRetour({
                 client_id: client?.id ?? null,
+                // Pas de fiche choisie -> le texte tape EST le nom, enregistre
+                // tel quel. Le serveur normalise l'exclusivite (la fiche
+                // gagne), les deux nuls restent legaux.
+                client_nom: client ? null : (clientSaisie.trim() || null),
                 commande_id: commandeId || null,
                 transporteur,
                 tracking: tracking.trim() || null,
@@ -374,13 +387,21 @@ function FormulaireRetour({ surCree, surErreurDonnees }) {
                                 <input
                                     value={clientSaisie}
                                     onChange={(e) => setClientSaisie(e.target.value)}
-                                    placeholder="Nom ou email…"
+                                    placeholder="Nom du client — une fiche, ou tel quel"
                                     style={styles.champ}
                                 />
                                 {resultats !== null && (
                                     <div style={styles.resultats}>
+                                        {/* SANS FICHE, CE N'EST PAS UNE ERREUR :
+                                            le texte tape sera enregistre tel
+                                            quel — c'est le cas le plus
+                                            frequent (~6 % de rattachement
+                                            mesure sur les mails). */}
                                         {resultats.length === 0
-                                            ? <span style={styles.aucun}>Aucune fiche trouvée.</span>
+                                            ? <span style={styles.aucun}>
+                                                Aucune fiche à ce nom — il sera
+                                                enregistré tel quel.
+                                              </span>
                                             : resultats.slice(0, 8).map((c) => (
                                                 <button key={c.id} type="button"
                                                     onClick={() => choisirClient(c)}
@@ -390,6 +411,12 @@ function FormulaireRetour({ surCree, surErreurDonnees }) {
                                                 </button>
                                             ))}
                                     </div>
+                                )}
+                                {clientSaisie.trim().length > 0 && (
+                                    <span style={styles.indice}>
+                                        Sans fiche choisie, « {clientSaisie.trim()} »
+                                        sera enregistré tel quel.
+                                    </span>
                                 )}
                               </>}
                     </label>
@@ -532,6 +559,8 @@ const styles = {
     },
     resultatEmail: { color: C.soft, fontSize: 12.5 },
     aucun: { font: `12.5px ${font}`, color: C.soft, padding: '7px 10px' },
+    indice: { font: `12px ${font}`, color: C.soft, fontStyle: 'italic' },
+    nomLibre: { fontWeight: 400, fontStyle: 'italic', color: C.ink },
     erreur: { color: C.red, fontSize: 13.5, marginTop: 10 },
     actions: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 12 },
     boutonEnregistrer: {

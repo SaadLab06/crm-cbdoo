@@ -288,6 +288,11 @@ tenue en liste blanche côté serveur, **sans `CHECK` en base** (délibéré) :
 apostrophe droite. `commande_id` est une **vraie clé étrangère** vers
 `commandes(id)` : le formulaire propose les commandes de la fiche choisie
 (`numero_affiche` visible, `id` stocké), jamais un numéro tapé à la main.
+`client_nom` (migration 004) porte le nom **en texte libre** quand aucune
+fiche n'est rattachée — le cas le plus fréquent (~6 % de rattachement mesuré
+sur les mails). **Exclusif avec `client_id`, normalisé par le serveur** : une
+fiche rattachée gagne et met le nom libre à NULL ; les deux peuvent être
+nuls. À l'écran, nom de fiche en gras, nom libre en italique maigre.
 
 **Index d'idempotence.** `uq_interactions_source (source_evenement_id, COALESCE(client_id,0))`
 et son jumeau sur `taches`. Toute réaffectation de `client_id` sur ces tables entre en
@@ -486,12 +491,13 @@ depuis le fil. Pas de brouillon pré-rempli (le brouillon IA reste au Lot 6).
 **Retours** — tableau saisi à la main, trié par `date_retour` décroissante
 (`NULLS LAST`, départagé par `cree_le`). Aucune mention d'API transporteur à
 l'écran : ce serait une fausse promesse.
-- `GET /api/retours?q=` — la liste ; `q` filtre par **nom du client rattaché**
-  seulement.
+- `GET /api/retours?q=` — la liste ; `q` filtre par nom, **des deux côtés** :
+  nom de la fiche rattachée et nom en texte libre (`client_nom`).
 - `POST /api/retours` — création. `produit`, `motif`, `date_retour` exigés ;
-  `client_id` et `commande_id` facultatifs (un retour peut exister sans fiche
-  et sans commande), mais une commande sans client est refusée, et la commande
-  doit appartenir au client.
+  `client_id`, `client_nom` et `commande_id` facultatifs (un retour peut
+  exister sans fiche, sans nom et sans commande), mais une commande sans
+  client est refusée, la commande doit appartenir au client, et une fiche
+  rattachée met le nom libre à NULL (normalisation serveur).
 - `PATCH /api/retours/:id` — le **statut seul**, liste blanche, menu déroulant
   dans le tableau.
 - `DELETE /api/retours/:id` — **la seule suppression de toute l'appli**

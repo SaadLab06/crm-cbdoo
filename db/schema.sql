@@ -371,7 +371,8 @@ CREATE TABLE public.retours (
     statut text DEFAULT 'En transit retour'::text NOT NULL,
     cree_le timestamp with time zone DEFAULT now() NOT NULL,
     produit text,
-    date_retour date
+    date_retour date,
+    client_nom text
 );
 
 

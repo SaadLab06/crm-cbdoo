@@ -1770,8 +1770,13 @@ const LIMITE_TEXTE_RETOUR = 2_000;
  * repli. NULLS LAST : les lignes anterieures a la migration 003 n'ont pas de
  * date_retour et ne doivent pas squatter le haut du tableau.
  *
- * La recherche porte sur le NOM DU CLIENT rattache, rien d'autre — un
- * retour sans fiche n'est trouvable qu'en liste complete, et c'est accepte.
+ * La recherche porte sur le nom, DES DEUX COTES : le nom de la fiche
+ * rattachee ET le nom en texte libre (client_nom, migration 004) — la
+ * plupart des retours viennent de gens sans fiche.
+ *
+ * Nommage de la reponse : client_nom = le nom de la FICHE (comme partout
+ * ailleurs dans l'appli), nom_libre = ce que Jay a tape sans fiche. Les
+ * deux ne sont jamais remplis ensemble, le POST normalise.
  */
 app.get('/api/retours', exigerSession, async (req, res) => {
     const saisie = String(req.query.q ?? '').trim();
@@ -1781,6 +1786,7 @@ app.get('/api/retours', exigerSession, async (req, res) => {
     try {
         const { rows } = await pool.query(
             `SELECT r.id, r.client_id, cl.nom AS client_nom,
+                    r.client_nom AS nom_libre,
                     r.commande_id, o.numero_affiche AS commande_numero,
                     r.transporteur, r.tracking, r.produit, r.motif, r.statut,
                     r.date_retour, r.cree_le
@@ -1789,6 +1795,7 @@ app.get('/api/retours', exigerSession, async (req, res) => {
                LEFT JOIN commandes o ON o.id = r.commande_id
               WHERE $2::boolean
                  OR cl.nom ILIKE '%' || $3 || '%' ESCAPE '\\'
+                 OR r.client_nom ILIKE '%' || $3 || '%' ESCAPE '\\'
               ORDER BY r.date_retour DESC NULLS LAST, r.cree_le DESC
               LIMIT $1`,
             [LIMITE_RETOURS, sansRecherche, motif]
@@ -1851,6 +1858,18 @@ app.post('/api/retours', exigerSession, express.json({ limit: '16kb' }), async (
     if (clientId !== null && (!Number.isInteger(clientId) || clientId <= 0)) {
         return res.status(400).json({ erreur: 'client invalide' });
     }
+
+    // Le nom en texte libre (migration 004), EXCLUSIF avec client_id : une
+    // fiche rattachee gagne et le nom libre est NORMALISE a NULL — la regle
+    // est inviolable ici plutot que promise par le formulaire. Les deux
+    // peuvent etre nuls : un retour sans client ni nom reste legal.
+    let nomLibre = typeof c.client_nom === 'string' && c.client_nom.trim().length > 0
+        ? c.client_nom.trim() : null;
+    if (nomLibre !== null && nomLibre.length > LIMITE_TEXTE_RETOUR) {
+        return res.status(400).json({ erreur: 'texte trop long' });
+    }
+    if (clientId !== null) nomLibre = null;
+
     const commandeId = typeof c.commande_id === 'string' && c.commande_id.trim().length > 0
         ? c.commande_id.trim() : null;
 
@@ -1880,11 +1899,11 @@ app.post('/api/retours', exigerSession, express.json({ limit: '16kb' }), async (
 
         const { rows } = await pool.query(
             `INSERT INTO retours
-                    (client_id, commande_id, transporteur, tracking,
+                    (client_id, client_nom, commande_id, transporteur, tracking,
                      produit, motif, statut, date_retour)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              RETURNING id`,
-            [clientId, commandeId, transporteur, tracking,
+            [clientId, nomLibre, commandeId, transporteur, tracking,
              produit, motif, statut, dateRetour]
         );
         res.status(201).json({ ok: true, id: rows[0].id });
