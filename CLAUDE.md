@@ -305,6 +305,21 @@ chercher la file toutes les 2 minutes. Un SMS part donc avec du retard, par conc
    mort au bout de 3 essais.
 
 Contrainte de format : SMS en 1 segment, pas d'émoji, apostrophes droites.
+
+**Cette contrainte n'a pas la même force selon l'émetteur, et la confusion coûterait
+cher dans les deux sens :**
+
+| | Gabarits **automatiques** (annexe A) | SMS **manuel** écrit par Jay |
+|---|---|---|
+| Portée | 3 textes, envoyés des dizaines de fois | un message, envoyé une fois |
+| Statut | **règle dure** — un gabarit à 2 segments double la facture à chaque envoi | **avertissement** — on informe, on ne bloque pas |
+
+Bloquer un SMS manuel à 160 caractères empêcherait Jay d'écrire une phrase légitime,
+et un message en 2 segments part très bien. L'appli **avertit et nomme le caractère
+fautif** — un compteur qui dit « 2 SMS » sans dire lequel corriger ne sert à rien.
+
+**Une seule exception reste bloquante : le `|`.** Il ne coûte pas cher, il *casse* le
+canal. Refusé côté front et côté serveur.
 `é` et `à` passent en alphabet GSM ; `î ï â ê ô û` et le `ç` minuscule font basculer tout
 le message en Unicode et abaissent la limite de 160 à 70 caractères.
 

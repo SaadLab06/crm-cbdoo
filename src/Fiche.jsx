@@ -8,7 +8,8 @@
 //   2. Note        — ce que Jay tape en raccrochant
 //   3. Vigilance   — note_sav, evite, aime, taches ouvertes
 //   4. Commandes   — « ou est ma commande » est la question dominante
-//   5. Historique  — le contexte, en dernier car il se parcourt, il ne se
+//   5. SMS         — repondre par ecrit, avec l'etat d'envoi
+//   6. Historique  — le contexte, en dernier car il se parcourt, il ne se
 //                    consulte pas d'un coup d'oeil
 //
 // La vigilance passe AVANT les commandes, et c'est contre-intuitif. Raison :
@@ -34,9 +35,10 @@ import { lireFiche, enregistrerNote, modifierClient, modifierTache } from './api
 import { lireBrouillon, ecrireBrouillon, effacerBrouillon } from './brouillon.js';
 import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
 import FormulaireTache from './FormulaireTache.jsx';
+import ChampSms from './ChampSms.jsx';
 import {
     telephoneLisible, motifTelephone, dateCourte, dateHeure,
-    euros, statutCommande, prioriteTache, duree, typeInteraction, issueAppel,
+    euros, statutCommande, prioriteTache, duree, typeInteraction, issueAppel, etatSms,
 } from './format.js';
 
 export default function Fiche({ clientId, surRetour, libelleRetour, surOuvrirFiche, surErreurDonnees }) {
@@ -152,7 +154,10 @@ export default function Fiche({ clientId, surRetour, libelleRetour, surOuvrirFic
                 </section>
             )}
 
-            {/* --- 5. HISTORIQUE ----------------------------------------- */}
+            {/* --- 5. SMS ------------------------------------------------ */}
+            <ChampSms clientId={clientId} surErreurDonnees={surErreurDonnees} />
+
+            {/* --- 6. HISTORIQUE ----------------------------------------- */}
             <section style={styles.section}>
                 <TitreSection titre="Historique" />
                 <Timeline entrees={donnees.timeline ?? []} />
@@ -759,6 +764,13 @@ function Timeline({ entrees }) {
 
 function EtiquetteEntree({ entree }) {
     if (entree.genre === 'commande') return <Badge ton="blue">Commande</Badge>;
+    if (entree.genre === 'sms') {
+        // SMS depose par l'appli. Son etat compte autant que son texte : « en
+        // attente d'envoi » et « parti » ne disent pas la meme chose a
+        // quelqu'un qui prepare le prochain appel.
+        const e = etatSms(entree.etat);
+        return <Badge ton={e.ton}>SMS · {e.texte}</Badge>;
+    }
     if (entree.genre === 'appel') {
         const a = issueAppel(entree.sens, entree.issue);
         return <Badge ton={a.ton}>{a.texte}</Badge>;

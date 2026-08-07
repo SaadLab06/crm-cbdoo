@@ -20,6 +20,7 @@ import express from 'express';
 import cookieSession from 'cookie-session';
 import { verify as verifierArgon2 } from '@node-rs/argon2';
 import pg from 'pg';
+import { analyser } from './sms-segments.js';
 
 const RACINE = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(RACINE, 'dist');
@@ -701,6 +702,46 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
             [id, LIMITE_TIMELINE]
         );
 
+        // --- Les SMS deposes par l'appli ------------------------------
+        //
+        // POURQUOI CETTE SOURCE EXISTE. Sans elle, un SMS ecrit par Jay
+        // n'apparait nulle part pendant les deux minutes ou il attend Tasker —
+        // et c'etait le probleme de depart : la timeline montrait ce que le
+        // client envoie, pas ce que Jay repond.
+        //
+        // ============================================================
+        // AUCUN FILTRE SUR envoye_le, ET C'EST DELIBERE.
+        //
+        // Il n'existe AUCUNE CLE entre sms_sortants et interactions :
+        // source_evenement_id pointe vers un evenement Tasker, pas vers
+        // sms_sortants.id. On ne peut donc pas dedoublonner proprement.
+        //
+        // Si n8n cree une interaction `sms_envoye` quand Tasker signale le
+        // depart — a verifier, requetes dans infra/points-ouverts.md point 5 —
+        // alors chaque SMS parti apparaitra DEUX FOIS : une fois d'ici, une
+        // fois depuis interactions.
+        //
+        // On accepte ce doublon plutot que le filtre `WHERE envoye_le IS NULL`,
+        // qui serait juste dans ce cas mais ferait DISPARAITRE le SMS de la
+        // timeline si n8n ne cree pas l'interaction. C'est le meme arbitrage
+        // que pour la deduplication des appels : un doublon visible vaut mieux
+        // qu'une perte invisible. En cas de doute, on MONTRE.
+        //
+        // UNE FOIS LA VERIFICATION FAITE, si les interactions existent bien,
+        // ajouter ici :        WHERE numero = $1 AND envoye_le IS NULL
+        // ============================================================
+        const smsSortants = fiche.rows[0].telephone
+            ? await pool.query(
+                `SELECT id, texte, cree_le, envoye_le, tentatives,
+                        ${SQL_ETAT_SMS} AS etat
+                   FROM sms_sortants
+                  WHERE numero = $1
+                  ORDER BY cree_le DESC
+                  LIMIT $2`,
+                [fiche.rows[0].telephone, LIMITE_TIMELINE]
+            )
+            : { rows: [] };
+
         // --- Deduplication -------------------------------------------
         //
         // n8n inscrit dans interactions.source_evenement_id le PREMIER
@@ -741,6 +782,14 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
                     duree_sec: a.duree_sec,
                     cle: `a-${a.appel_id}`,
                 })),
+            ...smsSortants.rows.map((m) => ({
+                genre: 'sms',
+                date: m.cree_le,
+                contenu: m.texte,
+                etat: m.etat,
+                envoye_le: m.envoye_le,
+                cle: `s-${m.id}`,
+            })),
             ...commandes.rows.map((o) => ({
                 genre: 'commande',
                 date: o.date_commande,
@@ -1145,6 +1194,185 @@ app.post('/api/clients', exigerSession, express.json({ limit: '16kb' }), async (
         if (await repondreConflitEmail(err, email, res)) return;
         console.error('[client] creation impossible :', err.message);
         res.status(503).json({ erreur: 'enregistrement impossible' });
+    }
+});
+
+const LONGUEUR_SMS_MAX = 1000;
+
+/**
+ * Etat d'un SMS, deduit des seules colonnes que crm_web peut LIRE.
+ *
+ * crm_web n'a qu'INSERT sur sms_sortants : pris_le, envoye_le, tentatives et
+ * erreur appartiennent au couple prochain_sms_a_envoyer() / Tasker. On ne les
+ * ecrit jamais, on les interprete.
+ *
+ * L'ORDRE DES BRANCHES COMPTE. Un SMS parti apres trois tentatives est
+ * « envoye », pas « en echec » : envoye_le tranche avant tentatives.
+ */
+const SQL_ETAT_SMS = `
+    CASE
+        WHEN envoye_le IS NOT NULL THEN 'envoye'
+        WHEN tentatives >= 3       THEN 'echec'
+        WHEN pris_le   IS NOT NULL THEN 'en_cours'
+        ELSE                            'en_file'
+    END`;
+
+/** La fenetre d'envoi de prochain_sms_a_envoyer(), a l'identique. */
+const SQL_FENETRE_SMS =
+    "(EXTRACT(HOUR FROM now() AT TIME ZONE 'Europe/Paris') BETWEEN 8 AND 20)";
+
+/**
+ * Resout le numero d'un destinataire : soit la fiche, soit une saisie.
+ * Rend { numero } ou { erreur, statut }.
+ */
+async function numeroDestinataire({ clientId, saisie }) {
+    if (clientId !== null) {
+        const { rows } = await pool.query(
+            'SELECT telephone FROM clients WHERE id = $1', [clientId]
+        );
+        if (rows.length === 0) return { erreur: 'fiche introuvable', statut: 404 };
+        if (!rows[0].telephone) {
+            return {
+                erreur: 'cette fiche n’a pas de numéro exploitable',
+                statut: 400,
+            };
+        }
+        return { numero: rows[0].telephone };
+    }
+    const numero = normaliserE164(saisie);
+    if (numero === null) {
+        return {
+            erreur: 'numéro non reconnu : saisir 10 chiffres (0X XX XX XX XX) '
+                  + 'ou un format international (+33…)',
+            statut: 400,
+        };
+    }
+    return { numero };
+}
+
+/**
+ * POST /api/sms — deposer un SMS dans la file.
+ *
+ * L'APPLI N'ENVOIE RIEN. Elle insere dans sms_sortants, et Tasker vient
+ * chercher la file toutes les 2 minutes. Un SMS part donc AVEC DU RETARD, par
+ * conception. Toute l'interface est batie la-dessus : un delai annonce est
+ * supportable, un delai silencieux ne l'est pas.
+ *
+ * LE MOTIF EST GENERE ICI, EN UTC, ET C'EST IMPORTANT.
+ * uq_sms_numero_motif_jour porte sur (numero, motif, (cree_le AT TIME ZONE
+ * 'UTC')::date) : deux SMS au meme numero, le meme jour, avec le meme motif —
+ * le second est AVALE EN SILENCE, sans erreur. Un horodatage ISO complet rend
+ * la collision impossible.
+ * Le motif ne doit JAMAIS deriver d'une date locale : la « journee » de
+ * l'index bascule a minuit UTC, soit 1h ou 2h du matin a Paris.
+ *
+ * LE « | » EST REFUSE. Le canal transmet id|numero|texte en texte brut a
+ * Tasker : un texte qui en contient casse l'envoi. Le refus est ici ET dans le
+ * front — celui du front informe, celui-ci protege.
+ */
+app.post('/api/sms', exigerSession, express.json({ limit: '16kb' }), async (req, res) => {
+    const brut = req.body ?? {};
+
+    const texte = typeof brut.texte === 'string' ? brut.texte.trim() : '';
+    if (texte.length === 0) return res.status(400).json({ erreur: 'message vide' });
+    if (texte.length > LONGUEUR_SMS_MAX) {
+        return res.status(400).json({ erreur: 'message trop long' });
+    }
+
+    const analyse = analyser(texte);
+    if (analyse.contientSeparateur) {
+        return res.status(400).json({
+            erreur: 'le caractère « | » est interdit : il sert de séparateur au '
+                  + 'canal d’envoi et casserait le message',
+        });
+    }
+
+    const clientId = brut.client_id === undefined || brut.client_id === null
+        ? null : Number(brut.client_id);
+    if (clientId !== null && (!Number.isInteger(clientId) || clientId <= 0)) {
+        return res.status(400).json({ erreur: 'identifiant client invalide' });
+    }
+
+    const cible = await numeroDestinataire({
+        clientId,
+        saisie: typeof brut.numero === 'string' ? brut.numero : '',
+    }).catch(() => ({ erreur: 'donnees indisponibles', statut: 503 }));
+    if (cible.erreur) return res.status(cible.statut).json({ erreur: cible.erreur });
+
+    const motif = `manuel:${new Date().toISOString()}`;
+
+    try {
+        const { rows } = await pool.query(
+            `INSERT INTO sms_sortants (numero, texte, motif)
+             VALUES ($1, $2, $3)
+             RETURNING id, numero, texte, motif, cree_le, pris_le, envoye_le,
+                       tentatives, erreur, ${SQL_ETAT_SMS} AS etat`,
+            [cible.numero, texte, motif]
+        );
+        const { rows: f } = await pool.query(`SELECT ${SQL_FENETRE_SMS} AS fenetre_ouverte`);
+        console.log(`[sms] depose pour ${cible.numero} (${analyse.segments} segment(s))`);
+        res.status(201).json({ sms: rows[0], fenetre_ouverte: f[0].fenetre_ouverte });
+    } catch (err) {
+        // Ne devrait pas arriver, l'horodatage rendant le motif unique. Si ca
+        // se produit, on le DIT au lieu de laisser le SMS disparaitre — c'est
+        // exactement le silence que cet index provoque par defaut.
+        if (err.code === '23505' && err.constraint === 'uq_sms_numero_motif_jour') {
+            return res.status(409).json({
+                erreur: 'un message identique a déjà été déposé aujourd’hui pour ce numéro',
+            });
+        }
+        console.error('[sms] insertion impossible :', err.message);
+        res.status(503).json({ erreur: 'enregistrement impossible' });
+    }
+});
+
+/**
+ * GET /api/clients/:id/sms — l'etat d'envoi, pour cette fiche.
+ *
+ * Rend aussi `fenetre_ouverte` : le champ de saisie doit annoncer AVANT
+ * l'envoi qu'un message ecrit a 21h ne partira que demain matin. Prevenir
+ * apres coup ne sert a rien.
+ */
+app.get('/api/clients/:id/sms', exigerSession, async (req, res) => {
+    const id = identifiant(req.params.id);
+    if (id === null) return res.status(400).json({ erreur: 'identifiant invalide' });
+
+    try {
+        const { rows: c } = await pool.query(
+            'SELECT telephone FROM clients WHERE id = $1', [id]
+        );
+        if (c.length === 0) return res.status(404).json({ erreur: 'fiche introuvable' });
+
+        const { rows: f } = await pool.query(`SELECT ${SQL_FENETRE_SMS} AS fenetre_ouverte`);
+
+        // Pas de numero : pas de SMS possible, et on le dit plutot que de
+        // rendre une liste vide qui ressemblerait a « aucun message envoye ».
+        if (!c[0].telephone) {
+            return res.json({
+                numero: null, sms: [], fenetre_ouverte: f[0].fenetre_ouverte,
+                envoi_possible: false,
+            });
+        }
+
+        const { rows } = await pool.query(
+            `SELECT id, numero, texte, motif, cree_le, pris_le, envoye_le,
+                    tentatives, erreur, ${SQL_ETAT_SMS} AS etat
+               FROM sms_sortants
+              WHERE numero = $1
+              ORDER BY cree_le DESC
+              LIMIT $2`,
+            [c[0].telephone, LIMITE_TIMELINE]
+        );
+
+        res.json({
+            numero: c[0].telephone,
+            sms: rows,
+            fenetre_ouverte: f[0].fenetre_ouverte,
+            envoi_possible: true,
+        });
+    } catch (err) {
+        console.error('[sms] lecture impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });
 

@@ -173,6 +173,23 @@ export function detailTache(detail, aUneFiche) {
     return nettoye.length > 0 ? nettoye : null;
 }
 
+/**
+ * Etat d'un SMS, calcule cote serveur a partir de pris_le / envoye_le /
+ * tentatives — les trois colonnes que crm_web peut lire mais pas ecrire.
+ *
+ * « PARTI », JAMAIS « RECU ». envoye_le signifie que le message a quitte le
+ * telephone. Il n'existe AUCUN accuse de reception dans ce schema : laisser
+ * croire que le client l'a lu serait un mensonge de l'interface.
+ */
+export function etatSms(etat) {
+    return {
+        en_file: { texte: 'En attente d’envoi', ton: 'amber' },
+        en_cours: { texte: 'Envoi en cours', ton: 'blue' },
+        envoye: { texte: 'Parti', ton: 'sage' },
+        echec: { texte: 'Non envoyé après 3 tentatives', ton: 'red' },
+    }[etat] ?? { texte: etat, ton: 'ink' };
+}
+
 export const tons = {
     sage: { bg: C.sage, fg: C.forestDark, bd: C.sageLine },
     amber: { bg: C.amberBg, fg: C.amber, bd: '#E8D3AE' },

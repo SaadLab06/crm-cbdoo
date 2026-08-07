@@ -115,6 +115,16 @@ export const modifierClient = (id, champs) =>
 export const creerTache = (champs) =>
     appelerApi('/api/taches', { methode: 'POST', corps: champs });
 
+/**
+ * Deposer un SMS dans la file. L'appli N'ENVOIE PAS : Tasker vient chercher
+ * la file toutes les 2 minutes. Le motif unique est genere par le serveur.
+ */
+export const envoyerSms = (champs) =>
+    appelerApi('/api/sms', { methode: 'POST', corps: champs });
+
+/** Etat d'envoi des SMS d'une fiche, plus la fenetre horaire. */
+export const lireSms = (id) => appelerApi(`/api/clients/${id}/sms`);
+
 /** statut vaut 'fait' ou 'a_faire' — les deux sens sont autorises. */
 export const modifierTache = (id, statut) =>
     appelerApi(`/api/taches/${id}`, { methode: 'PATCH', corps: { statut } });

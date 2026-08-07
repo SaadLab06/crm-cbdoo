@@ -322,7 +322,64 @@ compteur est a zero, le probleme est theorique et la parade 1 suffit. Quand il
 bougera, la conversation portera sur la parade 2, et l'ecran de fusion
 deviendra une question de temps.
 
-### 5. Autres points ouverts, documentes ailleurs
+### 5. Deux implementations du compteur de segments SMS
+
+**Constate le 07/08/2026.** Il existe desormais deux compteurs de segments qui
+appliquent la meme norme GSM 03.38 :
+
+| Ou | Fichier | Lisible depuis le depot |
+|---|---|---|
+| n8n | `compteur_segments_sms.js`, volume `custom_modules` ou noeud Code | **non** |
+| Appli | `sms-segments.js`, racine du depot | oui, avec ses cas de test |
+
+Elles n'ont jamais ete comparees. **Si elles divergent, c'est celle de n8n
+qu'on aligne**, pas l'inverse : celle du depot est versionnee, commentee et
+verifiable — celle de n8n ne l'est pas.
+
+Le risque n'est pas theorique : deux implementations de la meme regle divergent
+toujours, en general sur un caractere rare qu'on decouvre le jour ou un client
+recoit un message coupe en deux.
+
+#### Procedure de comparaison
+
+**1. Recuperer les trois gabarits de l'annexe A**, tels qu'ils sont ecrits dans
+le workflow — texte exact, accents et apostrophes compris. Une apostrophe
+courbe au lieu d'une droite change le resultat a elle seule.
+
+**2. Les passer dans le compteur du depot** — [MAC], a la racine :
+
+```bash
+node -e "import('./sms-segments.js').then(m=>{for(const t of [
+  'PREMIER GABARIT',
+  'DEUXIEME GABARIT',
+  'TROISIEME GABARIT',
+]) { const a=m.analyser(t); console.log(a.segments,'seg', a.alphabet, a.unites+'/'+a.limite,
+  a.coupables.join('')||'-', JSON.stringify(t.slice(0,40))); }})"
+```
+
+**3. Les passer dans le compteur n8n**, avec ses propres entrees, et comparer
+**le nombre de segments** et **l'alphabet retenu**.
+
+**4. En cas d'ecart**, chercher dans cet ordre — ce sont les trois causes qui
+reviennent :
+
+- l'apostrophe courbe `’` traitee comme la droite `'` (elle force l'UCS-2) ;
+- les caracteres a DEUX septets oublies : `^ { } \ [ ~ ] |` et `€` ;
+- les limites du message CONCATENE — 153 et 67, et non 160 et 70 — appliquees
+  au message simple, ou l'inverse.
+
+#### Ce qui rend l'ecart peu probable, sans le rendre impossible
+
+Les trois gabarits sont des textes courts et maitrises, probablement en
+alphabet GSM pur. **L'ecart n'apparaitra pas sur eux, mais sur un SMS manuel**
+ou Jay ecrira « ça » ou une apostrophe courbe. C'est justement pour ces cas-la
+que le compteur du depot nomme le caractere fautif.
+
+Detail verifie le 07/08/2026 et contre-intuitif : **`Ça` avec majuscule reste
+en GSM**, `ça` en minuscule fait basculer tout le message. Seul le `Ç`
+majuscule figure dans la table de base.
+
+### 6. Autres points ouverts, documentes ailleurs
 
 | Sujet | Ou |
 |---|---|

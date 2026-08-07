@@ -21,7 +21,7 @@
 --   pas de reecriture de table, pas de balayage, pas de reconstruction
 --   d'index. La duree est de l'ordre de la milliseconde quel que soit le
 --   nombre de lignes. n8n peut continuer d'ecrire pendant ce temps.
---
+--	
 --   PLUSIEURS NULL SONT AUTORISES DANS UN INDEX UNIQUE en PostgreSQL : deux
 --   NULL ne sont pas egaux. clients_email_key tolere donc autant de fiches
 --   sans adresse qu'on veut, et continue d'interdire deux fois la meme

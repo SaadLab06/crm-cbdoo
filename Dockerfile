@@ -37,7 +37,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 
-COPY vite.config.js index.html ./
+COPY vite.config.js index.html sms-segments.js ./
 COPY src ./src
 RUN npm run build
 
@@ -85,7 +85,13 @@ WORKDIR /app
 COPY --chown=node:node --chmod=644 package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
-COPY --chown=node:node --chmod=644 server.js ./
+# sms-segments.js est a la RACINE et non dans src/, parce qu'il sert des deux
+# cotes : le front pour avertir Jay en direct, le serveur pour refuser le « | ».
+# server.js ne peut pas importer depuis src/, ce repertoire n'entre pas dans
+# l'image d'execution. Le module doit donc etre copie explicitement ici.
+# --chmod=644 comme les autres : les fichiers du VPS sont en 600 depuis
+# l'incident du umask, c'est ce drapeau qui les rattrape.
+COPY --chown=node:node --chmod=644 server.js sms-segments.js ./
 
 # PAS de --chmod ici, et c'est deliberé : --chmod s'applique aussi aux
 # REPERTOIRES, et un repertoire en 644 perd son bit d'execution, donc ne peut
