@@ -44,6 +44,11 @@ const URL_BASE = process.env.CRM_DATABASE_URL;
 const SECRET_SESSION = process.env.CRM_SESSION_SECRET;
 const EMPREINTE = process.env.CRM_PASSWORD_HASH;
 const PORT = Number(process.env.CRM_PORT ?? 3000);
+// L'envoi de mails passe par un webhook n8n authentifie par en-tete.
+// LE SECRET NE DOIT JAMAIS APPARAITRE dans un journal, un message d'erreur
+// ou une reponse au front — il n'est ecrit QUE dans l'en-tete de l'appel.
+const URL_WEBHOOK_MAIL = process.env.CRM_WEBHOOK_MAIL_ENVOI;
+const SECRET_WEBHOOK_MAIL = process.env.CRM_SECRET_WEBHOOK_MAIL;
 
 const LONGUEUR_SECRET_MINIMALE = 32;
 
@@ -89,6 +94,27 @@ if (!EMPREINTE || !EMPREINTE.startsWith('$argon2id$')) {
     );
 }
 
+
+if (!URL_WEBHOOK_MAIL || !URL_WEBHOOK_MAIL.startsWith('https://')) {
+    refuser(
+        "CRM_WEBHOOK_MAIL_ENVOI est absente, vide, ou ne commence pas par https://.\n" +
+        "         C'est l'URL du webhook n8n qui envoie les reponses mail.\n" +
+        "         Ajouter la variable dans /root/.env sur le VPS, puis la ligne\n" +
+        "         correspondante au bloc environment: du service crm dans\n" +
+        "         /root/docker-compose.yml — Compose passe les variables une par une."
+    );
+}
+
+if (!SECRET_WEBHOOK_MAIL) {
+    refuser(
+        "CRM_SECRET_WEBHOOK_MAIL est absente ou vide.\n" +
+        "         C'est le secret d'authentification du webhook n8n d'envoi de mails\n" +
+        "         (en-tete x-crm-secret). Ajouter la variable dans /root/.env sur le\n" +
+        "         VPS, puis la ligne correspondante au bloc environment: du service\n" +
+        "         crm dans /root/docker-compose.yml. Sa valeur ne doit etre affichee\n" +
+        "         nulle part."
+    );
+}
 
 // ---------------------------------------------------------------------
 // 2. Le pool PostgreSQL — LE SEUL ENDROIT OU max EST ECRIT.
@@ -1501,6 +1527,85 @@ app.get('/api/mails/fil', exigerSession, async (req, res) => {
     } catch (err) {
         console.error('[mails] fil impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+// Bornes de la reponse mail. 20 000 caracteres est une limite de bon sens,
+// bien au-dela d'un mail de SAV ; le delai couvre l'envoi Gmail par n8n, qui
+// prend quelques secondes.
+const LIMITE_CORPS_MAIL = 20_000;
+const DELAI_WEBHOOK_MAIL_MS = 15_000;
+
+/**
+ * POST /api/mails/repondre — { thread_id, corps }.
+ *
+ * L'appli N'ENVOIE PAS le mail elle-meme : elle appelle le webhook n8n, qui
+ * envoie via Gmail dans le bon fil, journalise le mail_envoye en base et
+ * repond { ok, gmail_message_id, gmail_thread_id }. Teste de bout en bout
+ * le 07/08/2026. C'est pour ca que le succes ici vaut confirmation : le
+ * front peut recharger le fil, la ligne y est deja.
+ *
+ * UN ECHEC ICI N'EST PAS UNE PREUVE DE NON-ENVOI. Si le delai tombe alors
+ * que n8n a fini, le mail est parti et la ligne est en base. Le front le
+ * dit a Jay et l'invite a recharger le fil avant de renvoyer — un doublon
+ * visible vaut mieux qu'une perte invisible, mais autant verifier d'abord.
+ *
+ * Le 502 au front ne porte AUCUN detail technique, et surtout jamais le
+ * secret : lui ne s'ecrit que dans l'en-tete x-crm-secret, nulle part
+ * ailleurs — ni journal, ni erreur, ni reponse.
+ */
+app.post('/api/mails/repondre', exigerSession, express.json({ limit: '32kb' }), async (req, res) => {
+    const thread = typeof req.body?.thread_id === 'string' ? req.body.thread_id.trim() : '';
+    if (!/^\S{1,128}$/.test(thread)) {
+        return res.status(400).json({ erreur: 'fil invalide' });
+    }
+
+    const corps = typeof req.body?.corps === 'string' ? req.body.corps : '';
+    if (corps.trim().length === 0) {
+        return res.status(400).json({ erreur: 'message vide' });
+    }
+    if (corps.length > LIMITE_CORPS_MAIL) {
+        return res.status(400).json({
+            erreur: `message trop long (${LIMITE_CORPS_MAIL} caractères maximum)`,
+        });
+    }
+
+    try {
+        const reponse = await fetch(URL_WEBHOOK_MAIL, {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                'x-crm-secret': SECRET_WEBHOOK_MAIL,
+            },
+            body: JSON.stringify({ thread_id: thread, corps }),
+            signal: AbortSignal.timeout(DELAI_WEBHOOK_MAIL_MS),
+        });
+
+        if (!reponse.ok) {
+            // Le statut suffit au diagnostic (403 = secret refuse par n8n).
+            console.error('[mails] webhook envoi en erreur, statut', reponse.status);
+            return res.status(502).json({ erreur: "l'envoi n'a pas pu être confirmé" });
+        }
+
+        const resultat = await reponse.json().catch(() => null);
+        if (resultat?.ok !== true) {
+            console.error('[mails] webhook envoi : réponse inattendue');
+            return res.status(502).json({ erreur: "l'envoi n'a pas pu être confirmé" });
+        }
+
+        res.json({
+            ok: true,
+            gmail_message_id: resultat.gmail_message_id ?? null,
+            gmail_thread_id: resultat.gmail_thread_id ?? null,
+        });
+    } catch (err) {
+        // TimeoutError = AbortSignal.timeout. err.message ne peut pas contenir
+        // le secret : il ne transite que dans l'en-tete.
+        console.error(
+            '[mails] webhook envoi impossible :',
+            err.name === 'TimeoutError' ? 'délai dépassé' : err.message
+        );
+        res.status(502).json({ erreur: "l'envoi n'a pas pu être confirmé" });
     }
 });
 

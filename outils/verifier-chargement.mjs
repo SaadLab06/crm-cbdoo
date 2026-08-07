@@ -54,6 +54,8 @@ const CIBLE = path.join(RACINE, 'server.js');
 process.env.CRM_DATABASE_URL ??= 'postgres://controle@127.0.0.1:1/controle';
 process.env.CRM_SESSION_SECRET ??= 'controle-de-chargement-sans-valeur-secrete';
 process.env.CRM_PASSWORD_HASH ??= '$argon2id$v=19$m=19456,t=2,p=1$controle$controle';
+process.env.CRM_WEBHOOK_MAIL_ENVOI ??= 'https://controle.invalid/webhook';
+process.env.CRM_SECRET_WEBHOOK_MAIL ??= 'controle-sans-valeur-secrete';
 process.env.CRM_PORT = '0';
 
 try {

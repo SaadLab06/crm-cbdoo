@@ -127,6 +127,18 @@ export const lireMailsConversations = () => appelerApi('/api/mails/conversations
 export const lireMailFil = (thread) =>
     appelerApi(`/api/mails/fil?thread=${encodeURIComponent(thread)}`);
 
+/**
+ * Repondre dans un fil Gmail. L'appli n'envoie pas elle-meme : le serveur
+ * relaie au webhook n8n, qui envoie via Gmail et journalise le mail_envoye
+ * AVANT de repondre — un succes ici veut donc dire que le fil recharge
+ * contiendra la reponse.
+ */
+export const repondreMail = (thread, corps) =>
+    appelerApi('/api/mails/repondre', {
+        methode: 'POST',
+        corps: { thread_id: thread, corps },
+    });
+
 // --- Ecriture (etape 2) ----------------------------------------------
 //
 // Les trois seules ecritures de l'appli. crm_web n'a INSERT et UPDATE que sur

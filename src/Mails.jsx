@@ -7,15 +7,16 @@
 // client_id est rarement rempli sur les interactions mail, et le fil Gmail
 // est la cle STABLE — c'est la que Gmail regroupe deja l'echange.
 //
-// LECTURE SEULE, et c'est voulu : l'envoi de mails n'est pas construit.
-// Pas de zone de reponse, pas de champ desactive, RIEN — un champ mort
-// laisserait croire a Jay que la reponse est possible et perdue.
-// Le brouillon IA du prototype est hors perimetre (Lot 6).
+// LA REPONSE PART PAR LE WEBHOOK n8n (POST /api/mails/repondre), qui envoie
+// via Gmail dans le bon fil et journalise le mail_envoye AVANT de repondre :
+// recharger le fil apres un succes suffit a faire apparaitre le message.
+// Pas de brouillon pre-rempli, pas d'IA — le brouillon du prototype est hors
+// perimetre (Lot 6).
 // =====================================================================
 
 import { useCallback, useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
-import { lireMailsConversations, lireMailFil } from './api.js';
+import { lireMailsConversations, lireMailFil, repondreMail } from './api.js';
 import { Badge, Carte, Vide } from './composants.jsx';
 import { dateHeure } from './format.js';
 import { CarteCommande } from './Fiche.jsx';
@@ -72,7 +73,7 @@ export default function Mails({ surOuvrirFiche, surErreurDonnees }) {
                         surErreurDonnees={surErreurDonnees}
                       />
                     : <Carte><Vide>
-                        Choisissez une conversation pour lire le fil.
+                        Choisissez une conversation pour lire le fil et répondre.
                       </Vide></Carte>}
             </div>
         </div>
@@ -179,7 +180,97 @@ function Fil({ thread, surOuvrirFiche, surErreurDonnees }) {
                     ? <Vide>Aucun message dans ce fil.</Vide>
                     : donnees.messages.map((m, i) => <Bulle key={i} message={m} />)}
             </div>
+
+            {/* CE QUI AJOUTE EST TOUJOURS DISPONIBLE : la zone de reponse est
+                ouverte en permanence, comme la saisie SMS du fil. */}
+            <SaisieMail
+                thread={thread}
+                surEnvoye={charger}
+                surErreurDonnees={surErreurDonnees}
+            />
         </>
+    );
+}
+
+// Meme borne que le serveur (LIMITE_CORPS_MAIL dans server.js) : le front
+// refuse AVANT l'envoi, avec la raison affichee, plutot que de laisser le
+// serveur repondre 400 sur un texte que Jay a deja fini d'ecrire.
+const LIMITE_CORPS = 20_000;
+
+/**
+ * La reponse dans le fil, sur le modele de SaisieSms : le champ ne se vide
+ * QU'APRES confirmation du serveur — un echec laisse le texte en place, Jay
+ * ne doit jamais avoir a le retaper.
+ *
+ * PAS DE COMPTEUR DE SEGMENTS NI DE FENETRE HORAIRE : un mail n'a ni cout
+ * par segment ni file Tasker, il part a l'appel du webhook.
+ */
+function SaisieMail({ thread, surEnvoye, surErreurDonnees }) {
+    const [texte, setTexte] = useState('');
+    const [enCours, setEnCours] = useState(false);
+    const [erreur, setErreur] = useState(null);
+
+    const tropLong = texte.length > LIMITE_CORPS;
+    const inactif = enCours || texte.trim().length === 0 || tropLong;
+
+    async function envoyer(evenement) {
+        evenement.preventDefault();
+        if (inactif) return;
+        setEnCours(true);
+        setErreur(null);
+        try {
+            await repondreMail(thread, texte);
+            setTexte('');
+            await surEnvoye();
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            // UN ECHEC N'EST PAS UNE PREUVE DE NON-ENVOI : si le delai est
+            // tombe alors que n8n avait fini, le mail est parti. Recharger le
+            // fil avant de renvoyer evite le doublon — et si le message n'y
+            // est pas, le texte est toujours la.
+            setErreur(
+                'La réponse n’a pas pu être confirmée. Votre texte est '
+                + 'conservé — rechargez le fil avant de réessayer.'
+            );
+        } finally {
+            setEnCours(false);
+        }
+    }
+
+    return (
+        <Carte style={styles.carteSaisie}>
+            <form onSubmit={envoyer}>
+                <textarea
+                    value={texte}
+                    onChange={(e) => setTexte(e.target.value)}
+                    placeholder="Votre réponse"
+                    rows={3}
+                    style={styles.saisie}
+                    disabled={enCours}
+                />
+
+                {erreur && <div style={styles.erreur}>{erreur}</div>}
+
+                <div style={styles.actions}>
+                    <button
+                        type="submit"
+                        disabled={inactif}
+                        style={{
+                            ...styles.bouton,
+                            ...(inactif ? styles.boutonInactif : null),
+                        }}
+                    >
+                        {enCours ? 'Envoi…' : 'Envoyer'}
+                    </button>
+                    {/* UN BOUTON DESACTIVE DIT POURQUOI. */}
+                    {tropLong && (
+                        <span style={styles.raison}>
+                            Message trop long : {LIMITE_CORPS.toLocaleString('fr-FR')} caractères maximum.
+                        </span>
+                    )}
+                </div>
+            </form>
+        </Carte>
     );
 }
 
@@ -257,4 +348,20 @@ const styles = {
     piedEntrant: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 11.5, color: C.soft, marginTop: 3, flexWrap: 'wrap' },
     piedSortant: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 11.5, color: C.soft, marginTop: 3, justifyContent: 'flex-end', flexWrap: 'wrap' },
     transfert: { fontStyle: 'italic' },
+    // La saisie, styles repris de SaisieSms pour que la reponse mail et la
+    // reponse SMS se lisent comme le meme geste.
+    carteSaisie: { padding: '12px 14px' },
+    saisie: {
+        width: '100%', font: `14px ${font}`, color: C.ink, padding: '10px 12px',
+        border: `1px solid ${C.sageLine}`, borderRadius: 8,
+        background: C.paper, outlineColor: C.forest, resize: 'vertical',
+    },
+    erreur: { color: C.red, fontSize: 13.5, marginTop: 10 },
+    actions: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 12 },
+    bouton: {
+        font: `600 14px ${font}`, color: '#FFFFFF', background: C.forest,
+        border: 'none', borderRadius: 8, padding: '9px 16px', cursor: 'pointer',
+    },
+    boutonInactif: { background: C.sageLine, color: C.soft, cursor: 'default' },
+    raison: { fontSize: 13, color: C.red },
 };
