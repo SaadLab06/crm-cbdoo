@@ -61,6 +61,13 @@ export const seDeconnecter = () =>
 export const lireSante = () => appelerApi('/api/sante');
 
 /**
+ * Compteurs et dates, regroupes par ecran. AUCUNE DONNEE METIER.
+ * Sert uniquement a comparer : voir pouls.js. Repond 503 base a terre, et le
+ * sondage garde alors son dernier pouls connu.
+ */
+export const lirePouls = () => appelerApi('/api/pouls');
+
+/**
  * Recherche clients — nom, e-mail, telephone, numero de commande.
  *
  * encodeURIComponent est indispensable : sans lui, un `&` ou un `+` tape par

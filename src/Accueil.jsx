@@ -17,6 +17,7 @@
 import { useCallback, useState } from 'react';
 import { C, font } from './palette.js';
 import { Onglets } from './composants.jsx';
+import { usePouls } from './pouls.js';
 import FileDuJour from './FileDuJour.jsx';
 import Clients from './Clients.jsx';
 import Commandes from './Commandes.jsx';
@@ -90,6 +91,15 @@ export default function Accueil({
     // d'appels. Accueil, lui, ne se demonte jamais.
     const [sousOngletTel, setSousOngletTel] = useState('appels');
 
+    // LE SONDAGE VIT ICI, comme le sous-onglet du telephone, et pour la meme
+    // raison : Accueil ne se demonte jamais. Pose dans FileDuJour, il mourrait
+    // a chaque ouverture de fiche et repartirait decale au retour.
+    //
+    // ETAPE 2 : seule la file du jour s'en sert. Les trois autres ecrans le
+    // recevront quand la forme aura tourne une vraie journee — le pouls porte
+    // deja leurs groupes, il n'y a rien a ajouter cote serveur.
+    const { pouls, battre } = usePouls();
+
     const surErreurDonnees = useCallback((err) => {
         if (err?.name === 'SessionExpiree') surSessionExpiree();
     }, [surSessionExpiree]);
@@ -150,6 +160,8 @@ export default function Accueil({
             <main style={styles.contenu}>
                 {ecran.nom === 'file' && (
                     <FileDuJour
+                        pouls={pouls}
+                        surBattre={battre}
                         surOuvrirFiche={ouvrirFiche}
                         surErreurDonnees={surErreurDonnees}
                     />

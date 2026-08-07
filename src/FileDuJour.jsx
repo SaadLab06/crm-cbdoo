@@ -50,13 +50,77 @@ import { C, font, mono } from './palette.js';
 import { lireFileDuJour, modifierTache } from './api.js';
 import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
 import FormulaireTache from './FormulaireTache.jsx';
+import { plusRecent } from './pouls.js';
 import { telephoneLisible, dateCourte, dateHeure, prioriteTache, detailTache } from './format.js';
 
-export default function FileDuJour({ surOuvrirFiche, surErreurDonnees }) {
+/**
+ * Ce que le serveur annonce, comparé à CE QUI EST A L'ECRAN.
+ *
+ * =====================================================================
+ * LA REFERENCE EST DERIVEE DE L'AFFICHAGE, JAMAIS MEMORISEE A PART.
+ *
+ * C'est ce qui rend le rééalonnage STRUCTUREL au lieu d'être une règle que
+ * quelqu'un doit penser à appliquer. Jay coche une case : la tâche quitte
+ * `donnees.taches`, donc la référence baisse d'elle-même, en même temps que
+ * le compteur du serveur. Aucune arithmétique à tenir à jour, aucun endroit
+ * où l'on puisse oublier de rééalonner.
+ *
+ * UN BANDEAU QUI SIGNALE DU BRUIT APPREND A ETRE IGNORE — et la seule façon
+ * de rater un vrai appel manqué, c'est d'avoir appris à ne plus regarder.
+ *
+ * La solution rejetée : mémoriser le pouls au chargement et l'ajuster de ±1 à
+ * chaque clic. Elle tombe sur la réouverture — rouvrir une tâche plus récente
+ * que toutes les autres fait remonter le maximum côté serveur, et le bandeau
+ * annonce à Jay le geste qu'il vient de faire.
+ * =====================================================================
+ *
+ * Rend null quand il n'y a rien d'honnête à dire : pas encore de pouls, pas
+ * encore de données, ou écran en échec — dans ce dernier cas la carte
+ * « données indisponibles » dit déjà tout.
+ */
+function nouveautes(pouls, donnees) {
+    if (!pouls?.file || !donnees) return null;
+
+    const affichees = donnees.taches;
+    const derniereAffichee = affichees.reduce(
+        (max, t) => (plusRecent(t.cree_le, max) ? t.cree_le : max), null
+    );
+
+    // Le compteur du pouls porte sur TOUTES les taches a_faire, la liste est
+    // plafonnee a LIMITE_FILE. Tant qu'elle n'est pas tronquee les deux sont
+    // comparables ; tronquee, l'écart ne veut plus rien dire et seule la date
+    // reste utilisable.
+    const deplus = donnees.tronque ? 0 : pouls.file.taches - affichees.length;
+
+    if (deplus > 0) return { texte: `${deplus} tâche${deplus > 1 ? 's' : ''} de plus dans la file` };
+    if (plusRecent(pouls.file.derniere, derniereAffichee)) return { texte: 'La file a changé' };
+    return null;
+}
+
+/**
+ * Bandeau de nouveauté. Il SIGNALE, il ne rafraîchit pas.
+ *
+ * Placé au-dessus de la liste et non au-dessus du titre : il parle de la file,
+ * pas de l'application. Et il ne pousse rien vers le bas une fois la liste
+ * lue — il apparaît là où le regard revient.
+ */
+function BandeauNouveautes({ nouveau, surActualiser, enCours }) {
+    return (
+        <Carte style={styles.bandeau} role="status">
+            <span><strong>{nouveau.texte}</strong> depuis l’affichage de cette liste.</span>
+            <button type="button" onClick={surActualiser} disabled={enCours} style={styles.boutonBandeau}>
+                {enCours ? 'Actualisation…' : 'Actualiser'}
+            </button>
+        </Carte>
+    );
+}
+
+export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(false);
     const [echecBascule, setEchecBascule] = useState(null);
     const [formulaire, setFormulaire] = useState(false);
+    const [actualisation, setActualisation] = useState(false);
 
     const charger = useCallback(async () => {
         try {
@@ -68,6 +132,14 @@ export default function FileDuJour({ surOuvrirFiche, surErreurDonnees }) {
             setEchec(true);
         }
     }, [surErreurDonnees]);
+
+    // Le clic du bandeau. Rien d'autre que `charger()`, avec de quoi désactiver
+    // le bouton pendant le trajet : cliquer trois fois de suite parce que rien
+    // ne semble se passer est la première chose que fait un utilisateur.
+    const actualiser = useCallback(async () => {
+        setActualisation(true);
+        try { await charger(); } finally { setActualisation(false); }
+    }, [charger]);
 
     // Rechargement a chaque montage. Accueil.jsx demonte cet ecran quand une
     // fiche s'ouvre : revenir le remonte, donc le rafraichit. Une tache close
@@ -91,6 +163,13 @@ export default function FileDuJour({ surOuvrirFiche, surErreurDonnees }) {
                     ? { ...d, taches: ouvertes, taches_faites: [fusion, ...faites] }
                     : { ...d, taches: [...ouvertes, fusion], taches_faites: faites };
             });
+            // LE GESTE DE JAY REBAT LE POULS, sinon il s'annonce lui-meme.
+            // La liste vient de changer a l'instant ; le dernier pouls peut
+            // dater de 59 secondes et compter encore la tache qu'on ferme.
+            // Sans ce rappel, le bandeau dirait « 1 tache de plus » juste
+            // apres un clic sur la case — le bruit exact qui apprend a ne
+            // plus regarder le bandeau.
+            surBattre?.();
         } catch (err) {
             if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
             setEchecBascule(statut === 'fait'
@@ -102,6 +181,7 @@ export default function FileDuJour({ surOuvrirFiche, surErreurDonnees }) {
     // Le compteur ne compte QUE les taches a faire : ce qui est fait n'est
     // plus « a traiter », meme si la ligne reste affichee.
     const nombre = donnees?.taches.length;
+    const nouveau = echec ? null : nouveautes(pouls, donnees);
     const titre = (echec || donnees === null)
         ? 'File du jour'
         : nombre === 0
@@ -163,6 +243,18 @@ export default function FileDuJour({ surOuvrirFiche, surErreurDonnees }) {
                     <EtatTasker tasker={donnees.tasker} />
                     {echecBascule && (
                         <Carte style={styles.alerte}>{echecBascule}</Carte>
+                    )}
+
+                    {/* RIEN NE BOUGE SANS CLIC. Le bandeau s'ajoute au-dessus
+                        de la liste, il ne la remplace pas et ne la reordonne
+                        pas. Jay peut cocher ses cases sans y toucher, et
+                        l'ignorer aussi longtemps qu'il veut. */}
+                    {nouveau && (
+                        <BandeauNouveautes
+                            nouveau={nouveau}
+                            surActualiser={actualiser}
+                            enCours={actualisation}
+                        />
                     )}
 
                     {donnees.taches.length === 0
@@ -340,6 +432,19 @@ const styles = {
     page: { maxWidth: 900, margin: '0 auto', padding: '28px 24px 48px' },
     attente: { color: C.soft, padding: 40, textAlign: 'center' },
     alerte: { padding: '14px 16px', background: C.amberBg, borderColor: '#E8D3AE', color: C.amber, fontSize: 14 },
+    // Vert et non ambre : une nouvelle tache n'est pas un incident. L'ambre est
+    // reserve a ce qui va mal — Tasker muet, echec de bascule, base a terre.
+    bandeau: {
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+        gap: 14, flexWrap: 'wrap',
+        padding: '11px 14px', background: C.sage, borderColor: C.sageLine,
+        color: C.forestDark, fontSize: 14, marginBottom: 10,
+    },
+    boutonBandeau: {
+        font: `600 13px ${font}`, color: '#FFFFFF', background: C.forest,
+        border: 'none', borderRadius: 8,
+        padding: '7px 14px', cursor: 'pointer', whiteSpace: 'nowrap',
+    },
     panne: { padding: '14px 16px', marginBottom: 14, background: C.redBg, borderColor: '#EBC7C1', color: C.red, fontSize: 14 },
     panneDetail: { marginTop: 5, fontSize: 13.5 },
     viePaisible: { fontSize: 13, color: C.soft, margin: '0 2px 14px' },
