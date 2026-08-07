@@ -198,7 +198,131 @@ l'instant.
 chose. A decider a froid, avec un rejeu de `db/grants.sql` derriere puisque
 toute migration en demande un.
 
-### 4. Autres points ouverts, documentes ailleurs
+### 4. Le doublon differe : fiche creee au telephone, commande Woo trois semaines plus tard
+
+**Consequence assumee de la creation de fiche depuis l'appli**, pas un defaut.
+Elle arrivera, il faut savoir quoi en faire quand elle arrivera.
+
+**Le scenario, pas a pas.** Jay est au telephone avec quelqu'un qui n'est pas
+en base. Il apprend son nom, cree la fiche : `Marie Dupont`, `+33612345678`,
+**e-mail nul** — il ne l'a pas. Tout fonctionne : la tache est rattachee, et
+`identifier_appelant()` nommera Marie au prochain appel.
+
+Trois semaines plus tard, **Marie commande sur WooCommerce** avec
+`marie@gmail.com`. L'import n8n rapproche sur l'e-mail — c'est la seule
+contrainte unique disponible sur `clients` en dehors de la cle primaire, donc
+necessairement la cible de tout `ON CONFLICT`. Il ne trouve rien, et **cree une
+seconde fiche** portant le meme numero.
+
+**Deux fiches, un numero.** Consequences immediates :
+
+- `identifier_appelant()` renverra `Marie Dupont (+1 fiche(s))` ;
+- le compteur « numeros partages par plusieurs fiches » de `/api/sante`
+  **passera de 0 a 1** ;
+- l'historique se coupe en deux : les appels d'avant sur une fiche, les
+  commandes d'apres sur l'autre.
+
+C'est exactement le seuil que `CLAUDE.md` designe depuis le cadrage : *« zero
+aujourd'hui ; le jour ou ca passe a 1, il faudra un ecran de fusion »*. Le
+compteur de `/api/sante` a ete construit pour voir venir ce jour-la — il va
+enfin servir.
+
+**A NOTER : la migration 001 n'y est pour rien.** Un e-mail genere du type
+`inconnu+<numero>@cbdoo.local` aurait produit le meme doublon, puisqu'une
+adresse inventee est aussi distincte d'une vraie qu'un `NULL`. Le doublon vient
+de ce que l'import rapproche sur l'e-mail et sur rien d'autre.
+
+#### Les trois parades, par cout croissant
+
+| Parade | Ce qu'elle fait | Cout |
+|---|---|---|
+| **1. Jay saisit l'e-mail sur la fiche** quand il l'apprend | L'import suivant retrouve CETTE fiche, il n'y a jamais de doublon | **Deja en place** : `email` a ete ajoute a `PATCH /api/clients` et au bloc d'identite. Aucun workflow touche |
+| **2. L'import Woo cherche par telephone** quand l'e-mail ne correspond pas | Traite la cause, y compris quand Jay n'apprend jamais l'adresse | Modification d'un workflow **en production**, a faire a froid. **Pas par `ON CONFLICT`** — `telephone` n'a pas de contrainte unique — mais par un repli dans l'etape de recherche, voir plus bas |
+| **3. Ecran de fusion** | Repare apres coup, quel que soit le chemin | Le plus cher, et bloque par les index d'idempotence — voir le point 2 |
+
+**La parade 1 ne couvre pas tout** : elle suppose que Jay obtienne l'adresse et
+pense a la saisir. Elle reduit la frequence, elle n'elimine pas le cas.
+
+**La parade 2 bute sur le meme obstacle que le point 2** : `clients.telephone`
+n'est ni unique ni contraint. Rapprocher sur le numero, c'est affirmer une
+identite que la base n'affirme pas — il faudrait n'accepter le rapprochement
+que si **exactement une** fiche porte ce numero.
+
+#### Ce que la lecture du workflow Lot 1 a confirme, le 04/08/2026
+
+Le workflow procede en deux temps :
+
+```sql
+-- Chercher client en base
+SELECT id FROM clients WHERE email = '...';
+-- Upsert client
+INSERT INTO clients (...) ON CONFLICT (email) DO UPDATE SET ...
+```
+
+**C'est bien l'e-mail, et rien d'autre.** Un `NULL` n'entrant jamais en
+conflit, une fiche sans adresse est invisible pour cet upsert : la migration
+001 ne peut pas casser le Lot 1.
+
+#### UN NOM SAISI A LA MAIN N'EST PAS DEFINITIF
+
+Le `DO UPDATE SET` protege `telephone`, `ville` et `woo_customer_id` par un
+`COALESCE`. **Il ne protege PAS le nom** : `nom = EXCLUDED.nom` est
+inconditionnel.
+
+Consequence directe sur la parade 1 : si Jay cree la fiche « Marie Dupont » au
+telephone puis saisit son e-mail, **la prochaine commande WooCommerce ecrasera
+ce nom** par celui du compte Woo.
+
+**C'est acceptable** — dans ce cas le nom de Woo est probablement le bon, il
+vient du client lui-meme — mais il faut le savoir : un nom saisi a la main
+tient jusqu'a la prochaine commande, pas au-dela.
+
+La portee est etroite et vaut la peine d'etre precisee : le nom n'est pas
+modifiable dans l'appli, `PATCH /api/clients` ne touche que `note_sav`, `aime`,
+`evite`, `email` et `ville`. Le seul nom saisi a la main est donc celui de la
+creation de fiche, et c'est exactement celui qui est expose. `note_sav`, `aime`
+et `evite` ne sont jamais touches par l'import : la connaissance client de Jay
+survit, seul l'etat civil est repris par Woo.
+
+#### `woo_customer_id` ne peut pas servir de pivot
+
+La colonne existe mais **n'a aucun index unique** — verifiable dans
+`db/schema.sql`, les seules contraintes uniques sur `clients` sont
+`clients_pkey` et `clients_email_key`.
+
+Elle ne peut donc pas etre la cible d'un `ON CONFLICT`. **L'e-mail est le seul
+pivot possible pour un upsert**, ce qui renforce la parade 1 : remplir
+l'adresse est la seule facon de faire converger les deux sources.
+
+**En revanche, la parade 2 n'est pas fermee — elle change seulement de forme.**
+Elle ne peut pas s'ecrire `ON CONFLICT (telephone)`, faute de contrainte
+unique. Mais le workflow fait deja une RECHERCHE separee avant son upsert :
+c'est la, et non dans la clause de conflit, qu'un repli par telephone
+s'insererait. En pseudo-code :
+
+```
+  SELECT id FROM clients WHERE email = ...        -- existant
+  si rien trouve :
+      SELECT id FROM clients WHERE telephone = ...  -- repli a ajouter
+      si EXACTEMENT UNE ligne : UPDATE cette fiche (dont l'e-mail)
+      sinon                   : INSERT comme aujourd'hui
+```
+
+Le garde-fou « exactement une » est le meme qu'au point 2 : `clients.telephone`
+n'etant ni unique ni contraint, rapprocher sur le numero c'est affirmer une
+identite que la base n'affirme pas.
+
+La parade 2 reste donc **plus chere que la 1 et moins sure**, mais possible.
+Ne pas la noter comme impossible : quelqu'un pourrait en avoir besoin.
+
+#### Quand rouvrir ce sujet
+
+**Quand `/api/sante` affichera 1 numero partage.** Pas avant : tant que le
+compteur est a zero, le probleme est theorique et la parade 1 suffit. Quand il
+bougera, la conversation portera sur la parade 2, et l'ecran de fusion
+deviendra une question de temps.
+
+### 5. Autres points ouverts, documentes ailleurs
 
 | Sujet | Ou |
 |---|---|

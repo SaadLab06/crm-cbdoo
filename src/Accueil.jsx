@@ -160,6 +160,7 @@ export default function Accueil({
                 {ecran.nom === 'fiche' && (
                     <Fiche
                         clientId={ecran.clientId}
+                        surOuvrirFiche={ouvrirFiche}
                         surRetour={() => setEcran({ nom: ecran.origine ?? 'file' })}
                         libelleRetour={{
                             clients: '← Retour aux clients',

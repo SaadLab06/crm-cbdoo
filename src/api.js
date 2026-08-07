@@ -38,7 +38,13 @@ export async function appelerApi(chemin, options = {}) {
     const donnees = await reponse.json().catch(() => ({}));
 
     if (!reponse.ok) {
-        throw new Error(donnees.erreur ?? `erreur ${reponse.status}`);
+        const err = new Error(donnees.erreur ?? `erreur ${reponse.status}`);
+        // On attache la reponse complete : sans ca, un conflit d'unicite
+        // perdrait `conflit`, donc l'identifiant de la fiche qui detient deja
+        // l'adresse — precisement l'information utile.
+        err.statut = reponse.status;
+        err.donnees = donnees;
+        throw err;
     }
     return donnees;
 }
@@ -80,6 +86,14 @@ export const lireCommandes = () => appelerApi('/api/commandes');
 //
 // Les trois seules ecritures de l'appli. crm_web n'a INSERT et UPDATE que sur
 // clients, taches et interactions, et aucun DELETE nulle part.
+
+/**
+ * Creer une fiche client. `nom` seul est obligatoire ; l'e-mail est nullable
+ * depuis la migration 001, le telephone est normalise en E.164 par le serveur
+ * qui REFUSE ce dont il n'est pas sur.
+ */
+export const creerClient = (champs) =>
+    appelerApi('/api/clients', { methode: 'POST', corps: champs });
 
 /** Note apres appel : ligne interactions autonome, type note_vocale. */
 export const enregistrerNote = (id, contenu) =>

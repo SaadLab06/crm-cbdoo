@@ -1045,6 +1045,110 @@ function normaliserE164(saisie) {
 }
 
 /**
+ * Cherche la fiche qui detient deja une adresse.
+ *
+ * Sert a transformer une violation d'unicite en information UTILE : savoir
+ * que l'adresse est prise n'apprend rien, savoir QUI la detient apprend qu'on
+ * a affaire a un doublon — et c'est presque toujours le vrai sujet.
+ */
+async function ficheAvecEmail(email) {
+    const { rows } = await pool.query(
+        'SELECT id, nom FROM clients WHERE email = $1', [email]
+    );
+    return rows[0] ?? null;
+}
+
+/**
+ * Transforme une erreur PostgreSQL en reponse, ou rend false si ce n'est pas
+ * un conflit d'e-mail.
+ *
+ * ON NE RATTRAPE QUE 23505 SUR clients_email_key, pas toute erreur
+ * d'ecriture : `err.constraint` nomme la contrainte exacte. Attraper tous les
+ * 23505 masquerait un jour une autre violation d'unicite en la presentant
+ * comme un doublon d'adresse.
+ */
+async function repondreConflitEmail(err, email, res) {
+    if (err.code !== '23505' || err.constraint !== 'clients_email_key') return false;
+    const autre = await ficheAvecEmail(email).catch(() => null);
+    res.status(409).json({
+        erreur: autre
+            ? `Cette adresse est déjà utilisée par la fiche « ${autre.nom} ».`
+            : 'Cette adresse e-mail est déjà utilisée par une autre fiche.',
+        conflit: { champ: 'email', client_id: autre?.id ?? null, nom: autre?.nom ?? null },
+    });
+    return true;
+}
+
+/**
+ * POST /api/clients — creer une fiche.
+ *
+ * Le cas d'usage est precis : Jay est au telephone avec quelqu'un qui n'est
+ * pas en base, il apprend son nom. Sans cette route il ne peut noter qu'un
+ * numero brut et perd l'information en raccrochant.
+ *
+ * LE GAIN SORT DE L'APPLI. identifier_appelant(text) cherche
+ * `clients WHERE telephone = ...` : des cette fiche creee, le NOM APPARAIT
+ * DANS LA NOTIFICATION TASKER sur le telephone de Jay au prochain appel.
+ * Aucune autre facon de noter ce nom ne produit cet effet.
+ *
+ * `email` peut etre NULL depuis la migration 001. `nom` reste obligatoire —
+ * c'est la colonne NOT NULL, et c'est de toute facon la raison d'etre de la
+ * fiche.
+ *
+ * ON N'ECRIT PAS telephone_brut / telephone_type / telephone_motif : ces
+ * colonnes appartiennent a la normalisation n8n, qui les remplira a la
+ * prochaine commande de ce client. Les inventer ici serait affirmer une
+ * normalisation qu'on n'a pas faite.
+ */
+app.post('/api/clients', exigerSession, express.json({ limit: '16kb' }), async (req, res) => {
+    const brut = req.body ?? {};
+
+    const nom = typeof brut.nom === 'string' ? brut.nom.trim() : '';
+    if (nom.length === 0) return res.status(400).json({ erreur: 'nom manquant' });
+    if (nom.length > 200) return res.status(400).json({ erreur: 'nom trop long' });
+
+    const ville = typeof brut.ville === 'string' && brut.ville.trim().length > 0
+        ? brut.ville.trim() : null;
+
+    const email = typeof brut.email === 'string' && brut.email.trim().length > 0
+        ? brut.email.trim().toLowerCase() : null;
+    if (email !== null && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+        return res.status(400).json({ erreur: 'adresse e-mail invalide' });
+    }
+
+    // Meme normalisation que pour une tache : elle REFUSE ce dont elle n'est
+    // pas sure plutot que de deviner. clients.telephone est en E.164 ou NULL,
+    // jamais approximatif — un mauvais numero est une panne silencieuse.
+    const numeroSaisi = typeof brut.telephone === 'string' ? brut.telephone.trim() : '';
+    let telephone = null;
+    if (numeroSaisi.length > 0) {
+        telephone = normaliserE164(numeroSaisi);
+        if (telephone === null) {
+            return res.status(400).json({
+                erreur: 'numéro non reconnu : saisir 10 chiffres (0X XX XX XX XX) '
+                      + 'ou un format international (+33…)',
+            });
+        }
+    }
+
+    try {
+        const { rows } = await pool.query(
+            `INSERT INTO clients (nom, email, telephone, ville, maj_le)
+             VALUES ($1, $2, $3, $4, now())
+             RETURNING id, nom, email, telephone, telephone_motif, ville,
+                       aime, evite, note_sav, cree_le, maj_le`,
+            [nom, email, telephone, ville]
+        );
+        console.log(`[client] fiche creee : ${nom}${telephone ? ` / ${telephone}` : ''}`);
+        res.status(201).json({ client: rows[0] });
+    } catch (err) {
+        if (await repondreConflitEmail(err, email, res)) return;
+        console.error('[client] creation impossible :', err.message);
+        res.status(503).json({ erreur: 'enregistrement impossible' });
+    }
+});
+
+/**
  * POST /api/taches — creer une tache a la main.
  *
  * Le seul moyen pour Jay d'organiser son travail au-dela de ce que n8n lui
@@ -1214,40 +1318,104 @@ app.patch('/api/clients/:id', exigerSession, express.json({ limit: '32kb' }), as
     const id = identifiant(req.params.id);
     if (id === null) return res.status(400).json({ erreur: 'identifiant invalide' });
 
-    const brutNote = req.body?.note_sav;
-    if (brutNote !== null && brutNote !== undefined && typeof brutNote !== 'string') {
-        return res.status(400).json({ erreur: 'note_sav invalide' });
-    }
-    const noteSav = typeof brutNote === 'string' && brutNote.trim().length > 0
-        ? brutNote.trim()
-        : null; // une note vidée redevient NULL, pas une chaine vide
+    const corps = req.body ?? {};
 
-    if (noteSav !== null && noteSav.length > LONGUEUR_NOTE_MAX) {
-        return res.status(400).json({ erreur: 'note_sav trop longue' });
+    // UN CHAMP ABSENT N'EST PAS UN CHAMP VIDE.
+    //
+    // Cette route est appelee par DEUX formulaires independants : le bloc de
+    // vigilance (note_sav, aime, evite) et le bloc d'identite (email, ville).
+    // Si l'absence valait effacement, enregistrer l'e-mail depuis l'identite
+    // effacerait la note SAV et les etiquettes, sans que rien ne le signale.
+    //
+    // Chaque champ porte donc un drapeau de PRESENCE. Envoye et vide = on
+    // efface ; pas envoye du tout = on ne touche pas.
+    //
+    // Ce qui suit reste vrai quand un tableau EST envoye : il l'est COMPLET,
+    // jamais en ajout incrementiel — deux onglets ouverts s'effaceraient
+    // mutuellement. Le dernier enregistrement gagne, comportement simple et
+    // visible a l'ecran.
+    const aNote = Object.hasOwn(corps, 'note_sav');
+    const aAime = Object.hasOwn(corps, 'aime');
+    const aEvite = Object.hasOwn(corps, 'evite');
+    const aEmail = Object.hasOwn(corps, 'email');
+    const aVille = Object.hasOwn(corps, 'ville');
+
+    if (!aNote && !aAime && !aEvite && !aEmail && !aVille) {
+        return res.status(400).json({ erreur: 'aucun champ à modifier' });
     }
 
-    const aime = etiquettes(req.body?.aime);
-    const evite = etiquettes(req.body?.evite);
+    let noteSav = null;
+    if (aNote) {
+        const brutNote = corps.note_sav;
+        if (brutNote !== null && typeof brutNote !== 'string') {
+            return res.status(400).json({ erreur: 'note_sav invalide' });
+        }
+        noteSav = typeof brutNote === 'string' && brutNote.trim().length > 0
+            ? brutNote.trim()
+            : null; // une note videe redevient NULL, pas une chaine vide
+        if (noteSav !== null && noteSav.length > LONGUEUR_NOTE_MAX) {
+            return res.status(400).json({ erreur: 'note_sav trop longue' });
+        }
+    }
+
+    const aime = aAime ? etiquettes(corps.aime) : [];
+    const evite = aEvite ? etiquettes(corps.evite) : [];
     if (aime === null || evite === null) {
         return res.status(400).json({ erreur: 'liste aime ou evite invalide' });
     }
 
+    // L'e-mail est nullable depuis la migration 001. Vide = on efface.
+    let email = null;
+    if (aEmail) {
+        const brutEmail = corps.email;
+        if (brutEmail !== null && typeof brutEmail !== 'string') {
+            return res.status(400).json({ erreur: 'email invalide' });
+        }
+        email = typeof brutEmail === 'string' && brutEmail.trim().length > 0
+            ? brutEmail.trim().toLowerCase()
+            : null;
+        if (email !== null && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
+            return res.status(400).json({ erreur: 'adresse e-mail invalide' });
+        }
+    }
+
+    let ville = null;
+    if (aVille) {
+        const brutVille = corps.ville;
+        if (brutVille !== null && typeof brutVille !== 'string') {
+            return res.status(400).json({ erreur: 'ville invalide' });
+        }
+        ville = typeof brutVille === 'string' && brutVille.trim().length > 0
+            ? brutVille.trim() : null;
+    }
+
+    // clients.telephone n'est VOLONTAIREMENT PAS modifiable ici. Il lie la
+    // fiche aux evenements Tasker — vue_appels_rattaches joint dessus, et
+    // identifier_appelant() aussi. Le changer romprait ces liens en silence.
+    // Une fiche cree avec un numero le garde ; le corriger est un sujet a
+    // part, pas un champ de formulaire.
+
     try {
         const { rows } = await pool.query(
             `UPDATE clients
-                SET note_sav = $2,
-                    aime     = $3::text[],
-                    evite    = $4::text[],
+                SET note_sav = CASE WHEN $2::boolean THEN $3::text   ELSE note_sav END,
+                    aime     = CASE WHEN $4::boolean THEN $5::text[] ELSE aime     END,
+                    evite    = CASE WHEN $6::boolean THEN $7::text[] ELSE evite    END,
+                    email    = CASE WHEN $8::boolean THEN $9::text   ELSE email    END,
+                    ville    = CASE WHEN $10::boolean THEN $11::text ELSE ville    END,
                     maj_le   = now()
               WHERE id = $1
-          RETURNING id, note_sav, aime, evite, maj_le`,
-            [id, noteSav, aime, evite]
+          RETURNING id, nom, email, telephone, telephone_motif, ville,
+                    note_sav, aime, evite, maj_le`,
+            [id, aNote, noteSav, aAime, aime, aEvite, evite,
+             aEmail, email, aVille, ville]
         );
         if (rows.length === 0) {
             return res.status(404).json({ erreur: 'fiche introuvable' });
         }
         res.json({ client: rows[0] });
     } catch (err) {
+        if (await repondreConflitEmail(err, email, res)) return;
         console.error('[client] mise a jour impossible :', err.message);
         res.status(503).json({ erreur: 'enregistrement impossible' });
     }

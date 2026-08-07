@@ -128,6 +128,7 @@ export default function FileDuJour({ surOuvrirFiche, surErreurDonnees }) {
             {formulaire && (
                 <FormulaireTache
                     client={null}
+                    surOuvrirFiche={surOuvrirFiche}
                     surAnnuler={() => setFormulaire(false)}
                     surErreurDonnees={surErreurDonnees}
                     surCreee={() => {

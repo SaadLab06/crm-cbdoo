@@ -12,7 +12,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { C, font, mono } from './palette.js';
-import { creerTache, rechercherClients } from './api.js';
+import { creerTache, creerClient, rechercherClients } from './api.js';
 import { Carte, BoutonSecondaire } from './composants.jsx';
 import { telephoneLisible } from './format.js';
 
@@ -28,24 +28,43 @@ const PRIORITES = [
     { valeur: 'basse', libelle: 'Basse' },
 ];
 
-export default function FormulaireTache({ client, surCreee, surAnnuler, surErreurDonnees }) {
+export default function FormulaireTache({ client, surCreee, surAnnuler, surOuvrirFiche, surErreurDonnees }) {
     const [type, setType] = useState('rappeler');
     const [detail, setDetail] = useState('');
     const [priorite, setPriorite] = useState('moyenne');
     const [enCours, setEnCours] = useState(false);
     const [erreur, setErreur] = useState(null);
+    const [conflit, setConflit] = useState(null);
 
     // Destinataire, seulement quand le client n'est pas impose.
-    const [mode, setMode] = useState('client'); // 'client' | 'numero'
+    const [mode, setMode] = useState('client'); // 'client' | 'numero' | 'nouveau'
     const [choisi, setChoisi] = useState(null);
     const [numero, setNumero] = useState('');
+    // Nouvelle fiche : le nom seul est obligatoire.
+    const [nouveau, setNouveau] = useState({ nom: '', telephone: '', email: '', ville: '' });
 
     const premier = useRef(null);
     useEffect(() => { premier.current?.focus(); }, []);
 
     const destinatairePret = client
         || (mode === 'client' && choisi)
-        || (mode === 'numero' && numero.trim().length > 0);
+        || (mode === 'numero' && numero.trim().length > 0)
+        || (mode === 'nouveau' && nouveau.nom.trim().length > 0);
+
+    // UN BOUTON DESACTIVE DOIT DIRE POURQUOI.
+    // Sans ca, l'interface attend quelque chose sans l'exprimer : on croit que
+    // le bouton n'existe pas, ou qu'il est casse. C'est le meme defaut que la
+    // carte au curseur pointeur dont le onClick etait jete — l'ecran promet ou
+    // refuse sans jamais dire ce qu'il attend.
+    // Une phrase a cote du bouton, pas une alerte : l'obstacle est attendu,
+    // pas exceptionnel.
+    const raisonInactif = (() => {
+        if (type.trim().length === 0) return 'Indiquez un type de tâche.';
+        if (destinatairePret) return null;
+        if (mode === 'client') return 'Choisissez un client dans la liste.';
+        if (mode === 'numero') return 'Saisissez un numéro.';
+        return 'Indiquez au moins un nom.';
+    })();
 
     async function envoyer(evenement) {
         evenement.preventDefault();
@@ -55,17 +74,37 @@ export default function FormulaireTache({ client, surCreee, surAnnuler, surErreu
         setErreur(null);
         try {
             const corps = { type, detail, priorite };
-            if (client) corps.client_id = client.id;
-            else if (mode === 'client') corps.client_id = choisi.id;
-            else corps.numero = numero;
+
+            if (client) {
+                corps.client_id = client.id;
+            } else if (mode === 'client') {
+                corps.client_id = choisi.id;
+            } else if (mode === 'nouveau') {
+                // DEUX APPELS, PAS UN. La fiche d'abord, la tache ensuite.
+                // Si le second echoue, il reste une fiche sans tache — sans
+                // gravite, et Jay la retrouve dans l'onglet Clients. L'ordre
+                // inverse perdrait le nom qu'il vient d'apprendre, qui est
+                // precisement ce qu'on cherche a sauver.
+                const { client: cree } = await creerClient({
+                    nom: nouveau.nom,
+                    telephone: nouveau.telephone,
+                    email: nouveau.email,
+                    ville: nouveau.ville,
+                });
+                corps.client_id = cree.id;
+            } else {
+                corps.numero = numero;
+            }
 
             const { tache } = await creerTache(corps);
             surCreee(tache);
         } catch (err) {
             if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
             // Le serveur renvoie un message utilisable tel quel — notamment
-            // pour un numero qu'il a REFUSE de deviner.
+            // pour un numero qu'il a REFUSE de deviner, ou pour une adresse
+            // deja prise, auquel cas il NOMME la fiche qui la detient.
             setErreur(err.message || 'La tâche n’a pas pu être créée.');
+            setConflit(err.donnees?.conflit ?? null);
         } finally {
             setEnCours(false);
         }
@@ -110,6 +149,7 @@ export default function FormulaireTache({ client, surCreee, surAnnuler, surErreu
                         mode={mode} setMode={setMode}
                         choisi={choisi} setChoisi={setChoisi}
                         numero={numero} setNumero={setNumero}
+                        nouveau={nouveau} setNouveau={setNouveau}
                         enCours={enCours}
                         surErreurDonnees={surErreurDonnees}
                     />
@@ -127,7 +167,21 @@ export default function FormulaireTache({ client, surCreee, surAnnuler, surErreu
                     />
                 </label>
 
-                {erreur && <div style={styles.erreur}>{erreur}</div>}
+                {erreur && (
+                    <div style={styles.erreur}>
+                        {erreur}
+                        {conflit?.client_id && surOuvrirFiche && (
+                            <>
+                                {' '}
+                                <button
+                                    type="button"
+                                    onClick={() => surOuvrirFiche(conflit.client_id)}
+                                    style={styles.lienConflit}
+                                >Ouvrir la fiche « {conflit.nom} »</button>
+                            </>
+                        )}
+                    </div>
+                )}
 
                 <div style={styles.actions}>
                     <button
@@ -143,7 +197,10 @@ export default function FormulaireTache({ client, surCreee, surAnnuler, surErreu
                     <BoutonSecondaire onClick={surAnnuler} disabled={enCours}>
                         Annuler
                     </BoutonSecondaire>
-                    {client && (
+                    {raisonInactif && !enCours && (
+                        <span style={styles.raison}>{raisonInactif}</span>
+                    )}
+                    {client && !raisonInactif && (
                         <span style={styles.pour}>pour {client.nom}</span>
                     )}
                 </div>
@@ -159,7 +216,7 @@ export default function FormulaireTache({ client, surCreee, surAnnuler, surErreu
  * Clients, avec ses quatre facons de trouver quelqu'un. Rien de nouveau cote
  * serveur.
  */
-function Destinataire({ mode, setMode, choisi, setChoisi, numero, setNumero, enCours, surErreurDonnees }) {
+function Destinataire({ mode, setMode, choisi, setChoisi, numero, setNumero, nouveau, setNouveau, enCours, surErreurDonnees }) {
     const [saisie, setSaisie] = useState('');
     const [resultats, setResultats] = useState([]);
 
@@ -181,7 +238,7 @@ function Destinataire({ mode, setMode, choisi, setChoisi, numero, setNumero, enC
     return (
         <div style={styles.destinataire}>
             <div style={styles.bascule}>
-                {[['client', 'Client existant'], ['numero', 'Numéro']].map(([v, l]) => (
+                {[['client', 'Client existant'], ['numero', 'Numéro seul'], ['nouveau', 'Nouvelle fiche']].map(([v, l]) => (
                     <label key={v} style={styles.radio}>
                         <input
                             type="radio"
@@ -236,6 +293,47 @@ function Destinataire({ mode, setMode, choisi, setChoisi, numero, setNumero, enC
                         )}
                     </>
                 )
+            ) : mode === 'nouveau' ? (
+                <div style={styles.nouvelleFiche}>
+                    {/* Le NOM seul est obligatoire : c'est la seule colonne
+                        NOT NULL de clients, et c'est la raison d'etre de la
+                        fiche. L'e-mail est facultatif depuis la migration
+                        001 — Jay ne l'aura pas au telephone. */}
+                    <input
+                        value={nouveau.nom}
+                        onChange={(e) => setNouveau({ ...nouveau, nom: e.target.value })}
+                        placeholder="Nom (obligatoire)"
+                        style={styles.saisie}
+                        disabled={enCours}
+                    />
+                    <input
+                        type="tel"
+                        value={nouveau.telephone}
+                        onChange={(e) => setNouveau({ ...nouveau, telephone: e.target.value })}
+                        placeholder="Téléphone"
+                        style={{ ...styles.saisie, fontFamily: mono }}
+                        disabled={enCours}
+                    />
+                    <input
+                        type="email"
+                        value={nouveau.email}
+                        onChange={(e) => setNouveau({ ...nouveau, email: e.target.value })}
+                        placeholder="E-mail (facultatif)"
+                        style={styles.saisie}
+                        disabled={enCours}
+                    />
+                    <input
+                        value={nouveau.ville}
+                        onChange={(e) => setNouveau({ ...nouveau, ville: e.target.value })}
+                        placeholder="Ville (facultatif)"
+                        style={styles.saisie}
+                        disabled={enCours}
+                    />
+                    <div style={styles.aide}>
+                        La fiche est créée avec la tâche. Dès qu’elle existe, le
+                        nom apparaîtra dans la notification d’appel du téléphone.
+                    </div>
+                </div>
             ) : (
                 <>
                     <input
@@ -282,6 +380,12 @@ const styles = {
     },
     propositionTel: { fontFamily: mono, fontSize: 12.5, color: C.soft },
     aide: { fontSize: 12, color: C.soft, marginTop: 5 },
+    nouvelleFiche: { display: 'flex', flexDirection: 'column', gap: 8 },
+    lienConflit: {
+        font: `600 13.5px ${font}`, color: C.red, background: 'transparent',
+        border: 'none', padding: 0, cursor: 'pointer',
+        textDecoration: 'underline', textUnderlineOffset: 3,
+    },
     erreur: { color: C.red, fontSize: 13.5, marginBottom: 10 },
     actions: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' },
     bouton: {
@@ -290,4 +394,5 @@ const styles = {
     },
     boutonInactif: { background: C.sageLine, color: C.soft, cursor: 'default' },
     pour: { fontSize: 13, color: C.soft },
+    raison: { fontSize: 13, color: C.amber },
 };

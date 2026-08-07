@@ -39,7 +39,7 @@ import {
     euros, statutCommande, prioriteTache, duree, typeInteraction, issueAppel,
 } from './format.js';
 
-export default function Fiche({ clientId, surRetour, libelleRetour, surErreurDonnees }) {
+export default function Fiche({ clientId, surRetour, libelleRetour, surOuvrirFiche, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(null);
 
@@ -111,7 +111,13 @@ export default function Fiche({ clientId, surRetour, libelleRetour, surErreurDon
             <BoutonSecondaire onClick={surRetour}>{libelleRetour ?? '← Retour'}</BoutonSecondaire>
 
             {/* --- 1. IDENTITE ------------------------------------------- */}
-            <Identite client={client} nbCommandes={commandes.length} />
+            <Identite
+                client={client}
+                nbCommandes={commandes.length}
+                surClientModifie={remplacerClient}
+                surOuvrirFiche={surOuvrirFiche}
+                surErreurDonnees={surErreurDonnees}
+            />
 
             {/* --- 2. NOTE — toujours ouverte, voir l'en-tete ------------- */}
             <ChampNote
@@ -252,7 +258,110 @@ function ChampNote({ clientId, surAjout, surErreurDonnees }) {
     );
 }
 
-function Identite({ client, nbCommandes }) {
+/**
+ * Identite, avec edition de l'E-MAIL et de la VILLE.
+ *
+ * POURQUOI L'E-MAIL EST MODIFIABLE ICI. Une fiche creee par Jay au telephone
+ * n'a pas d'adresse. Quand il l'apprend, la saisir permet a l'import
+ * WooCommerce — qui rapproche sur l'e-mail — de retrouver CETTE fiche au lieu
+ * d'en creer une seconde. C'est la parade la moins chere au doublon decrit
+ * dans infra/points-ouverts.md, section 4 : quelques lignes ici, aucun
+ * workflow de production touche.
+ *
+ * LE TELEPHONE N'EST PAS MODIFIABLE, et ce n'est pas un oubli. Il lie la
+ * fiche aux evenements Tasker : vue_appels_rattaches joint dessus, et
+ * identifier_appelant() aussi. Le changer romprait ces liens en silence.
+ *
+ * Lecture seule par defaut, derriere « Modifier » : ce bloc peut ECRASER une
+ * donnee, il demande donc un geste explicite. Regle d'interface, CLAUDE.md.
+ */
+function Identite({ client, nbCommandes, surClientModifie, surOuvrirFiche, surErreurDonnees }) {
+    const [edition, setEdition] = useState(false);
+    const [email, setEmail] = useState(client.email ?? '');
+    const [ville, setVille] = useState(client.ville ?? '');
+    const [enCours, setEnCours] = useState(false);
+    const [erreur, setErreur] = useState(null);
+    const [conflit, setConflit] = useState(null);
+
+    function ouvrir() {
+        setEmail(client.email ?? '');
+        setVille(client.ville ?? '');
+        setErreur(null);
+        setConflit(null);
+        setEdition(true);
+    }
+
+    async function enregistrer() {
+        setEnCours(true);
+        setErreur(null);
+        setConflit(null);
+        try {
+            // On n'envoie QUE email et ville : les champs absents ne sont pas
+            // touches cote serveur, la note SAV et les etiquettes survivent.
+            const { client: maj } = await modifierClient(client.id, { email, ville });
+            surClientModifie(maj);
+            setEdition(false);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setErreur(err.message || 'Les modifications n’ont pas pu être enregistrées.');
+            setConflit(err.donnees?.conflit ?? null);
+        } finally {
+            setEnCours(false);
+        }
+    }
+
+    return edition
+        ? (
+            <Carte style={styles.identite}>
+                <div style={styles.identiteHaut}>
+                    <h1 style={styles.nom}>{client.nom}</h1>
+                </div>
+                <div style={styles.editionIdentite}>
+                    <input
+                        type="email"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        placeholder="E-mail"
+                        style={styles.saisieIdentite}
+                        disabled={enCours}
+                    />
+                    <input
+                        value={ville}
+                        onChange={(e) => setVille(e.target.value)}
+                        placeholder="Ville"
+                        style={styles.saisieIdentite}
+                        disabled={enCours}
+                    />
+                </div>
+                {erreur && (
+                    <div style={styles.erreurIdentite}>
+                        {erreur}
+                        {conflit?.client_id && surOuvrirFiche && (
+                            <>
+                                {' '}
+                                <button
+                                    type="button"
+                                    onClick={() => surOuvrirFiche(conflit.client_id)}
+                                    style={styles.lienConflit}
+                                >Ouvrir la fiche « {conflit.nom} »</button>
+                            </>
+                        )}
+                    </div>
+                )}
+                <div style={styles.actionsIdentite}>
+                    <button type="button" onClick={enregistrer} disabled={enCours} style={styles.boutonIdentite}>
+                        {enCours ? 'Enregistrement…' : 'Enregistrer'}
+                    </button>
+                    <BoutonSecondaire onClick={() => setEdition(false)} disabled={enCours}>
+                        Annuler
+                    </BoutonSecondaire>
+                </div>
+            </Carte>
+        )
+        : <IdentiteLecture client={client} nbCommandes={nbCommandes} surModifier={ouvrir} />;
+}
+
+function IdentiteLecture({ client, nbCommandes, surModifier }) {
     const tel = telephoneLisible(client.telephone);
     const motif = !client.telephone ? motifTelephone(client.telephone_motif) : null;
 
@@ -273,8 +382,13 @@ function Identite({ client, nbCommandes }) {
                     l'affichage — la base reste en E.164. */}
                 <span style={styles.telephone}>{tel ?? '—'}</span>
                 {motif && <span style={styles.motif}>({motif})</span>}
-                {client.email && <span style={styles.secondaire}>{client.email}</span>}
+                {client.email
+                    ? <span style={styles.secondaire}>{client.email}</span>
+                    : <span style={styles.sansEmail}>pas d’adresse</span>}
                 {client.ville && <span style={styles.secondaire}>{client.ville}</span>}
+                <BoutonSecondaire onClick={surModifier} style={styles.boutonModifierIdentite}>
+                    Modifier
+                </BoutonSecondaire>
             </div>
         </Carte>
     );
@@ -664,6 +778,24 @@ const styles = {
     telephone: { font: `600 20px ${font}`, color: C.forest, letterSpacing: '0.02em' },
     motif: { fontSize: 13, color: C.amber },
     secondaire: { fontSize: 14, color: C.soft },
+    sansEmail: { fontSize: 13.5, color: C.amber, fontStyle: 'italic' },
+    boutonModifierIdentite: { marginLeft: 'auto' },
+    editionIdentite: { display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 12 },
+    saisieIdentite: {
+        font: `14px ${font}`, color: C.ink, padding: '9px 11px', flex: 1, minWidth: 200,
+        border: `1px solid ${C.sageLine}`, borderRadius: 8, background: C.card,
+    },
+    actionsIdentite: { display: 'flex', gap: 10, marginTop: 12, flexWrap: 'wrap' },
+    boutonIdentite: {
+        font: `600 14px ${font}`, color: '#FFFFFF', background: C.forest,
+        border: 'none', borderRadius: 8, padding: '9px 16px', cursor: 'pointer',
+    },
+    erreurIdentite: { color: C.red, fontSize: 13.5, marginTop: 10 },
+    lienConflit: {
+        font: `600 13.5px ${font}`, color: C.red, background: 'transparent',
+        border: 'none', padding: 0, cursor: 'pointer',
+        textDecoration: 'underline', textUnderlineOffset: 3,
+    },
 
     note: { padding: '12px 14px', marginTop: 12 },
     champNote: {

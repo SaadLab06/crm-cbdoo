@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict WiAQRUvrABhoxTBgYe24MddorNe5dt1cQqc8JQkzdYxBrEP3nlc5KlMfG8gPfXA
+\restrict Qu4gTaVUCGMJ021ItMPfnmk120gvV12V7BaclZDditkJNlfAKTnXkCYc5W056Hg
 
 -- Dumped from database version 16.14 (Debian 16.14-1.pgdg13+1)
 -- Dumped by pg_dump version 16.14 (Debian 16.14-1.pgdg13+1)
@@ -79,7 +79,7 @@ SET default_table_access_method = heap;
 CREATE TABLE public.clients (
     id integer NOT NULL,
     nom text NOT NULL,
-    email text NOT NULL,
+    email text,
     telephone text,
     ville text,
     woo_customer_id integer,
@@ -946,5 +946,5 @@ ALTER TABLE ONLY public.taches
 -- PostgreSQL database dump complete
 --
 
-\unrestrict WiAQRUvrABhoxTBgYe24MddorNe5dt1cQqc8JQkzdYxBrEP3nlc5KlMfG8gPfXA
+\unrestrict Qu4gTaVUCGMJ021ItMPfnmk120gvV12V7BaclZDditkJNlfAKTnXkCYc5W056Hg
 
