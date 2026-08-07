@@ -8,10 +8,12 @@
   "engines": {
     "node": ">=22.12.0 <26.0.0"
   },
+  "//scripts": "verifier = le controle a passer sur le Mac AVANT chaque git push de deploiement. node --check valide la GRAMMAIRE ; verifier-chargement.mjs EXECUTE le corps du module et attrape ce que --check ne voit pas — une constante lue avant sa declaration, qui ne se manifeste qu'au demarrage du conteneur. Pourquoi ce script existe : incident du 07/08/2026, appli hors service sur ReferenceError SQL_ETAT_SMS.",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "start": "node server.js"
+    "start": "node server.js",
+    "verifier": "node --check server.js && node outils/verifier-chargement.mjs && vite build"
   },
   "//dependencies": "Ce dont le PROCESSUS NODE a besoin pour tourner. Rien d'autre. C'est ce que l'etage d'execution du Dockerfile installe avec npm ci --omit=dev.",
   "dependencies": {

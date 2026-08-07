@@ -400,6 +400,55 @@ const MINIMUM_TELEPHONE = 3;
 const SILENCE_TASKER_ALERTE = '2 hours';
 
 /**
+ * Etat d'un SMS, deduit des seules colonnes que crm_web peut LIRE.
+ *
+ * crm_web n'a qu'INSERT sur sms_sortants : pris_le, envoye_le, tentatives et
+ * erreur appartiennent au couple prochain_sms_a_envoyer() / Tasker. On ne les
+ * ecrit jamais, on les interprete.
+ *
+ * L'ORDRE DES BRANCHES COMPTE. Un SMS parti apres trois tentatives est
+ * « envoye », pas « en echec » : envoye_le tranche avant tentatives.
+ *
+ * =====================================================================
+ * CE FRAGMENT EST DECLARE ICI, TOUT EN HAUT, ET IL DOIT Y RESTER.
+ *
+ * Il est interpole dans SQL_MESSAGES, qui est lui-meme une constante de
+ * module : sa valeur est donc lue AU CHARGEMENT DU FICHIER, pas a l'appel
+ * d'une route. Declare plus bas, il est dans sa zone morte temporelle et
+ * Node refuse de demarrer sur
+ *     ReferenceError: Cannot access 'SQL_ETAT_SMS' before initialization
+ * L'appli est restee hors service pour cette raison le 07/08/2026.
+ *
+ * Ne le duplique jamais pour resoudre un ordre : l'etat d'un SMS s'ecrit a
+ * UN SEUL endroit. Si un nouvel usage tombe plus haut que cette ligne,
+ * c'est CETTE declaration qui remonte encore.
+ * =====================================================================
+ */
+const SQL_ETAT_SMS = `
+    CASE
+        WHEN envoye_le IS NOT NULL THEN 'envoye'
+        WHEN tentatives >= 3       THEN 'echec'
+        WHEN pris_le   IS NOT NULL THEN 'en_cours'
+        ELSE                            'en_file'
+    END`;
+
+/**
+ * La fenetre d'envoi de prochain_sms_a_envoyer(), a l'identique.
+ *
+ * Remontee ici avec SQL_ETAT_SMS le 07/08/2026, et pour la meme raison.
+ * Elle ne cassait pas encore : ses usages sont tous dans des gestionnaires de
+ * route, donc lus a la requete et non au chargement. Mais elle etait utilisee
+ * 377 lignes AVANT sa declaration, et ne tenait que par cet accident. Le jour
+ * ou un fragment SQL de module l'aurait interpolee, on remettait l'appli par
+ * terre exactement de la meme facon.
+ *
+ * REGLE : tout fragment SQL partage se declare dans ce bloc, en tete, avant
+ * la premiere route.
+ */
+const SQL_FENETRE_SMS =
+    "(EXTRACT(HOUR FROM now() AT TIME ZONE 'Europe/Paris') BETWEEN 8 AND 20)";
+
+/**
  * Neutralise les jokers de LIKE dans une saisie utilisateur.
  * Sans ca, un `%` tape par Jay renvoie tout le fichier client, et un `_`
  * remplace silencieusement un caractere quelconque.
@@ -1405,28 +1454,6 @@ app.post('/api/clients', exigerSession, express.json({ limit: '16kb' }), async (
 });
 
 const LONGUEUR_SMS_MAX = 1000;
-
-/**
- * Etat d'un SMS, deduit des seules colonnes que crm_web peut LIRE.
- *
- * crm_web n'a qu'INSERT sur sms_sortants : pris_le, envoye_le, tentatives et
- * erreur appartiennent au couple prochain_sms_a_envoyer() / Tasker. On ne les
- * ecrit jamais, on les interprete.
- *
- * L'ORDRE DES BRANCHES COMPTE. Un SMS parti apres trois tentatives est
- * « envoye », pas « en echec » : envoye_le tranche avant tentatives.
- */
-const SQL_ETAT_SMS = `
-    CASE
-        WHEN envoye_le IS NOT NULL THEN 'envoye'
-        WHEN tentatives >= 3       THEN 'echec'
-        WHEN pris_le   IS NOT NULL THEN 'en_cours'
-        ELSE                            'en_file'
-    END`;
-
-/** La fenetre d'envoi de prochain_sms_a_envoyer(), a l'identique. */
-const SQL_FENETRE_SMS =
-    "(EXTRACT(HOUR FROM now() AT TIME ZONE 'Europe/Paris') BETWEEN 8 AND 20)";
 
 /**
  * Resout le numero d'un destinataire : soit la fiche, soit une saisie.
