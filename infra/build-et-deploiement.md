@@ -257,7 +257,102 @@ contamine tout ce que la session ecrit ensuite — a commencer par le prochain
 
 ---
 
+## 2 ter. Le controle obligatoire avant tout `git push` — panne du 07/08/2026
+
+**[MAC]**, dans `~/crm-cbdoo`, avant **chaque** `git push` de deploiement :
+
+```bash
+npm run verifier
+```
+
+**Tant que cette commande ne sort pas en code 0, on ne pousse pas.** Elle
+enchaine trois choses, dans cet ordre :
+
+1. `node --check server.js` — la grammaire ;
+2. `node outils/verifier-chargement.mjs` — le **chargement reel** du module ;
+3. `vite build` — le front.
+
+### Ce qui s'est passe
+
+Le deploiement de l'onglet Telephone a mis l'appli **hors service**, conteneur
+en `Restarting` en boucle :
+
+```
+ReferenceError: Cannot access 'SQL_ETAT_SMS' before initialization
+    at file:///app/server.js:966:14
+```
+
+`SQL_ETAT_SMS` etait interpolee dans `SQL_MESSAGES` — une autre constante de
+**niveau module** — alors qu'elle etait declaree 450 lignes plus bas. En ESM,
+un `const` n'est pas remonte comme une fonction : entre le debut du module et
+sa ligne de declaration il est dans sa **zone morte temporelle**, et y toucher
+leve cette erreur. Au CHARGEMENT du fichier, donc avant la premiere requete —
+le processus meurt au demarrage, Docker le relance, la boucle s'installe.
+
+### Pourquoi `node --check` ne suffit pas
+
+`node --check` valide la **grammaire**, jamais l'ordre d'execution. Le fichier
+etait parfaitement bien forme : il passait le controle. Il fallait quelque
+chose qui **execute** le corps du module — c'est tout ce que fait
+`outils/verifier-chargement.mjs` : il importe `server.js`. Si l'import
+aboutit, tout le code de niveau module s'est execute, donc plus aucune
+constante n'est lue avant sa declaration.
+
+### Ce qu'il attrape
+
+- toute constante lue avant sa declaration au niveau du module — la panne
+  ci-dessus, reproduite a l'identique lors du test du script ;
+- toute exception levee au chargement : import manquant, `require` d'un module
+  absent, appel de fonction en tete de fichier qui echoue ;
+- une regression de la section 1 de `server.js`, qui refuse de demarrer mal
+  configure — le script lui fournit des variables factices juste assez
+  plausibles pour la franchir, et sortirait en erreur si ces garde-fous
+  changeaient de forme.
+
+### Ce qu'il n'attrape PAS
+
+Il faut le savoir pour ne pas lui faire dire plus qu'il ne dit :
+
+- **aucune route, aucune requete SQL, aucun comportement.** Il ne prouve pas
+  qu'une requete est juste, seulement que le fichier se charge ;
+- **rien cote PostgreSQL.** Le pool `pg` n'ouvre aucune connexion tant qu'on ne
+  lui demande pas de requete ; `verifierBase()` echoue dans le vide et l'appli,
+  par conception, ne s'arrete pas pour autant ;
+- **rien sur les droits de `crm_web`** ni sur le contenu des donnees ;
+- **rien sur le lockfile multi-plateforme** — c'est la section 1, elle reste
+  entiere.
+
+Trois details qui le rendent utilisable sans rien casser sur le Mac : il pose
+des variables d'environnement **factices** (aucun secret), il force
+`CRM_PORT=0` — port libre tire au hasard, donc aucun conflit avec un
+`npm run dev` deja lance —, et il sort explicitement, sinon le serveur HTTP
+qu'il vient de demarrer retiendrait la boucle d'evenements.
+
+### La lecon, et elle depasse ce bug
+
+L'onglet Telephone **avait ete verifie au navigateur**, ecran par ecran, avant
+d'etre pousse. La verification portait sur un **serveur bouchon** qui servait
+`dist/` et repondait aux appels `/api` avec des donnees en dur.
+
+Le bouchon servait le front. **Le vrai `server.js` n'a jamais ete charge.**
+
+Une verification visuelle qui passe ne dit donc rien du serveur : elle donne
+une **fausse assurance**, d'autant plus trompeuse qu'elle est longue et
+detaillee. Un bouchon vaut pour ce qu'il simule, et pour rien d'autre.
+
+Corollaire, valable pour la suite : **tout ce qui n'a pas ete execute n'a pas
+ete verifie**, quel que soit le nombre de captures d'ecran.
+
+Le bouchon avait meme sa propre divergence : il ne repliait pas les `/api`
+inconnus en JSON, la ou le vrai serveur le fait expres. Un ecran blanc en a
+decoule, imputable au bouchon seul. Deux comportements differents entre le
+bouchon et la production, c'est deja un de trop.
+
+---
+
 ## 3. La sequence de deploiement
+
+**Prerequis : `npm run verifier` est passe sur le Mac (section 2 ter).**
 
 **[VPS]**, depuis `/root` :
 

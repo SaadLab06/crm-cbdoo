@@ -158,6 +158,41 @@ Ces pistes ont été examinées et écartées. Ne les repropose pas.
 chaînes.** Les workflows n8n concatènent avec une fonction d'échappement maison ; c'est
 audité et sain là-bas, mais n8n ne reçoit pas de saisies de formulaire. L'appli, si.
 
+### Règle d'ordre de déclaration — apprise en production
+
+**Toute constante interpolée dans un fragment SQL de niveau module doit être
+déclarée dans le bloc de constantes en tête de fichier, avant la première
+route.**
+
+Un fragment SQL de niveau module — `const SQL_MESSAGES = \`… ${SQL_ETAT_SMS} …\`` —
+est évalué **au chargement du fichier**, pas à l'appel d'une route. En ESM, un
+`const` n'est pas remonté comme une fonction : entre le début du module et sa
+ligne de déclaration il est dans sa **zone morte temporelle**.
+
+Le symptôme, à reconnaître immédiatement :
+
+    ReferenceError: Cannot access 'SQL_ETAT_SMS' before initialization
+
+Le conteneur reste en **`Restarting`** — le processus meurt au démarrage, Docker
+le relance, la boucle s'installe — et **l'appli est hors service**, pas dégradée.
+C'est arrivé le 07/08/2026 au déploiement de l'onglet Téléphone.
+
+Deux pièges qui vont avec :
+
+- **Ne jamais dupliquer une constante pour résoudre un ordre.** L'état d'un SMS
+  s'écrit à un seul endroit ; c'est la déclaration qui remonte, jamais une copie
+  qui descend.
+- **Un usage dans un gestionnaire de route ne prouve rien.** `SQL_FENETRE_SMS`
+  était utilisée 377 lignes avant sa déclaration et ne tombait pas, uniquement
+  parce que ses usages étaient lus à la requête. Elle serait tombée à l'identique
+  au premier fragment de module qui l'aurait interpolée. Les deux ont été
+  remontées ensemble.
+
+`node --check` **ne voit pas** cette erreur : il valide la grammaire, pas l'ordre
+d'exécution. Le contrôle qui l'attrape est `npm run verifier`, obligatoire avant
+tout `git push` de déploiement — voir `infra/build-et-deploiement.md`,
+section 2 ter.
+
 ### Règle d'interface non négociable
 
 **Ce qui ajoute est toujours disponible. Ce qui peut détruire demande un geste explicite.**
