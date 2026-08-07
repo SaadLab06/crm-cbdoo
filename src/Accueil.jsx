@@ -23,6 +23,7 @@ import Clients from './Clients.jsx';
 import Commandes from './Commandes.jsx';
 import Telephone from './Telephone.jsx';
 import Mails from './Mails.jsx';
+import Retours from './Retours.jsx';
 import Fiche from './Fiche.jsx';
 
 /**
@@ -58,7 +59,7 @@ const ONGLETS = [
     { id: 'commandes', libelle: 'Commandes', actif: true },
     { id: 'telephone', libelle: 'Téléphone', actif: true },
     { id: 'mails', libelle: 'Mails', actif: true },
-    { id: 'retours', libelle: 'Retours', actif: false },   // Lot 6
+    { id: 'retours', libelle: 'Retours', actif: true },
     { id: 'renvois', libelle: 'Renvois', actif: false },   // Lot 6
     { id: 'chrono', libelle: 'Chronopost', actif: false }, // Lot 6
     { id: 'avis', libelle: 'Avis', actif: false },         // Lot 7
@@ -192,6 +193,9 @@ export default function Accueil({
                         surOuvrirFiche={ouvrirFiche}
                         surErreurDonnees={surErreurDonnees}
                     />
+                )}
+                {ecran.nom === 'retours' && (
+                    <Retours surErreurDonnees={surErreurDonnees} />
                 )}
                 {ecran.nom === 'fiche' && (
                     <Fiche

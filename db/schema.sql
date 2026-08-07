@@ -369,7 +369,9 @@ CREATE TABLE public.retours (
     tracking text,
     motif text NOT NULL,
     statut text DEFAULT 'En transit retour'::text NOT NULL,
-    cree_le timestamp with time zone DEFAULT now() NOT NULL
+    cree_le timestamp with time zone DEFAULT now() NOT NULL,
+    produit text,
+    date_retour date
 );
 
 

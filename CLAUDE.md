@@ -236,9 +236,17 @@ Fonctions : `identifier_appelant(text)`, `prochain_sms_a_envoyer()`.
 
 - `SELECT` sur les 11 tables et les 3 vues
 - `INSERT, UPDATE` sur `clients`, `taches`, `interactions`
+- `INSERT, UPDATE, DELETE` sur `retours` — la **seule** table avec `DELETE`
 - `INSERT` seul sur `sms_sortants` (n8n gère `pris_le` et `envoye_le`)
 - `USAGE` sur les séquences correspondantes
-- **aucun `DELETE`, nulle part**
+- **aucun `DELETE`, nulle part — à une exception nommée près : `retours`.**
+  La règle protège des cascades au départ de `clients` ; `retours` est une
+  ligne **feuille** saisie entièrement à la main (aucune table ne la
+  référence, aucun autre écrivain), et une erreur de frappe doit pouvoir
+  être effacée — derrière une confirmation explicite à l'écran. Ce n'est
+  **pas** un assouplissement général : toute nouvelle demande de `DELETE` se
+  justifie ligne à ligne, comme celle-ci. Le raisonnement complet est dans
+  `db/grants.sql`.
 
 `grants.sql` doit être **rejouable sans effet de bord**. Aucune règle
 `ALTER DEFAULT PRIVILEGES` n'est posée pour `crm_web` : c'est délibéré, il ne reçoit que
@@ -266,7 +274,20 @@ jamais les fonctions. Un `REVOKE ... FROM PUBLIC` sur `prochain_sms_a_envoyer()`
 **Clés étrangères hétérogènes.** `interactions`, `taches` et `retours` sont en
 `ON DELETE CASCADE` ; `commandes` et `renvois` en `ON DELETE SET NULL`. Une suppression
 de fiche client détruit donc silencieusement les unes et orpheline les autres.
-**L'appli n'a aucun droit `DELETE`, et c'est pour cette raison.**
+**L'appli n'a aucun droit `DELETE`, et c'est pour cette raison** — hors
+l'exception nommée `retours` (voir les rôles ci-dessus), qui ne touche pas ces
+cascades : supprimer un retour n'entraîne rien, rien ne référence cette table.
+
+**`retours` est saisie entièrement à la main par Jay** — aucune API
+transporteur, aucun workflow n8n, l'appli est le seul écrivain. `produit`
+(texte libre, les poids s'y écrivent) et `date_retour` (la date **choisie par
+Jay**, distincte de `cree_le`) viennent de la migration 003 : nullables en
+base, **exigées par le serveur** à la création. `statut` est une liste fermée
+tenue en liste blanche côté serveur, **sans `CHECK` en base** (délibéré) :
+`Retour programmé`, `En transit retour`, `Reçu à l'entrepôt`, `Jamais reçu` —
+apostrophe droite. `commande_id` est une **vraie clé étrangère** vers
+`commandes(id)` : le formulaire propose les commandes de la fiche choisie
+(`numero_affiche` visible, `id` stocké), jamais un numéro tapé à la main.
 
 **Index d'idempotence.** `uq_interactions_source (source_evenement_id, COALESCE(client_id,0))`
 et son jumeau sur `taches`. Toute réaffectation de `client_id` sur ces tables entre en
@@ -462,6 +483,21 @@ depuis le fil. Pas de brouillon pré-rempli (le brouillon IA reste au Lot 6).
   garde le texte de Jay et l'invite à recharger le fil avant de renvoyer —
   un doublon visible vaut mieux qu'une perte invisible.
 
+**Retours** — tableau saisi à la main, trié par `date_retour` décroissante
+(`NULLS LAST`, départagé par `cree_le`). Aucune mention d'API transporteur à
+l'écran : ce serait une fausse promesse.
+- `GET /api/retours?q=` — la liste ; `q` filtre par **nom du client rattaché**
+  seulement.
+- `POST /api/retours` — création. `produit`, `motif`, `date_retour` exigés ;
+  `client_id` et `commande_id` facultatifs (un retour peut exister sans fiche
+  et sans commande), mais une commande sans client est refusée, et la commande
+  doit appartenir au client.
+- `PATCH /api/retours/:id` — le **statut seul**, liste blanche, menu déroulant
+  dans le tableau.
+- `DELETE /api/retours/:id` — **la seule suppression de toute l'appli**
+  (exception nommée, voir section 4), derrière une confirmation explicite à
+  l'écran : un clic seul n'efface jamais.
+
 **Actualisation** — `GET /api/pouls` : compteurs et dates **uniquement**, aucune
 donnée métier, regroupés par écran. Les écrans ne se rafraîchissent pas seuls :
 ils comparent et affichent un bandeau « du neuf · Actualiser ». Répond **503**
@@ -579,14 +615,16 @@ constante de module passée en props, pas un état — le flux de données de ch
 Son modèle de données diffère de la base : commandes imbriquées dans le client,
 téléphones au format national. **La base fait foi.**
 
-Dix onglets. **Cinq sont actifs** : File du jour, Clients, Commandes, Téléphone,
-et **Mails** — sorti du Lot 5 le 07/08/2026, l'ordre des lots ayant été réordonné
-hors dépôt. L'ingestion Gmail est en production, l'onglet affiche les fils en
-vue conversation et **la réponse depuis le fil est en place** (via le webhook
-n8n d'envoi). Le brouillon IA que le prototype montre sur cet onglet reste hors
-périmètre (Lot 6) : le prototype n'y sert que de repère visuel pour la liste.
+Dix onglets. **Six sont actifs** : File du jour, Clients, Commandes, Téléphone,
+**Mails** — sorti du Lot 5 le 07/08/2026, l'ordre des lots ayant été réordonné
+hors dépôt ; ingestion Gmail en production, vue conversation, réponse et état
+« traité » en place — et **Retours** — tableau saisi entièrement à la main,
+sans API transporteur ni n8n. Le brouillon IA que le prototype montre sur
+l'onglet Mails reste hors périmètre (Lot 6), et le `SourceTag` « statuts suivis
+via API transporteurs » de son onglet Retours n'est **pas** repris : fausse
+promesse.
 
-Les cinq autres — Règles SAV, Retours, Renvois, Chronopost, Avis — appartiennent
+Les quatre autres — Règles SAV, Renvois, Chronopost, Avis — appartiennent
 aux lots suivants. **On les masque** derrière `actif: false` dans `Accueil.jsx`,
 sans supprimer le code. Ni visibles-mais-vides (Jay cliquerait dans le vide et
 perdrait confiance), ni livrés (rien ne remplit ces tables, et certaines

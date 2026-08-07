@@ -29,7 +29,7 @@
 --   instruction PASSWORD n'y figure, et le bloc DO ne recree pas un role
 --   existant.
 --
--- POURQUOI AUCUN DELETE, NULLE PART
+-- POURQUOI AUCUN DELETE — A UNE EXCEPTION NOMMEE PRES : retours
 --   Les cles etrangeres de ce schema sont heterogenes. interactions, taches
 --   et retours sont en ON DELETE CASCADE ; commandes et renvois en
 --   ON DELETE SET NULL. Une seule suppression de fiche client detruirait donc
@@ -37,6 +37,16 @@
 --   l'autre — sans confirmation, sans trace, sans retour arriere.
 --   L'appli est utilisee par une personne seule, sous pression, au telephone.
 --   Retirer le droit vaut mieux que promettre de ne pas s'en servir.
+--
+--   L'EXCEPTION : DELETE sur retours, et sur retours SEULEMENT (section
+--   6 bis). Le danger decrit ci-dessus est celui des CASCADES au depart de
+--   clients ; retours est une ligne FEUILLE — aucune table ne la reference,
+--   sa suppression n'entraine rien. C'est un tableau saisi entierement a la
+--   main (aucun n8n, aucune API) : une erreur de frappe doit pouvoir etre
+--   effacee. L'ecran exige une confirmation explicite avant l'appel.
+--   Ce n'est PAS un assouplissement general : toute nouvelle demande de
+--   DELETE se justifie ligne a ligne, comme celle-ci.
+--
 --   Il n'y a pas non plus de TRUNCATE : il ignore les triggers et les regles
 --   de cle etrangere, et ne se recupere pas.
 --
@@ -213,6 +223,19 @@ TO crm_web;
 
 
 -- ---------------------------------------------------------------------
+-- 6 bis. retours : la SEULE table avec DELETE.
+--    Onglet Retours — tableau saisi entierement a la main par Jay, aucun
+--    autre ecrivain. INSERT pour noter un retour, UPDATE pour faire evoluer
+--    le statut (liste blanche cote serveur), DELETE pour effacer une erreur
+--    de frappe, derriere une confirmation explicite a l'ecran.
+--    Ligne FEUILLE : aucune table ne reference retours, la suppression d'une
+--    ligne n'entraine aucune cascade. C'est ce qui rend l'exception sure —
+--    le raisonnement complet est dans l'en-tete de ce fichier.
+-- ---------------------------------------------------------------------
+GRANT INSERT, UPDATE, DELETE ON TABLE public.retours TO crm_web;
+
+
+-- ---------------------------------------------------------------------
 -- 7. sms_sortants : INSERT seul, jamais UPDATE.
 --    L'appli depose un SMS dans la file, et c'est tout. Les colonnes pris_le,
 --    envoye_le, tentatives et erreur appartiennent au couple
@@ -227,7 +250,7 @@ GRANT INSERT ON TABLE public.sms_sortants TO crm_web;
 
 
 -- ---------------------------------------------------------------------
--- 8. Sequences : USAGE sur les quatre tables ou l'appli insere.
+-- 8. Sequences : USAGE sur les cinq tables ou l'appli insere.
 --    Sans USAGE, un INSERT sur une colonne id en DEFAULT nextval(...) echoue
 --    avec « permission denied for sequence », alors meme que l'INSERT sur la
 --    table est accorde. Piege classique, message peu parlant.
@@ -240,7 +263,8 @@ GRANT USAGE ON SEQUENCE
     public.clients_id_seq,
     public.taches_id_seq,
     public.interactions_id_seq,
-    public.sms_sortants_id_seq
+    public.sms_sortants_id_seq,
+    public.retours_id_seq
 TO crm_web;
 
 

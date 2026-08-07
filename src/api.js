@@ -157,6 +157,28 @@ export const traiterMail = (thread) =>
         corps: { thread_id: thread },
     });
 
+// --- Retours ---------------------------------------------------------
+//
+// Tableau saisi entierement a la main par Jay. La suppression est LA SEULE
+// de toute l'appli — exception nommee a la regle « aucun DELETE », motivee
+// dans db/grants.sql — et l'ecran demande confirmation avant de l'appeler.
+
+/** Le tableau des retours ; `q` filtre par nom du client rattache. */
+export const lireRetours = (q) =>
+    appelerApi(`/api/retours?q=${encodeURIComponent(q ?? '')}`);
+
+/** Noter un retour. Le serveur exige produit, motif et date_retour. */
+export const creerRetour = (champs) =>
+    appelerApi('/api/retours', { methode: 'POST', corps: champs });
+
+/** Faire evoluer le statut, seul champ modifiable. Liste blanche serveur. */
+export const changerStatutRetour = (id, statut) =>
+    appelerApi(`/api/retours/${id}`, { methode: 'PATCH', corps: { statut } });
+
+/** Effacer une ligne — APRES la confirmation explicite de l'ecran. */
+export const supprimerRetour = (id) =>
+    appelerApi(`/api/retours/${id}`, { methode: 'DELETE' });
+
 // --- Ecriture (etape 2) ----------------------------------------------
 //
 // Les trois seules ecritures de l'appli. crm_web n'a INSERT et UPDATE que sur

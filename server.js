@@ -1733,6 +1733,226 @@ app.post('/api/mails/repondre', exigerSession, express.json({ limit: '32kb' }), 
     }
 });
 
+// ---------------------------------------------------------------------
+// Retours — tableau saisi ENTIEREMENT A LA MAIN par Jay.
+//
+// Aucune API transporteur, aucun workflow n8n, aucune automatisation :
+// l'appli est le SEUL ecrivain de cette table. C'est ce qui justifie les
+// deux choix de ce bloc :
+//   - les listes fermees (statuts, transporteurs) vivent ICI, en liste
+//     blanche — pas de CHECK en base, decision de la migration 003 ;
+//   - retours est la SEULE table ou crm_web a DELETE — exception nommee,
+//     motivee dans db/grants.sql : ligne feuille, rien ne la reference,
+//     et une erreur de frappe doit pouvoir etre effacee.
+// ---------------------------------------------------------------------
+
+const LIMITE_RETOURS = 200;
+
+// Liste fermee, choisie par Jay, JAMAIS mise a jour automatiquement.
+const STATUTS_RETOUR = [
+    'Retour programmé',
+    'En transit retour',
+    'Reçu à l\'entrepôt',
+    'Jamais reçu',
+];
+
+// Les quatre transporteurs du prototype. Ferme aussi : un transporteur
+// inconnu en base s'afficherait brut, mais on n'en cree pas de nouveaux.
+const TRANSPORTEURS_RETOUR = ['Chronopost', 'Colissimo', 'Mondial Relay', 'GLS'];
+
+// Bornes de saisie : bien au-dela d'un usage reel, contre l'accident.
+const LIMITE_TEXTE_RETOUR = 2_000;
+
+/**
+ * GET /api/retours?q=… — le tableau, trie par date de retour decroissante.
+ *
+ * date_retour est la date SAISIE PAR JAY ; cree_le departage et sert de
+ * repli. NULLS LAST : les lignes anterieures a la migration 003 n'ont pas de
+ * date_retour et ne doivent pas squatter le haut du tableau.
+ *
+ * La recherche porte sur le NOM DU CLIENT rattache, rien d'autre — un
+ * retour sans fiche n'est trouvable qu'en liste complete, et c'est accepte.
+ */
+app.get('/api/retours', exigerSession, async (req, res) => {
+    const saisie = String(req.query.q ?? '').trim();
+    const sansRecherche = saisie.length === 0;
+    const motif = echapperLike(saisie);
+
+    try {
+        const { rows } = await pool.query(
+            `SELECT r.id, r.client_id, cl.nom AS client_nom,
+                    r.commande_id, o.numero_affiche AS commande_numero,
+                    r.transporteur, r.tracking, r.produit, r.motif, r.statut,
+                    r.date_retour, r.cree_le
+               FROM retours r
+               LEFT JOIN clients cl ON cl.id = r.client_id
+               LEFT JOIN commandes o ON o.id = r.commande_id
+              WHERE $2::boolean
+                 OR cl.nom ILIKE '%' || $3 || '%' ESCAPE '\\'
+              ORDER BY r.date_retour DESC NULLS LAST, r.cree_le DESC
+              LIMIT $1`,
+            [LIMITE_RETOURS, sansRecherche, motif]
+        );
+        res.json({ retours: rows, tronque: rows.length >= LIMITE_RETOURS });
+    } catch (err) {
+        console.error('[retours] liste impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * POST /api/retours — noter un retour.
+ *
+ * produit et date_retour sont EXIGES ICI alors que les colonnes sont
+ * nullables : decision de la migration 003, le serveur porte la regle.
+ * client_id et commande_id restent facultatifs — un retour peut exister
+ * sans fiche et sans commande. Une commande sans client est refusee : le
+ * formulaire la propose depuis la fiche, elle ne peut pas arriver seule.
+ */
+app.post('/api/retours', exigerSession, express.json({ limit: '16kb' }), async (req, res) => {
+    const c = req.body ?? {};
+
+    const transporteur = typeof c.transporteur === 'string' ? c.transporteur.trim() : '';
+    if (!TRANSPORTEURS_RETOUR.includes(transporteur)) {
+        return res.status(400).json({ erreur: 'transporteur invalide' });
+    }
+    const statut = typeof c.statut === 'string' ? c.statut.trim() : '';
+    if (!STATUTS_RETOUR.includes(statut)) {
+        return res.status(400).json({ erreur: 'statut invalide' });
+    }
+
+    const produit = typeof c.produit === 'string' ? c.produit.trim() : '';
+    const motif = typeof c.motif === 'string' ? c.motif.trim() : '';
+    if (produit.length === 0 || motif.length === 0) {
+        return res.status(400).json({ erreur: 'produit et motif sont obligatoires' });
+    }
+    if (produit.length > LIMITE_TEXTE_RETOUR || motif.length > LIMITE_TEXTE_RETOUR) {
+        return res.status(400).json({ erreur: 'texte trop long' });
+    }
+
+    // La date arrive en AAAA-MM-JJ (input type="date"). Le controle par
+    // aller-retour attrape les dates impossibles — new Date('2026-02-30')
+    // ne leve pas, il CORRIGE en silence, d'ou la comparaison.
+    const dateRetour = typeof c.date_retour === 'string' ? c.date_retour : '';
+    const d = new Date(`${dateRetour}T00:00:00Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateRetour)
+        || Number.isNaN(d.getTime())
+        || d.toISOString().slice(0, 10) !== dateRetour) {
+        return res.status(400).json({ erreur: 'date de retour invalide' });
+    }
+
+    const tracking = typeof c.tracking === 'string' && c.tracking.trim().length > 0
+        ? c.tracking.trim() : null;
+    if (tracking !== null && tracking.length > LIMITE_TEXTE_RETOUR) {
+        return res.status(400).json({ erreur: 'texte trop long' });
+    }
+
+    const clientId = c.client_id ?? null;
+    if (clientId !== null && (!Number.isInteger(clientId) || clientId <= 0)) {
+        return res.status(400).json({ erreur: 'client invalide' });
+    }
+    const commandeId = typeof c.commande_id === 'string' && c.commande_id.trim().length > 0
+        ? c.commande_id.trim() : null;
+
+    try {
+        // Verifications AVANT l'INSERT, pour repondre 400 avec un message
+        // parlant plutot que de laisser la cle etrangere echouer en 503.
+        if (clientId !== null) {
+            const { rows: cl } = await pool.query(
+                `SELECT 1 FROM clients WHERE id = $1`, [clientId]
+            );
+            if (cl.length === 0) {
+                return res.status(400).json({ erreur: 'fiche client introuvable' });
+            }
+        }
+        if (commandeId !== null) {
+            if (clientId === null) {
+                return res.status(400).json({ erreur: 'une commande sans client rattaché est refusée' });
+            }
+            const { rows: o } = await pool.query(
+                `SELECT 1 FROM commandes WHERE id = $1 AND client_id = $2`,
+                [commandeId, clientId]
+            );
+            if (o.length === 0) {
+                return res.status(400).json({ erreur: 'commande introuvable pour ce client' });
+            }
+        }
+
+        const { rows } = await pool.query(
+            `INSERT INTO retours
+                    (client_id, commande_id, transporteur, tracking,
+                     produit, motif, statut, date_retour)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             RETURNING id`,
+            [clientId, commandeId, transporteur, tracking,
+             produit, motif, statut, dateRetour]
+        );
+        res.status(201).json({ ok: true, id: rows[0].id });
+    } catch (err) {
+        console.error('[retours] creation impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * PATCH /api/retours/:id — LE STATUT SEUL, liste blanche.
+ * Les autres champs ne se modifient pas : une erreur de saisie se corrige
+ * en supprimant la ligne (confirmation explicite) et en la recreant.
+ */
+app.patch('/api/retours/:id', exigerSession, express.json({ limit: '4kb' }), async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+    const statut = typeof req.body?.statut === 'string' ? req.body.statut.trim() : '';
+    if (!STATUTS_RETOUR.includes(statut)) {
+        return res.status(400).json({ erreur: 'statut invalide' });
+    }
+
+    try {
+        const { rows } = await pool.query(
+            `UPDATE retours SET statut = $1 WHERE id = $2 RETURNING id, statut`,
+            [statut, id]
+        );
+        if (rows.length === 0) {
+            return res.status(404).json({ erreur: 'retour introuvable' });
+        }
+        res.json({ ok: true, id: rows[0].id, statut: rows[0].statut });
+    } catch (err) {
+        console.error('[retours] statut impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * DELETE /api/retours/:id — LA SEULE SUPPRESSION DE TOUTE L'APPLI.
+ *
+ * Exception nommee a la regle « aucun DELETE » : retours est une ligne
+ * FEUILLE saisie a la main, rien ne la reference, aucune cascade possible —
+ * le raisonnement complet est dans db/grants.sql. L'ecran demande une
+ * confirmation explicite avant d'appeler cette route : un clic seul ne doit
+ * jamais effacer.
+ */
+app.delete('/api/retours/:id', exigerSession, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+
+    try {
+        const { rows } = await pool.query(
+            `DELETE FROM retours WHERE id = $1 RETURNING id`, [id]
+        );
+        if (rows.length === 0) {
+            return res.status(404).json({ erreur: 'retour introuvable' });
+        }
+        res.json({ ok: true });
+    } catch (err) {
+        console.error('[retours] suppression impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
 /**
  * GET /api/commandes — les dernieres commandes, en tableau.
  *
