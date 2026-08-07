@@ -1046,7 +1046,16 @@ app.get('/api/sms/conversations', exigerSession, async (req, res) => {
               LIMIT $1`,
             [LIMITE_CONVERSATIONS]
         );
-        res.json({ conversations: rows, tronque: rows.length >= LIMITE_CONVERSATIONS });
+        // La fenetre remonte AVEC la liste, pas seulement avec un fil.
+        // « Nouveau message » ecrit sans avoir ouvert aucune conversation :
+        // sans elle, un message tape a 21h n'annoncerait pas qu'il ne partira
+        // que demain matin — precisement le silence que l'etape 4 interdit.
+        const { rows: f } = await pool.query(`SELECT ${SQL_FENETRE_SMS} AS fenetre_ouverte`);
+        res.json({
+            conversations: rows,
+            tronque: rows.length >= LIMITE_CONVERSATIONS,
+            fenetre_ouverte: f[0].fenetre_ouverte,
+        });
     } catch (err) {
         console.error('[sms] conversations impossibles :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
@@ -1090,6 +1099,68 @@ app.get('/api/sms/fil', exigerSession, async (req, res) => {
         });
     } catch (err) {
         console.error('[sms] fil impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * GET /api/numero?saisie=… — « que fais-tu de ce que je tape ? »
+ *
+ * Sert le formulaire « Nouveau message ». Trois reponses en une, pour que le
+ * front n'ait a deviner AUCUNE des trois.
+ *
+ * LA NORMALISATION RESTE ICI, ET C'EST TOUT L'INTERET DE CETTE ROUTE.
+ * Le front ne doit pas reimplementer normaliserE164() : deux implementations
+ * du meme compteur de segments existent deja et c'est un point ouvert connu —
+ * voir infra/points-ouverts.md. On ne recommence pas avec les numeros. Le
+ * front affiche ce que le serveur a compris, il ne le recalcule pas.
+ *
+ * `numero: null` n'est PAS une erreur, c'est une reponse. La fonction refuse
+ * plutot que de deviner, et pendant une saisie au clavier le refus est l'etat
+ * NORMAL des premieres frappes. Repondre 400 ferait clignoter une erreur a
+ * chaque caractere.
+ *
+ * `conversation` se calcule sur SQL_MESSAGES, la MEME source que le volet
+ * gauche. C'est ce qui garantit que « une conversation existe » veut dire la
+ * meme chose ici et la-bas : si cette route dit oui, le front trouvera bien
+ * l'entree dans la liste. Un EXISTS sur sms_sortants seul mentirait pour un
+ * numero qui n'a fait qu'ecrire.
+ */
+app.get('/api/numero', exigerSession, async (req, res) => {
+    const saisie = String(req.query.saisie ?? '');
+    const numero = normaliserE164(saisie);
+
+    if (numero === null) {
+        return res.json({ saisie, numero: null, client: null, conversation: false });
+    }
+
+    try {
+        // identifier_appelant() plutot qu'un SELECT sur clients : c'est la
+        // fonction que Tasker et n8n utilisent deja pour la meme question, et
+        // elle rend nb_fiches, donc le cas du numero partage par plusieurs
+        // fiches. Poser la question autrement ici finirait par diverger.
+        const { rows: ia } = await pool.query(
+            `SELECT ia.client_id, ia.nb_fiches::int AS nb_fiches, c.nom AS client_nom
+               FROM identifier_appelant($1) ia
+               LEFT JOIN clients c ON c.id = ia.client_id`,
+            [numero]
+        );
+        const { rows: ex } = await pool.query(
+            `WITH messages AS (${SQL_MESSAGES})
+             SELECT EXISTS (SELECT 1 FROM messages WHERE numero = $1) AS existe`,
+            [numero]
+        );
+
+        res.json({
+            saisie,
+            numero,
+            client: ia[0]?.client_id
+                ? { id: ia[0].client_id, nom: ia[0].client_nom, nb_fiches: ia[0].nb_fiches }
+                : null,
+            conversation: ex[0].existe,
+        });
+    } catch (err) {
+        console.error('[numero] resolution impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });

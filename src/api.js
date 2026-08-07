@@ -95,6 +95,18 @@ export const lireConversations = () => appelerApi('/api/sms/conversations');
 export const lireFil = (numero) =>
     appelerApi(`/api/sms/fil?numero=${encodeURIComponent(numero)}`);
 
+/**
+ * Ce que le SERVEUR comprend d'un numero tape a la main : sa forme E.164, la
+ * fiche qui le porte, et l'existence d'une conversation.
+ *
+ * LE FRONT NE NORMALISE PAS. La regle « refuser plutot que deviner » vit dans
+ * normaliserE164(), cote serveur, et une seconde implementation ici finirait
+ * par diverger — c'est deja arrive avec le compteur de segments.
+ * `numero: null` est une reponse normale pendant la frappe, pas une erreur.
+ */
+export const resoudreNumero = (saisie) =>
+    appelerApi(`/api/numero?saisie=${encodeURIComponent(saisie)}`);
+
 /** Les dernieres commandes, tous clients confondus. */
 export const lireCommandes = () => appelerApi('/api/commandes');
 

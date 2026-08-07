@@ -34,11 +34,26 @@ import { Carte } from './composants.jsx';
  *                      deux, rien a changer cote serveur.
  * @param fenetreOuverte  false hors 8h-20h59 Paris : le message attendra.
  * @param surEnvoye     appele apres confirmation du serveur, jamais avant.
+ *                      Recoit la REPONSE du serveur : elle porte le numero
+ *                      normalise, seul moyen d'ouvrir la bonne conversation
+ *                      apres un envoi a un numero tape a la main.
+ * @param texteInitial  brouillon repris d'ailleurs. Le composant reste seul
+ *                      proprietaire de son texte ; ceci n'est qu'une graine,
+ *                      lue au montage. Voir NouveauMessage.jsx.
+ * @param surTexte      miroir du texte vers le parent, quand il a besoin de
+ *                      savoir s'il y a quelque chose a perdre avant de
+ *                      demonter ce champ. Facultatif.
  */
 export default function SaisieSms({
     destinataire, fenetreOuverte, surEnvoye, surErreurDonnees, compact,
+    texteInitial = '', surTexte,
 }) {
-    const [texte, setTexte] = useState('');
+    const [texte, setTexte] = useState(texteInitial);
+
+    function changer(valeur) {
+        setTexte(valeur);
+        surTexte?.(valeur);
+    }
     const [enCours, setEnCours] = useState(false);
     const [erreur, setErreur] = useState(null);
 
@@ -52,11 +67,11 @@ export default function SaisieSms({
         setEnCours(true);
         setErreur(null);
         try {
-            await envoyerSms({ ...destinataire, texte });
+            const reponse = await envoyerSms({ ...destinataire, texte });
             // Le champ n'est vide qu'APRES confirmation. Un echec laisse le
             // texte en place : Jay ne doit jamais avoir a le retaper.
-            setTexte('');
-            await surEnvoye();
+            changer('');
+            await surEnvoye(reponse);
         } catch (err) {
             if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
             setErreur(err.message || 'Le message n’a pas pu être déposé.');
@@ -70,7 +85,7 @@ export default function SaisieSms({
             <form onSubmit={envoyer}>
                 <textarea
                     value={texte}
-                    onChange={(e) => setTexte(e.target.value)}
+                    onChange={(e) => changer(e.target.value)}
                     placeholder="Votre message"
                     rows={compact ? 2 : 3}
                     style={styles.saisie}

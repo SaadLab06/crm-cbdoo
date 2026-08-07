@@ -19,11 +19,18 @@ import { Badge, Carte, Vide, BoutonSecondaire } from './composants.jsx';
 import { dateHeure, etatSms, telephoneLisible } from './format.js';
 import SaisieSms from './SaisieSms.jsx';
 import FormulaireFiche from './FormulaireFiche.jsx';
+import NouveauMessage from './NouveauMessage.jsx';
 
 export default function Conversations({ surOuvrirFiche, surErreurDonnees }) {
     const [liste, setListe] = useState(null);
     const [echec, setEchec] = useState(false);
     const [choisi, setChoisi] = useState(null);
+    const [nouveau, setNouveau] = useState(false);
+    // Brouillon repris du formulaire « Nouveau message » quand la bascule vers
+    // une conversation existante a ete demandee alors qu'un texte etait deja
+    // tape. Il traverse jusqu'au champ du fil : la saisie de Jay ne disparait
+    // pas parce que l'interface a change d'ecran.
+    const [reporte, setReporte] = useState('');
 
     const chargerListe = useCallback(async () => {
         try {
@@ -40,6 +47,25 @@ export default function Conversations({ surOuvrirFiche, surErreurDonnees }) {
 
     useEffect(() => { chargerListe(); }, [chargerListe]);
 
+    // Point d'arrivee unique du formulaire « Nouveau message », dans ses deux
+    // issues : bascule sur une conversation existante, et retour d'envoi a un
+    // numero neuf. Les deux font la meme chose — ouvrir CE numero et recharger
+    // la liste pour qu'il y figure, avec son message en attente.
+    const ouvrirConversation = useCallback(async (numero, brouillon = '') => {
+        setReporte(brouillon);
+        setChoisi(numero);
+        setNouveau(false);
+        await chargerListe();
+    }, [chargerListe]);
+
+    function choisir(numero) {
+        // Choisir a la main efface le report : sinon un brouillon abandonne
+        // reapparaitrait dans une conversation qui n'a rien a voir.
+        setReporte('');
+        setNouveau(false);
+        setChoisi(numero);
+    }
+
     if (echec) {
         return (
             <Carte style={styles.alerte}>
@@ -49,34 +75,55 @@ export default function Conversations({ surOuvrirFiche, surErreurDonnees }) {
         );
     }
     if (liste === null) return <div style={styles.attente}>Chargement…</div>;
-    if (liste.conversations.length === 0) {
-        return <Carte><Vide>Aucune conversation SMS.</Vide></Carte>;
-    }
 
+    // AUCUNE SORTIE ANTICIPEE SUR UNE LISTE VIDE. Zero conversation est
+    // exactement le moment ou « Nouveau message » sert le plus ; un retour
+    // « Aucune conversation SMS » avant le bouton le rendrait inatteignable.
     return (
         <div style={styles.grille}>
             <div style={styles.volet}>
-                {liste.conversations.map((c) => (
-                    <LigneConversation
-                        key={c.numero}
-                        conversation={c}
-                        actif={choisi === c.numero}
-                        surChoisir={() => setChoisi(c.numero)}
-                    />
-                ))}
+                {/* EN TETE DE LISTE : c'est le geste qui AJOUTE, il est donc
+                    toujours disponible et jamais replie derriere autre chose. */}
+                <button
+                    type="button"
+                    onClick={() => { setReporte(''); setChoisi(null); setNouveau(true); }}
+                    style={nouveau ? styles.boutonNouveauActif : styles.boutonNouveau}
+                >
+                    + Nouveau message
+                </button>
+
+                {liste.conversations.length === 0
+                    ? <Carte><Vide>Aucune conversation SMS.</Vide></Carte>
+                    : liste.conversations.map((c) => (
+                        <LigneConversation
+                            key={c.numero}
+                            conversation={c}
+                            actif={!nouveau && choisi === c.numero}
+                            surChoisir={() => choisir(c.numero)}
+                        />
+                    ))}
                 {liste.tronque && <div style={styles.etat}>Liste tronquée.</div>}
             </div>
 
             <div style={styles.fil}>
-                {choisi
+                {nouveau
+                    ? <NouveauMessage
+                        fenetreOuverte={liste.fenetre_ouverte}
+                        surOuvrirConversation={ouvrirConversation}
+                        surAnnuler={() => setNouveau(false)}
+                        surErreurDonnees={surErreurDonnees}
+                      />
+                    : choisi
                     ? <Fil
                         numero={choisi}
+                        texteInitial={reporte}
                         surOuvrirFiche={surOuvrirFiche}
                         surFicheCreee={chargerListe}
                         surErreurDonnees={surErreurDonnees}
                       />
                     : <Carte><Vide>
-                        Choisissez une conversation pour lire le fil et répondre.
+                        Choisissez une conversation pour lire le fil et répondre,
+                        ou écrivez à un nouveau numéro.
                       </Vide></Carte>}
             </div>
         </div>
@@ -120,7 +167,7 @@ function LigneConversation({ conversation, actif, surChoisir }) {
     );
 }
 
-function Fil({ numero, surOuvrirFiche, surFicheCreee, surErreurDonnees }) {
+function Fil({ numero, texteInitial, surOuvrirFiche, surFicheCreee, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(false);
     const [creation, setCreation] = useState(false);
@@ -198,6 +245,7 @@ function Fil({ numero, surOuvrirFiche, surFicheCreee, surErreurDonnees }) {
             <SaisieSms
                 destinataire={{ numero }}
                 fenetreOuverte={donnees.fenetre_ouverte}
+                texteInitial={texteInitial}
                 surEnvoye={charger}
                 surErreurDonnees={surErreurDonnees}
                 compact
@@ -241,6 +289,16 @@ const styles = {
     grille: { display: 'grid', gridTemplateColumns: 'minmax(240px, 1fr) minmax(300px, 1.8fr)', gap: 16, alignItems: 'start' },
     volet: { display: 'flex', flexDirection: 'column', gap: 8, maxHeight: '70vh', overflowY: 'auto' },
     fil: { display: 'flex', flexDirection: 'column', gap: 10 },
+    boutonNouveau: {
+        font: `600 13.5px ${font}`, color: C.forest, background: C.card,
+        border: `1px dashed ${C.sageLine}`, borderRadius: 10,
+        padding: '10px 13px', cursor: 'pointer', textAlign: 'left',
+    },
+    boutonNouveauActif: {
+        font: `700 13.5px ${font}`, color: '#FFFFFF', background: C.forest,
+        border: `1px solid ${C.forest}`, borderRadius: 10,
+        padding: '10px 13px', cursor: 'pointer', textAlign: 'left',
+    },
     ligne: { padding: '11px 13px', cursor: 'pointer' },
     ligneActive: { borderColor: C.forest, background: C.sage },
     ligneHaut: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
