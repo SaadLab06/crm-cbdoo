@@ -395,6 +395,14 @@ un **secret aléatoire** dans `.env`, jamais une chaîne choisie à la main.
 
 **Téléphone**
 - `GET /api/appels` — lit `vue_appels_rattaches`
+- `GET /api/sms/conversations` — une ligne par **numéro**, jamais par client
+- `GET /api/sms/fil?numero=` — le fil complet d'un numéro (paramètre de requête
+  et non segment de chemin : un E.164 commence par `+`)
+- `GET /api/numero?saisie=` — ce que le serveur comprend d'un numéro tapé à la
+  main : forme E.164, fiche qui le porte, existence d'une conversation. **La
+  normalisation reste côté serveur** — `normaliserE164()` refuse plutôt que de
+  deviner, et le front affiche ce qu'elle a compris au lieu de le recalculer.
+  `numero: null` est une réponse normale pendant la frappe, pas une erreur.
 - `POST /api/clients/:id/note` — crée une `interactions` de type `note_vocale`
 - `GET /api/clients/:id/sms`
 - `POST /api/sms`
