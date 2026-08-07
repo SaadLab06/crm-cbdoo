@@ -420,8 +420,8 @@ un **secret aléatoire** dans `.env`, jamais une chaîne choisie à la main.
 - `POST /api/sms`
 - `GET /api/sms/:id`
 
-**Mails** — vue conversation en **lecture seule**, un fil par `gmail_thread_id`.
-Pas d'envoi, pas de brouillon (le brouillon IA reste au Lot 6).
+**Mails** — vue conversation, un fil par `gmail_thread_id`, avec réponse
+depuis le fil. Pas de brouillon pré-rempli (le brouillon IA reste au Lot 6).
 - `GET /api/mails/conversations` — une ligne par fil : client rattaché ou
   adresse du correspondant, sujet d'origine, date du dernier message. L'état
   « traité » porte sur le **fil entier** ; la colonne n'existe pas encore, tout
@@ -429,6 +429,17 @@ Pas d'envoi, pas de brouillon (le brouillon IA reste au Lot 6).
 - `GET /api/mails/fil?thread=` — le fil complet (identifiant opaque en
   paramètre de requête, comme `?numero=`), plus le client rattaché et ses
   commandes compactes.
+- `POST /api/mails/repondre` — `{ thread_id, corps }`. **L'appli n'envoie pas
+  elle-même** : le serveur relaie au webhook n8n (URL dans
+  `CRM_WEBHOOK_MAIL_ENVOI`, authentifié par l'en-tête `x-crm-secret` dont la
+  valeur vit dans `CRM_SECRET_WEBHOOK_MAIL` — **jamais dans un journal, une
+  erreur ou une réponse**), qui envoie via Gmail dans le bon fil, journalise
+  le `mail_envoye` en base **avant** de répondre, puis rend
+  `{ ok, gmail_message_id, gmail_thread_id }`. Les deux variables sont
+  obligatoires au démarrage, même politique que `CRM_DATABASE_URL`. Un échec
+  ou un délai dépassé (15 s) n'est **pas une preuve de non-envoi** : le front
+  garde le texte de Jay et l'invite à recharger le fil avant de renvoyer —
+  un doublon visible vaut mieux qu'une perte invisible.
 
 **Actualisation** — `GET /api/pouls` : compteurs et dates **uniquement**, aucune
 donnée métier, regroupés par écran. Les écrans ne se rafraîchissent pas seuls :
@@ -549,10 +560,10 @@ téléphones au format national. **La base fait foi.**
 
 Dix onglets. **Cinq sont actifs** : File du jour, Clients, Commandes, Téléphone,
 et **Mails** — sorti du Lot 5 le 07/08/2026, l'ordre des lots ayant été réordonné
-hors dépôt ; l'ingestion Gmail est en production et l'onglet (vue conversation en
-lecture seule) est en cours de construction. Le brouillon IA que le prototype
-montre sur cet onglet reste hors périmètre (Lot 6) : le prototype n'y sert que de
-repère visuel pour la liste.
+hors dépôt. L'ingestion Gmail est en production, l'onglet affiche les fils en
+vue conversation et **la réponse depuis le fil est en place** (via le webhook
+n8n d'envoi). Le brouillon IA que le prototype montre sur cet onglet reste hors
+périmètre (Lot 6) : le prototype n'y sert que de repère visuel pour la liste.
 
 Les cinq autres — Règles SAV, Retours, Renvois, Chronopost, Avis — appartiennent
 aux lots suivants. **On les masque** derrière `actif: false` dans `Accueil.jsx`,
