@@ -847,6 +847,204 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
 });
 
 
+const LIMITE_APPELS = 200;
+const LIMITE_CONVERSATIONS = 100;
+
+/**
+ * GET /api/appels — l'historique d'appels, tous clients confondus.
+ *
+ * MEME DEDUPLICATION QUE LA TIMELINE DE LA FICHE, meme cle, meme sens de
+ * degradation : on retire une ligne de la VUE quand une interaction la
+ * represente deja. Si la correspondance cessait d'etre vraie, les appels
+ * s'afficheraient EN DOUBLE — genant mais lisible — plutot que de DISPARAITRE.
+ * Le raisonnement complet est sur GET /api/clients/:id.
+ */
+app.get('/api/appels', exigerSession, async (req, res) => {
+    try {
+        const interactions = await pool.query(
+            `SELECT i.id, i.type, i.date_interaction, i.duree_sec, i.contenu,
+                    i.source_evenement_id, i.client_id, i.numero_inconnu,
+                    c.nom AS client_nom,
+                    COALESCE(c.telephone, i.numero_inconnu) AS numero
+               FROM interactions i
+               LEFT JOIN clients c ON c.id = i.client_id
+              WHERE i.type IN ('appel_entrant', 'appel_sortant', 'appel_manque')
+              ORDER BY i.date_interaction DESC
+              LIMIT $1`,
+            [LIMITE_APPELS]
+        );
+
+        const appels = await pool.query(
+            `SELECT a.appel_id, a.premier_evenement_id, a.numero, a.sens, a.issue,
+                    a.t_debut, EXTRACT(EPOCH FROM a.duree)::int AS duree_sec,
+                    a.client_id, a.client_nom
+               FROM vue_appels_rattaches a
+              ORDER BY a.t_debut DESC
+              LIMIT $1`,
+            [LIMITE_APPELS]
+        );
+
+        const dejaVus = new Set(
+            interactions.rows
+                .filter((i) => i.source_evenement_id !== null)
+                .map((i) => String(i.source_evenement_id))
+        );
+
+        const lignes = [
+            ...interactions.rows.map((i) => ({
+                cle: `i-${i.id}`,
+                date: i.date_interaction,
+                type: i.type,
+                duree_sec: i.duree_sec,
+                contenu: i.contenu,
+                numero: i.numero,
+                client_id: i.client_id,
+                client_nom: i.client_nom,
+            })),
+            ...appels.rows
+                .filter((a) => !dejaVus.has(String(a.premier_evenement_id)))
+                .map((a) => ({
+                    cle: `a-${a.appel_id}`,
+                    date: a.t_debut,
+                    // La vue ne dit pas « appel_manque » mais issue + sens :
+                    // on traduit ici pour que le front n'ait qu'une forme.
+                    type: a.issue === 'manque' ? 'appel_manque'
+                        : a.sens === 'sortant' ? 'appel_sortant' : 'appel_entrant',
+                    duree_sec: a.duree_sec,
+                    contenu: null,
+                    numero: a.numero,
+                    client_id: a.client_id,
+                    client_nom: a.client_nom,
+                })),
+        ].sort((x, y) => new Date(y.date) - new Date(x.date));
+
+        res.json({ appels: lignes, tronque: lignes.length >= LIMITE_APPELS });
+    } catch (err) {
+        console.error('[appels] lecture impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * Les deux sources d'un fil de conversation, reunies.
+ *
+ * POURQUOI UN `UNION ALL` ICI, ALORS QUE LA TIMELINE ASSEMBLE EN JS.
+ * Ce n'est pas une incoherence, c'est la meme regle appliquee a deux cas
+ * differents. La timeline reunit QUATRE NATURES : un appel, une commande, une
+ * note, un SMS — les forcer dans une projection commune imposerait de tout
+ * couler en texte ou d'empiler des colonnes nulles. Ici, DEUX FOIS LA MEME
+ * CHOSE : un message, avec un sens, un texte et une date. C'est exactement ce
+ * pour quoi UNION existe.
+ *
+ * LA CLE EST LE NUMERO, JAMAIS client_id. Les 24 conversations relevees le
+ * 07/08/2026 ont toutes client_id nul, et une interaction creee avant
+ * l'apparition d'une fiche garde ce nul pour toujours — voir
+ * infra/points-ouverts.md, point 2. Le numero, lui, ne change jamais.
+ *
+ * LE TRI SE FAIT SUR cree_le POUR LES SORTANTS, pas envoye_le : un message
+ * doit rester la ou Jay l'a ecrit. Trier sur envoye_le ferait sauter les
+ * messages dans le fil au fur et a mesure de leur depart, et laisserait ceux
+ * en attente sans date. envoye_le sert a l'affichage, pas a l'ordre.
+ */
+const SQL_MESSAGES = `
+    SELECT COALESCE(c.telephone, i.numero_inconnu) AS numero,
+           'recu'::text          AS sens,
+           i.contenu             AS texte,
+           i.date_interaction    AS quand,
+           NULL::text            AS etat,
+           NULL::timestamptz     AS envoye_le,
+           i.envoye_auto
+      FROM interactions i
+      LEFT JOIN clients c ON c.id = i.client_id
+     WHERE i.type = 'sms_recu'
+       AND COALESCE(c.telephone, i.numero_inconnu) IS NOT NULL
+    UNION ALL
+    SELECT s.numero,
+           'envoye'::text,
+           s.texte,
+           s.cree_le,
+           ${SQL_ETAT_SMS},
+           s.envoye_le,
+           false
+      FROM sms_sortants s`;
+
+/**
+ * GET /api/sms/conversations — le volet gauche : une ligne par NUMERO.
+ */
+app.get('/api/sms/conversations', exigerSession, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `WITH messages AS (${SQL_MESSAGES}),
+             dernier AS (
+                 SELECT DISTINCT ON (numero) numero, texte, quand, sens
+                   FROM messages
+                  ORDER BY numero, quand DESC
+             )
+             SELECT d.numero, d.texte AS dernier_texte, d.quand AS derniere_date,
+                    d.sens AS dernier_sens,
+                    ia.client_id, ia.nb_fiches::int AS nb_fiches,
+                    cl.nom AS client_nom,
+                    (SELECT count(*)::int FROM messages m WHERE m.numero = d.numero)
+                        AS nb_messages
+               FROM dernier d
+               -- LATERAL et non jointure directe : un numero partage par deux
+               -- fiches dupliquerait la conversation. identifier_appelant()
+               -- rend une seule ligne, c'est la fonction de reference du
+               -- projet pour « a qui appartient ce numero ».
+               LEFT JOIN LATERAL identifier_appelant(d.numero) ia ON true
+               LEFT JOIN clients cl ON cl.id = ia.client_id
+              ORDER BY d.quand DESC
+              LIMIT $1`,
+            [LIMITE_CONVERSATIONS]
+        );
+        res.json({ conversations: rows, tronque: rows.length >= LIMITE_CONVERSATIONS });
+    } catch (err) {
+        console.error('[sms] conversations impossibles :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * GET /api/sms/fil?numero=+33... — le volet droit, un fil complet.
+ *
+ * Le numero passe en PARAMETRE DE REQUETE et non dans le chemin : un E.164
+ * commence par « + », qui n'a rien a faire dans un segment d'URL.
+ */
+app.get('/api/sms/fil', exigerSession, async (req, res) => {
+    const numero = String(req.query.numero ?? '').trim();
+    if (!/^\+\d{8,15}$/.test(numero)) {
+        return res.status(400).json({ erreur: 'numéro invalide' });
+    }
+
+    try {
+        const { rows } = await pool.query(
+            `WITH messages AS (${SQL_MESSAGES})
+             SELECT * FROM messages WHERE numero = $1
+              ORDER BY quand ASC
+              LIMIT $2`,
+            [numero, LIMITE_TIMELINE]
+        );
+        const { rows: ia } = await pool.query(
+            `SELECT ia.client_id, ia.nb_fiches::int AS nb_fiches, c.nom AS client_nom
+               FROM identifier_appelant($1) ia
+               LEFT JOIN clients c ON c.id = ia.client_id`,
+            [numero]
+        );
+        const { rows: f } = await pool.query(`SELECT ${SQL_FENETRE_SMS} AS fenetre_ouverte`);
+
+        res.json({
+            numero,
+            messages: rows,
+            client: ia[0]?.client_id ? { id: ia[0].client_id, nom: ia[0].client_nom } : null,
+            nb_fiches: ia[0]?.nb_fiches ?? 0,
+            fenetre_ouverte: f[0].fenetre_ouverte,
+        });
+    } catch (err) {
+        console.error('[sms] fil impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
 /**
  * GET /api/commandes — les dernieres commandes, en tableau.
  *

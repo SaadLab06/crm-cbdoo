@@ -513,6 +513,44 @@ son `CHECK` accepte deja `sms_recu`.
 
 ## Cas reels valides
 
+### Les gens qui ECRIVENT ne sont pas ceux qui COMMANDENT
+
+**Verifie le 07/08/2026**, apres conversion des SMS recus en interactions :
+
+```
+ 93 evenements convertis, 0 restant, 0 doublon
+ 24 numeros distincts
+ 24 numeros SANS FICHE CLIENT — soit la totalite
+```
+
+**Ce n'est pas un defaut, c'est une information metier**, et elle est
+structurante : le 07 83 34 82 95 est un numero de SAV, pas un canal de vente.
+Les gens qui y ecrivent posent une question avant d'acheter, ou reagissent a un
+SMS automatique. Ceux qui commandent passent par la boutique, et c'est
+WooCommerce qui cree leur fiche.
+
+#### Ce que ce chiffre valide retroactivement
+
+Trois decisions prises separement, chacune pour ses propres raisons, se
+trouvent justifiees par ce constat :
+
+| Decision | Ce que le chiffre en dit |
+|---|---|
+| **Afficher les taches sans fiche dans la file**, avec le numero en gros et la mention « Aucune fiche client » | Ce n'est pas un cas marginal a tolerer : c'est **le cas majoritaire** du canal SMS |
+| **Creer une fiche depuis le formulaire de tache** | Le seul moyen de nommer ces 24 personnes. Sans lui, elles restent des numeros pour toujours |
+| **La migration 001, `email` nullable** | Aucune de ces 24 personnes n'a donne d'adresse. Exiger un e-mail rendait leur fiche impossible |
+
+Autrement dit : ce qui ressemblait a des precautions pour des cas rares
+adresse en realite la majorite des echanges ecrits.
+
+#### Ce que ca implique pour la suite
+
+**Toute vue du canal SMS doit etre organisee par NUMERO, pas par client.**
+Grouper par `client_id` masquerait la totalite des conversations d'aujourd'hui.
+Le numero est aussi la cle stable : une interaction creee avant l'apparition
+d'une fiche garde `client_id` nul et `numero_inconnu` renseigne — voir le
+point 2 — alors que le numero, lui, ne change jamais.
+
 ### Numero etranger : le prefixe 33 ne doit pas etre retire
 
 **Verifie le 03/08/2026** sur un numero polonais reel, `+48533910267`,

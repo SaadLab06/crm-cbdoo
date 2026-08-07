@@ -79,6 +79,22 @@ export const lireFiche = (id) => appelerApi(`/api/clients/${id}`);
  */
 export const lireFileDuJour = () => appelerApi('/api/file-du-jour');
 
+/**
+ * Historique d'appels, tous clients confondus. La deduplication entre
+ * interactions et vue_appels_rattaches est faite cote serveur.
+ */
+export const lireAppels = () => appelerApi('/api/appels');
+
+/** Volet gauche : une conversation par NUMERO, jamais par client. */
+export const lireConversations = () => appelerApi('/api/sms/conversations');
+
+/**
+ * Fil complet d'un numero. Le « + » d'un E.164 n'a rien a faire dans un
+ * segment d'URL : le numero passe en parametre de requete, encode.
+ */
+export const lireFil = (numero) =>
+    appelerApi(`/api/sms/fil?numero=${encodeURIComponent(numero)}`);
+
 /** Les dernieres commandes, tous clients confondus. */
 export const lireCommandes = () => appelerApi('/api/commandes');
 

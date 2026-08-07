@@ -20,6 +20,7 @@ import { Onglets } from './composants.jsx';
 import FileDuJour from './FileDuJour.jsx';
 import Clients from './Clients.jsx';
 import Commandes from './Commandes.jsx';
+import Telephone from './Telephone.jsx';
 import Fiche from './Fiche.jsx';
 
 /**
@@ -53,7 +54,7 @@ const ONGLETS = [
     { id: 'file', libelle: 'File du jour', actif: true },
     { id: 'clients', libelle: 'Clients', actif: true },
     { id: 'commandes', libelle: 'Commandes', actif: true },
-    { id: 'telephone', libelle: 'Téléphone', actif: false },
+    { id: 'telephone', libelle: 'Téléphone', actif: true },
     { id: 'mails', libelle: 'Mails', actif: false },      // Lot 5
     { id: 'retours', libelle: 'Retours', actif: false },   // Lot 6
     { id: 'renvois', libelle: 'Renvois', actif: false },   // Lot 6
@@ -82,6 +83,13 @@ export default function Accueil({
     // { nom: 'file' } | { nom: 'clients' } | { nom: 'fiche', clientId }
     const [ecran, setEcran] = useState({ nom: 'file' });
 
+    // LE SOUS-ONGLET DU TELEPHONE VIT ICI, pas dans Telephone.jsx.
+    // Cet ecran est demonte des qu'une fiche s'ouvre — c'est ce qui garantit
+    // son rechargement au retour. Un etat local disparaitrait avec lui : Jay
+    // partirait des conversations SMS et reviendrait sur l'historique
+    // d'appels. Accueil, lui, ne se demonte jamais.
+    const [sousOngletTel, setSousOngletTel] = useState('appels');
+
     const surErreurDonnees = useCallback((err) => {
         if (err?.name === 'SessionExpiree') surSessionExpiree();
     }, [surSessionExpiree]);
@@ -93,7 +101,8 @@ export default function Accueil({
         setEcran((precedent) => ({
             nom: 'fiche',
             clientId,
-            origine: ['clients', 'commandes'].includes(precedent.nom) ? precedent.nom : 'file',
+            origine: ['clients', 'commandes', 'telephone'].includes(precedent.nom)
+                ? precedent.nom : 'file',
         }));
     }, []);
 
@@ -157,6 +166,14 @@ export default function Accueil({
                         surErreurDonnees={surErreurDonnees}
                     />
                 )}
+                {ecran.nom === 'telephone' && (
+                    <Telephone
+                        sousOnglet={sousOngletTel}
+                        surChangerSousOnglet={setSousOngletTel}
+                        surOuvrirFiche={ouvrirFiche}
+                        surErreurDonnees={surErreurDonnees}
+                    />
+                )}
                 {ecran.nom === 'fiche' && (
                     <Fiche
                         clientId={ecran.clientId}
@@ -165,6 +182,7 @@ export default function Accueil({
                         libelleRetour={{
                             clients: '← Retour aux clients',
                             commandes: '← Retour aux commandes',
+                            telephone: '← Retour au téléphone',
                         }[ecran.origine] ?? '← Retour à la file'}
                         surErreurDonnees={surErreurDonnees}
                     />
