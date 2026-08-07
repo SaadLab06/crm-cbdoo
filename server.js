@@ -710,25 +710,34 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
         // client envoie, pas ce que Jay repond.
         //
         // ============================================================
-        // AUCUN FILTRE SUR envoye_le, ET C'EST DELIBERE.
+        // sms_sortants EST LA SEULE SOURCE DES SMS SORTANTS.
+        // NE JAMAIS FILTRER SUR envoye_le.
         //
-        // Il n'existe AUCUNE CLE entre sms_sortants et interactions :
-        // source_evenement_id pointe vers un evenement Tasker, pas vers
-        // sms_sortants.id. On ne peut donc pas dedoublonner proprement.
+        // Verifie le 07/08/2026, deux mesures sur la base de production :
+        //     SELECT count(*) FROM evenements_tasker
+        //      WHERE evenement = 'sms_envoye';   ->  0
+        //     SELECT count(*) FROM interactions
+        //      WHERE type = 'sms_envoye';        ->  0
         //
-        // Si n8n cree une interaction `sms_envoye` quand Tasker signale le
-        // depart — a verifier, requetes dans infra/points-ouverts.md point 5 —
-        // alors chaque SMS parti apparaitra DEUX FOIS : une fois d'ici, une
-        // fois depuis interactions.
+        // Tasker NE REMONTE PAS ses envois. n8n ne cree donc aucune
+        // interaction `sms_envoye`, et il n'existe aucune autre trace d'un SMS
+        // sortant que cette table. Aucun doublon n'est possible.
         //
-        // On accepte ce doublon plutot que le filtre `WHERE envoye_le IS NULL`,
-        // qui serait juste dans ce cas mais ferait DISPARAITRE le SMS de la
-        // timeline si n8n ne cree pas l'interaction. C'est le meme arbitrage
-        // que pour la deduplication des appels : un doublon visible vaut mieux
-        // qu'une perte invisible. En cas de doute, on MONTRE.
+        // AJOUTER `AND envoye_le IS NULL` FERAIT DISPARAITRE CHAQUE SMS AU
+        // MOMENT PRECIS OU IL PART. Le message resterait visible tant qu'il
+        // attend, puis s'effacerait de la timeline une fois envoye — soit
+        // exactement l'inverse de ce que cet ecran doit faire, et la panne la
+        // plus difficile a remarquer qui soit : elle ne se voit que sur les
+        // messages qui ont REUSSI.
         //
-        // UNE FOIS LA VERIFICATION FAITE, si les interactions existent bien,
-        // ajouter ici :        WHERE numero = $1 AND envoye_le IS NULL
+        // Ce filtre ne redeviendrait pertinent que si Tasker se mettait un
+        // jour a signaler ses envois et que n8n en faisait des interactions.
+        // Dans ce cas SEULEMENT, rouvrir la question — en refaisant d'abord
+        // les deux mesures ci-dessus.
+        //
+        // La portee de cette source depasse ce qu'on cherchait : les SMS
+        // AUTOMATIQUES du dispositif n'etaient eux non plus dans aucune
+        // interaction. Voir infra/points-ouverts.md, point 6.
         // ============================================================
         const smsSortants = fiche.rows[0].telephone
             ? await pool.query(

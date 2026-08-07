@@ -379,7 +379,125 @@ Detail verifie le 07/08/2026 et contre-intuitif : **`Ça` avec majuscule reste
 en GSM**, `ça` en minuscule fait basculer tout le message. Seul le `Ç`
 majuscule figure dans la table de base.
 
-### 6. Autres points ouverts, documentes ailleurs
+### 6. La timeline etait trouee sur les SMS SORTANTS — y compris les automatiques
+
+**Verifie le 07/08/2026, deux mesures sur la production :**
+
+```sql
+SELECT count(*) FROM evenements_tasker WHERE evenement = 'sms_envoye';  -- 0
+SELECT count(*) FROM interactions      WHERE type      = 'sms_envoye';  -- 0
+```
+
+**Tasker ne remonte pas ses envois.** n8n ne cree donc aucune interaction
+`sms_envoye`, et `interactions` n'a jamais contenu la moindre trace d'un SMS
+sortant.
+
+#### Le diagnostic de depart etait trop optimiste
+
+On cherchait a reparer : « les SMS que Jay envoie depuis son telephone
+n'apparaissent nulle part ». La realite est plus large : **les SMS AUTOMATIQUES
+du dispositif non plus.** Confirmation de commande, reponse aux appels
+manques — aucun n'existait ailleurs que dans `sms_sortants`, une table de file
+d'attente que rien n'affichait.
+
+Autrement dit, la timeline montrait ce que le client envoie, et **rien** de ce
+que CBDOO repond, ni a la main ni automatiquement.
+
+**Verser `sms_sortants` dans la timeline repare donc plus que prevu.** Tous les
+SMS sortants deviennent visibles, automatiques compris, sans qu'aucun workflow
+ait ete touche.
+
+#### Consequence pour le code : ne jamais filtrer sur envoye_le
+
+`sms_sortants` etant la SEULE source, le filtre `WHERE envoye_le IS NULL` —
+envisage tant que la question n'etait pas tranchee — **ferait disparaitre
+chaque SMS au moment precis ou il part**. Le message resterait visible tant
+qu'il attend, puis s'effacerait une fois envoye.
+
+C'est la panne la plus difficile a remarquer qui soit : **elle ne se voit que
+sur les messages qui ont REUSSI**. L'avertissement est ecrit a l'endroit exact,
+dans `server.js`, avec les deux mesures et leur date.
+
+Ce filtre ne redeviendrait pertinent que si Tasker se mettait un jour a
+signaler ses envois. **Dans ce cas seulement**, et apres avoir refait les deux
+mesures.
+
+---
+
+### 7. LA LACUNE SYMETRIQUE : les SMS RECUS remontent-ils ?
+
+**VERIFIE LE 07/08/2026 : la lacune est confirmee, cas 2.**
+
+```
+ id   numero          recu_le       a_du_texte   a_une_interaction
+ 429  +33676975475  06/08 16:55     true         false
+ 423  +33610399167  06/08 10:52     true         false
+ 410  +33689861414  06/08 00:09     true         false
+```
+
+Les evenements arrivent normalises **et avec leur texte** : Tasker fait son
+travail. C'est le workflow qui ne traite que les appels — son nom le disait,
+« Appels vers interactions et taches ».
+
+**La timeline etait donc trouee dans les DEUX sens.** La voie retenue est la
+premiere du tableau ci-dessous — corriger la chaine, pas lire les evenements
+bruts depuis l'appli.
+
+**La specification complete est dans `infra/n8n-sms-recus.md`** : requete en
+une instruction, emplacement, rattachement par `identifier_appelant()`,
+idempotence a deux garde-fous, rattrapage de l'historique et verifications.
+La modification est faite par l'humain, dans n8n.
+
+Ce qui suit reste pour memoire du raisonnement.
+
+Si les SMS sortants n'ont jamais donne d'interaction, rien ne garantit que les
+entrants en donnent. La timeline serait alors trouee **dans les deux sens**, et
+ce ne serait plus un sujet Lot 3 mais **Lot 2** : c'est la chaine
+Tasker -> `evenements_tasker` -> `interactions` qui serait en cause, pas
+l'appli.
+
+#### La requete
+
+```sql
+-- Combien de chaque cote ?
+SELECT
+  (SELECT count(*) FROM evenements_tasker WHERE evenement = 'sms_recu') AS evenements,
+  (SELECT count(*) FROM interactions      WHERE type      = 'sms_recu') AS interactions;
+
+-- Et surtout : chaque evenement a-t-il produit une interaction ?
+SELECT e.id, e.numero, e.recu_le,
+       (e.texte IS NOT NULL) AS a_du_texte,
+       EXISTS (SELECT 1 FROM interactions i
+                WHERE i.source_evenement_id = e.id) AS a_une_interaction
+  FROM evenements_tasker e
+ WHERE e.evenement = 'sms_recu'
+ ORDER BY e.recu_le DESC
+ LIMIT 20;
+```
+
+#### Lire le resultat
+
+| `evenements` | `interactions` | Diagnostic | A qui c'est |
+|---|---|---|---|
+| 0 | 0 | **Tasker ne signale pas non plus les SMS recus.** Le canal SMS est invisible dans les deux sens. La correction est dans les PROFILS TASKER, pas dans n8n | Lot 2, cote telephone |
+| > 0 | 0 | Tasker signale, **n8n ne convertit pas**. Le workflow ne traite que les evenements d'appel | Lot 2, cote workflow |
+| > 0 | > 0, mais `a_une_interaction` faux sur des lignes | Conversion partielle — chercher ce qui distingue les lignes ratees | Lot 2, cote workflow |
+| > 0 | > 0, tout a vrai | **Rien a faire.** La timeline affiche deja les SMS recus | — |
+
+#### Si la lacune est confirmee, deux voies
+
+| Voie | Ce qu'elle fait | Cout |
+|---|---|---|
+| **Corriger la chaine Tasker/n8n** | Les SMS recus deviennent des interactions, comme les appels. Toute la suite du projet en beneficie | Touche les profils Tasker ou un workflow **en production** |
+| **Lire `evenements_tasker` depuis l'appli**, comme on lit `sms_sortants` | Repare l'affichage sans toucher a la production, par symetrie avec ce qui vient d'etre fait pour les sortants | Une source de plus dans la timeline, et une deuxieme facon de representer un SMS — donc un risque de doublon le jour ou la chaine serait corrigee |
+
+**Recommandation, sous reserve du resultat : la premiere.** L'argument est
+celui du point 2 — l'information appartient a la donnee, pas a chaque ecran qui
+la lit. Et contrairement aux SMS sortants, ou `sms_sortants` etait la seule
+source possible, ici la table `interactions` existe et attend d'etre remplie :
+son `CHECK` accepte deja `sms_recu`.
+
+### 8. Autres points ouverts, documentes ailleurs
 
 | Sujet | Ou |
 |---|---|
