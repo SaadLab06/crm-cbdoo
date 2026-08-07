@@ -251,7 +251,10 @@ const styles = {
         border: `1px solid ${C.sageLine}`, borderRadius: 8,
         background: C.paper, outlineColor: C.forest, resize: 'vertical',
     },
-    compteur: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'baseline', marginTop: 8 },
+    // En colonne : le compteur sur une ligne, l'explication sur la suivante.
+    // En ligne, l'explication se collait au bout des chiffres et se lisait
+    // comme leur suite.
+    compteur: { display: 'flex', flexDirection: 'column', gap: 3, marginTop: 8 },
     chiffres: { fontFamily: mono, fontSize: 12.5, color: C.soft },
     explication: { fontSize: 12.5, color: C.soft },
     explicationAttention: { fontSize: 12.5, color: C.amber },
