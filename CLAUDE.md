@@ -287,8 +287,16 @@ Gmail toutes les 2 minutes et crée les lignes `interactions` de type `mail_recu
 nullables : `sujet`, `email_expediteur`, `email_destinataire`, `transfere_par`
 (l'adresse interne qui a transféré, sinon NULL), `gmail_message_id` (index
 unique partiel — c'est l'idempotence de l'ingestion), `gmail_thread_id` (le fil
-Gmail, indexé). **L'appli lit seulement, n8n écrit** — même partage que pour les
-colonnes de normalisation téléphone. La contrainte `interactions_check` accepte
+Gmail, indexé), et `est_traite` (migration 002). **L'appli lit seulement, n8n
+écrit** — même partage que pour les colonnes de normalisation téléphone.
+
+**`est_traite` est une propriété du FIL, pas du message.** Gmail est la source
+de vérité, via le libellé `crm-traite` : n8n l'écrit sur **toutes** les lignes
+du `gmail_thread_id` depuis les `labelIds`. Un fil traité le reste après une
+réponse de Jay ; seule une réponse du client le remet à `false`, côté n8n
+(retrait du libellé). Le serveur lit l'état en `bool_or` sur le fil, **jamais**
+sur le seul message le plus récent. `NULL` = jamais évalué par n8n (se lit
+comme « à traiter » via `COALESCE`) ; les lignes non-mail restent à `NULL`. La contrainte `interactions_check` accepte
 depuis un `email_expediteur` seul : une ligne mail n'a souvent ni `client_id` ni
 `numero_inconnu`. Les mails **sans `gmail_thread_id`** (antérieurs à l'ingestion)
 n'apparaissent pas dans l'onglet Mails, seulement dans la timeline de la fiche.
@@ -422,13 +430,26 @@ un **secret aléatoire** dans `.env`, jamais une chaîne choisie à la main.
 
 **Mails** — vue conversation, un fil par `gmail_thread_id`, avec réponse
 depuis le fil. Pas de brouillon pré-rempli (le brouillon IA reste au Lot 6).
-- `GET /api/mails/conversations` — une ligne par fil : client rattaché ou
-  adresse du correspondant, sujet d'origine, date du dernier message. L'état
-  « traité » porte sur le **fil entier** ; la colonne n'existe pas encore, tout
-  fil est « à traiter » (TODO posé dans la route).
+- `GET /api/mails/conversations?filtre=a_traiter|traites|tous&q=` — une ligne
+  par fil : client rattaché ou adresse du correspondant, sujet d'origine, date
+  du dernier message, état « traité » (`bool_or` sur le fil, voir section 4).
+  Le filtre est **côté serveur**, liste blanche, 400 sinon. La recherche `q`
+  porte sur l'adresse du correspondant et le nom du client rattaché — **pas le
+  sujet, pas le corps** —, `ILIKE` échappé comme la recherche clients. Un fil
+  est **« en retard »** si son dernier message est un `mail_recu` de plus de
+  48 h (la relance du client repart le compteur de sa date ; un fil traité
+  n'est jamais en retard) ; les fils en retard remontent en tête de
+  « À traiter » **seulement**.
 - `GET /api/mails/fil?thread=` — le fil complet (identifiant opaque en
-  paramètre de requête, comme `?numero=`), plus le client rattaché et ses
-  commandes compactes.
+  paramètre de requête, comme `?numero=`), l'état « traité », plus le client
+  rattaché et ses commandes compactes.
+- `POST /api/mails/traiter` — `{ thread_id }`, le bouton « Traité »,
+  disponible sur tout fil non traité même sans réponse de Jay. Relais au
+  webhook n8n (URL dans `CRM_WEBHOOK_MAIL_TRAITE`, même en-tête et même
+  secret que l'envoi), qui pose le libellé `crm-traite` **et** met
+  `est_traite = true` sur toutes les lignes du fil **avant** de répondre
+  `{ ok: true }` — recharger après le clic suffit. Le retour à « à traiter »
+  n'a pas de route : n8n le fait seul quand le client répond.
 - `POST /api/mails/repondre` — `{ thread_id, corps }`. **L'appli n'envoie pas
   elle-même** : le serveur relaie au webhook n8n (URL dans
   `CRM_WEBHOOK_MAIL_ENVOI`, authentifié par l'en-tête `x-crm-secret` dont la

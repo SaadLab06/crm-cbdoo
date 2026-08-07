@@ -261,6 +261,7 @@ CREATE TABLE public.interactions (
     gmail_message_id text,
     gmail_thread_id text,
     transfere_par text,
+    est_traite boolean,
     CONSTRAINT interactions_check CHECK (((client_id IS NOT NULL) OR (numero_inconnu IS NOT NULL) OR (email_expediteur IS NOT NULL))),
     CONSTRAINT interactions_type_check CHECK ((type = ANY (ARRAY['appel_entrant'::text, 'appel_sortant'::text, 'appel_manque'::text, 'sms_recu'::text, 'sms_envoye'::text, 'mail_recu'::text, 'mail_envoye'::text, 'chat'::text, 'note_vocale'::text])))
 );

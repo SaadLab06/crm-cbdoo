@@ -117,8 +117,14 @@ export const resoudreNumero = (saisie) =>
 /** Les dernieres commandes, tous clients confondus. */
 export const lireCommandes = () => appelerApi('/api/commandes');
 
-/** Volet gauche des mails : une conversation par FIL Gmail, jamais par client. */
-export const lireMailsConversations = () => appelerApi('/api/mails/conversations');
+/**
+ * Volet gauche des mails : une conversation par FIL Gmail, jamais par client.
+ * `filtre` ∈ a_traiter | traites | tous ; `q` cherche sur l'adresse du
+ * correspondant et le nom du client rattache — pas le sujet, pas le corps.
+ */
+export const lireMailsConversations = (filtre, q) =>
+    appelerApi(`/api/mails/conversations?filtre=${encodeURIComponent(filtre)}`
+        + `&q=${encodeURIComponent(q ?? '')}`);
 
 /**
  * Fil Gmail complet. L'identifiant est opaque et passe en parametre de
@@ -137,6 +143,18 @@ export const repondreMail = (thread, corps) =>
     appelerApi('/api/mails/repondre', {
         methode: 'POST',
         corps: { thread_id: thread, corps },
+    });
+
+/**
+ * Marquer un fil « traite ». Le serveur relaie au webhook n8n, qui pose le
+ * libelle crm-traite sur le fil Gmail — la source de verite — et met
+ * est_traite a true en base AVANT de repondre : recharger apres suffit.
+ * Le retour a « a traiter » est automatique cote n8n quand le client repond.
+ */
+export const traiterMail = (thread) =>
+    appelerApi('/api/mails/traiter', {
+        methode: 'POST',
+        corps: { thread_id: thread },
     });
 
 // --- Ecriture (etape 2) ----------------------------------------------

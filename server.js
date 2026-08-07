@@ -44,10 +44,12 @@ const URL_BASE = process.env.CRM_DATABASE_URL;
 const SECRET_SESSION = process.env.CRM_SESSION_SECRET;
 const EMPREINTE = process.env.CRM_PASSWORD_HASH;
 const PORT = Number(process.env.CRM_PORT ?? 3000);
-// L'envoi de mails passe par un webhook n8n authentifie par en-tete.
+// L'envoi de mails et le marquage « traite » passent par deux webhooks n8n
+// authentifies par le MEME en-tete x-crm-secret.
 // LE SECRET NE DOIT JAMAIS APPARAITRE dans un journal, un message d'erreur
-// ou une reponse au front — il n'est ecrit QUE dans l'en-tete de l'appel.
+// ou une reponse au front — il n'est ecrit QUE dans l'en-tete des appels.
 const URL_WEBHOOK_MAIL = process.env.CRM_WEBHOOK_MAIL_ENVOI;
+const URL_WEBHOOK_MAIL_TRAITE = process.env.CRM_WEBHOOK_MAIL_TRAITE;
 const SECRET_WEBHOOK_MAIL = process.env.CRM_SECRET_WEBHOOK_MAIL;
 
 const LONGUEUR_SECRET_MINIMALE = 32;
@@ -100,6 +102,16 @@ if (!URL_WEBHOOK_MAIL || !URL_WEBHOOK_MAIL.startsWith('https://')) {
         "CRM_WEBHOOK_MAIL_ENVOI est absente, vide, ou ne commence pas par https://.\n" +
         "         C'est l'URL du webhook n8n qui envoie les reponses mail.\n" +
         "         Ajouter la variable dans /root/.env sur le VPS, puis la ligne\n" +
+        "         correspondante au bloc environment: du service crm dans\n" +
+        "         /root/docker-compose.yml — Compose passe les variables une par une."
+    );
+}
+
+if (!URL_WEBHOOK_MAIL_TRAITE || !URL_WEBHOOK_MAIL_TRAITE.startsWith('https://')) {
+    refuser(
+        "CRM_WEBHOOK_MAIL_TRAITE est absente, vide, ou ne commence pas par https://.\n" +
+        "         C'est l'URL du webhook n8n qui pose le libelle « traite » sur un fil\n" +
+        "         Gmail. Ajouter la variable dans /root/.env sur le VPS, puis la ligne\n" +
         "         correspondante au bloc environment: du service crm dans\n" +
         "         /root/docker-compose.yml — Compose passe les variables une par une."
     );
@@ -1359,31 +1371,70 @@ const SQL_MAILS = `
            i.email_destinataire,
            i.transfere_par,
            i.client_id,
+           i.est_traite,
            CASE WHEN i.type = 'mail_recu' THEN i.email_expediteur
                 ELSE i.email_destinataire END AS correspondant
       FROM interactions i
      WHERE i.type IN ('mail_recu', 'mail_envoye')
        AND i.gmail_thread_id IS NOT NULL`;
 
+// Un fil est « en retard » quand son dernier message est un mail_recu plus
+// vieux que ce delai. Le calcul part du DERNIER message recu, pas du premier :
+// une relance du client repart le compteur de sa propre date.
+const RETARD_MAIL_HEURES = 48;
+
+// Bornes des appels aux webhooks mail. 20 000 caracteres est une limite de
+// bon sens, bien au-dela d'un mail de SAV ; le delai couvre l'envoi Gmail
+// par n8n, qui prend quelques secondes.
+const LIMITE_CORPS_MAIL = 20_000;
+const DELAI_WEBHOOK_MAIL_MS = 15_000;
+
+// Les trois onglets de la liste. Liste blanche : tout autre parametre est
+// refuse plutot que devine.
+const FILTRES_MAILS = ['a_traiter', 'traites', 'tous'];
+
 /**
- * GET /api/mails/conversations — le volet gauche : une ligne par FIL Gmail.
+ * GET /api/mails/conversations?filtre=a_traiter|traites|tous&q=… — le volet
+ * gauche : une ligne par FIL Gmail.
  *
- * Trois lectures DISTINCT ON par fil, chacune pour une raison validee le
- * 07/08/2026 :
- *   - dernier  : la date et l'adresse affichees sont celles du message le
- *                plus recent — la moins fausse quand un fil en mele plusieurs;
+ * Quatre lectures par fil, chacune pour une raison validee le 07/08/2026 :
+ *   - dernier  : la date, l'adresse et le TYPE affiches sont ceux du message
+ *                le plus recent — le type sert au calcul du retard ;
  *   - premier  : le sujet est celui du message d'ORIGINE, sans les « Re: »
  *                accumules, avec repli sur le plus recent non nul ;
  *   - rattache : client_id non nul le plus recent — la colonne est rarement
- *                remplie et peut differer d'un message a l'autre.
+ *                remplie et peut differer d'un message a l'autre ;
+ *   - etat     : bool_or(est_traite) sur le fil. EST_TRAITE EST UNE PROPRIETE
+ *                DU FIL : n8n l'ecrit sur TOUTES les lignes du thread depuis
+ *                le libelle Gmail crm-traite — Gmail est la source de verite.
+ *                Un fil traite le reste apres une reponse de Jay ; seule une
+ *                reponse du client le remet a false, cote n8n. NE PAS lire
+ *                l'etat sur le seul message le plus recent.
+ *
+ * La recherche porte sur l'adresse du correspondant et le nom du client
+ * rattache — PAS le sujet, PAS le corps. Meme echappement ILIKE que la
+ * recherche clients, et la concatenation '%' || $ || '%' a lieu dans
+ * PostgreSQL sur un parametre lie, comme la-bas.
+ *
+ * Le tri : les fils en retard remontent en tete de « À traiter » SEULEMENT —
+ * dans « Tous », l'ordre chronologique reste le repere. Un fil traite n'est
+ * jamais en retard, par construction de l'expression.
  */
 app.get('/api/mails/conversations', exigerSession, async (req, res) => {
+    const filtre = String(req.query.filtre ?? 'tous');
+    if (!FILTRES_MAILS.includes(filtre)) {
+        return res.status(400).json({ erreur: 'filtre invalide' });
+    }
+    const saisie = String(req.query.q ?? '').trim();
+    const sansRecherche = saisie.length === 0;
+    const motif = echapperLike(saisie);
+
     try {
         const { rows } = await pool.query(
             `WITH mails AS (${SQL_MAILS}),
              dernier AS (
                  SELECT DISTINCT ON (gmail_thread_id)
-                        gmail_thread_id, date_interaction, correspondant
+                        gmail_thread_id, date_interaction, correspondant, type
                    FROM mails
                   ORDER BY gmail_thread_id, date_interaction DESC
              ),
@@ -1403,30 +1454,48 @@ app.get('/api/mails/conversations', exigerSession, async (req, res) => {
                    FROM mails
                   WHERE client_id IS NOT NULL
                   ORDER BY gmail_thread_id, date_interaction DESC
+             ),
+             etat AS (
+                 SELECT gmail_thread_id,
+                        bool_or(COALESCE(est_traite, false)) AS traite
+                   FROM mails
+                  GROUP BY gmail_thread_id
+             ),
+             fils AS (
+                 SELECT d.gmail_thread_id AS thread,
+                        d.date_interaction AS derniere_date,
+                        d.correspondant,
+                        COALESCE(p.sujet, r.sujet) AS sujet,
+                        ra.client_id, cl.nom AS client_nom,
+                        e.traite,
+                        (d.type = 'mail_recu'
+                         AND NOT e.traite
+                         AND d.date_interaction
+                             < now() - make_interval(hours => $2)) AS en_retard,
+                        (SELECT count(*)::int FROM mails m
+                          WHERE m.gmail_thread_id = d.gmail_thread_id) AS nb_messages
+                   FROM dernier d
+                   JOIN premier p USING (gmail_thread_id)
+                   JOIN etat e USING (gmail_thread_id)
+                   LEFT JOIN repli r USING (gmail_thread_id)
+                   LEFT JOIN rattache ra USING (gmail_thread_id)
+                   LEFT JOIN clients cl ON cl.id = ra.client_id
              )
-             SELECT d.gmail_thread_id AS thread,
-                    d.date_interaction AS derniere_date,
-                    d.correspondant,
-                    COALESCE(p.sujet, r.sujet) AS sujet,
-                    ra.client_id, cl.nom AS client_nom,
-                    (SELECT count(*)::int FROM mails m
-                      WHERE m.gmail_thread_id = d.gmail_thread_id) AS nb_messages
-               FROM dernier d
-               JOIN premier p USING (gmail_thread_id)
-               LEFT JOIN repli r USING (gmail_thread_id)
-               LEFT JOIN rattache ra USING (gmail_thread_id)
-               LEFT JOIN clients cl ON cl.id = ra.client_id
-              ORDER BY d.date_interaction DESC
+             SELECT * FROM fils f
+              WHERE ($3 = 'tous'
+                     OR ($3 = 'traites' AND f.traite)
+                     OR ($3 = 'a_traiter' AND NOT f.traite))
+                AND ($4::boolean
+                     OR f.correspondant ILIKE '%' || $5 || '%' ESCAPE '\\'
+                     OR f.client_nom   ILIKE '%' || $5 || '%' ESCAPE '\\')
+              ORDER BY ($3 = 'a_traiter' AND f.en_retard) DESC,
+                       f.derniere_date DESC
               LIMIT $1`,
-            [LIMITE_CONVERSATIONS]
+            [LIMITE_CONVERSATIONS, RETARD_MAIL_HEURES, filtre, sansRecherche, motif]
         );
 
-        // TODO(traite) : l'etat « traite » portera sur le FIL entier — un fil
-        // est traite quand TOUS ses messages le sont. La colonne n'existe pas
-        // encore en base ; d'ici la, tout fil est « a traiter ». C'est ICI
-        // que la vraie logique s'appliquera, et nulle part ailleurs.
         res.json({
-            conversations: rows.map((r) => ({ ...r, traite: false })),
+            conversations: rows,
             tronque: rows.length >= LIMITE_CONVERSATIONS,
         });
     } catch (err) {
@@ -1492,7 +1561,12 @@ app.get('/api/mails/fil', exigerSession, async (req, res) => {
              SELECT (SELECT correspondant FROM dernier) AS correspondant,
                     COALESCE((SELECT sujet FROM premier),
                              (SELECT sujet FROM repli)) AS sujet,
-                    (SELECT client_id FROM rattache) AS client_id`,
+                    (SELECT client_id FROM rattache) AS client_id,
+                    -- L'etat du FIL, comme le volet gauche : bool_or, jamais
+                    -- le seul message le plus recent — voir la route
+                    -- conversations.
+                    (SELECT bool_or(COALESCE(est_traite, false)) FROM mails
+                      WHERE gmail_thread_id = $1) AS traite`,
             [thread]
         );
 
@@ -1521,6 +1595,7 @@ app.get('/api/mails/fil', exigerSession, async (req, res) => {
             thread,
             sujet: entete[0]?.sujet ?? null,
             correspondant: entete[0]?.correspondant ?? null,
+            traite: entete[0]?.traite ?? false,
             messages,
             client,
         });
@@ -1530,11 +1605,60 @@ app.get('/api/mails/fil', exigerSession, async (req, res) => {
     }
 });
 
-// Bornes de la reponse mail. 20 000 caracteres est une limite de bon sens,
-// bien au-dela d'un mail de SAV ; le delai couvre l'envoi Gmail par n8n, qui
-// prend quelques secondes.
-const LIMITE_CORPS_MAIL = 20_000;
-const DELAI_WEBHOOK_MAIL_MS = 15_000;
+/**
+ * POST /api/mails/traiter — { thread_id }. Marque un fil « traite ».
+ *
+ * MEME ARCHITECTURE QUE LA REPONSE : l'appli n'ecrit pas l'etat elle-meme,
+ * elle appelle le webhook n8n, qui pose le libelle crm-traite sur le fil
+ * Gmail — LA source de verite — ET met est_traite = true sur toutes les
+ * lignes du thread en base AVANT de repondre { ok: true }. Recharger fil et
+ * liste apres un succes suffit donc, l'etat est deja juste.
+ *
+ * Le retour a « a traiter » n'a pas de route : quand un client repond, n8n
+ * retire le libelle et remet est_traite a false tout seul.
+ *
+ * Disponible sur tout fil non traite, MEME SANS REPONSE DE JAY — un mail
+ * peut ne pas appeler de reponse.
+ */
+app.post('/api/mails/traiter', exigerSession, express.json({ limit: '4kb' }), async (req, res) => {
+    const thread = typeof req.body?.thread_id === 'string' ? req.body.thread_id.trim() : '';
+    if (!/^\S{1,128}$/.test(thread)) {
+        return res.status(400).json({ erreur: 'fil invalide' });
+    }
+
+    try {
+        const reponse = await fetch(URL_WEBHOOK_MAIL_TRAITE, {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                'x-crm-secret': SECRET_WEBHOOK_MAIL,
+            },
+            body: JSON.stringify({ thread_id: thread }),
+            signal: AbortSignal.timeout(DELAI_WEBHOOK_MAIL_MS),
+        });
+
+        if (!reponse.ok) {
+            console.error('[mails] webhook traiter en erreur, statut', reponse.status);
+            return res.status(502).json({ erreur: "le marquage n'a pas pu être confirmé" });
+        }
+
+        const resultat = await reponse.json().catch(() => null);
+        if (resultat?.ok !== true) {
+            console.error('[mails] webhook traiter : réponse inattendue');
+            return res.status(502).json({ erreur: "le marquage n'a pas pu être confirmé" });
+        }
+
+        res.json({ ok: true });
+    } catch (err) {
+        // err.message ne peut pas contenir le secret : il ne transite que
+        // dans l'en-tete.
+        console.error(
+            '[mails] webhook traiter impossible :',
+            err.name === 'TimeoutError' ? 'délai dépassé' : err.message
+        );
+        res.status(502).json({ erreur: "le marquage n'a pas pu être confirmé" });
+    }
+});
 
 /**
  * POST /api/mails/repondre — { thread_id, corps }.
