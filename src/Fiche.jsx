@@ -39,7 +39,19 @@ import ChampSms from './ChampSms.jsx';
 import {
     telephoneLisible, motifTelephone, dateCourte, dateHeure,
     euros, statutCommande, prioriteTache, duree, typeInteraction, issueAppel, etatSms,
+    badgesQualification,
 } from './format.js';
+
+// =====================================================================
+// BLOC « A SAVOIR AVANT DE PARLER » : MASQUE, PAS SUPPRIME.
+//
+// Retour de demo du 11/08/2026 : le bloc complet — Modifier, promesses en
+// cours, + Ajouter une tache, consignes — disparait de la fiche pour que Jay
+// se serve du systeme sans etre noye. Le composant Vigilance et tout ce qu'il
+// porte restent dans le depot : remettre la constante a true les raffiche
+// tels quels. Ne pas supprimer le code en croyant nettoyer.
+// =====================================================================
+const AFFICHER_VIGILANCE = false;
 
 export default function Fiche({ clientId, surRetour, libelleRetour, surOuvrirFiche, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
@@ -128,16 +140,18 @@ export default function Fiche({ clientId, surRetour, libelleRetour, surOuvrirFic
                 surErreurDonnees={surErreurDonnees}
             />
 
-            {/* --- 3. VIGILANCE — avant les commandes, voir l'en-tete ----- */}
-            <Vigilance
-                client={client}
-                taches={taches}
-                tachesFaites={tachesFaites}
-                surClientModifie={remplacerClient}
-                surTacheModifiee={deplacerTache}
-                surTacheCreee={ajouterTache}
-                surErreurDonnees={surErreurDonnees}
-            />
+            {/* --- 3. VIGILANCE — masquee, voir AFFICHER_VIGILANCE -------- */}
+            {AFFICHER_VIGILANCE && (
+                <Vigilance
+                    client={client}
+                    taches={taches}
+                    tachesFaites={tachesFaites}
+                    surClientModifie={remplacerClient}
+                    surTacheModifiee={deplacerTache}
+                    surTacheCreee={ajouterTache}
+                    surErreurDonnees={surErreurDonnees}
+                />
+            )}
 
             {/* --- 4. COMMANDES ------------------------------------------ */}
             <section style={styles.section}>
@@ -387,10 +401,13 @@ function IdentiteLecture({ client, nbCommandes, surModifier }) {
                     l'affichage — la base reste en E.164. */}
                 <span style={styles.telephone}>{tel ?? '—'}</span>
                 {motif && <span style={styles.motif}>({motif})</span>}
+                {/* PAS DE VILLE ICI — retiree au retour de demo du
+                    11/08/2026 : la ligne du haut ne garde que le telephone et
+                    l'e-mail. La ville reste saisissable derriere Modifier
+                    (elle sert a l'import Woo), elle ne s'affiche plus. */}
                 {client.email
                     ? <span style={styles.secondaire}>{client.email}</span>
                     : <span style={styles.sansEmail}>pas d’adresse</span>}
-                {client.ville && <span style={styles.secondaire}>{client.ville}</span>}
                 <BoutonSecondaire onClick={surModifier} style={styles.boutonModifierIdentite}>
                     Modifier
                 </BoutonSecondaire>
@@ -747,6 +764,17 @@ function Timeline({ entrees }) {
                                 <span style={styles.entreeMeta}>{duree(e.duree_sec)}</span>
                             )}
                             {e.envoye_auto && <Badge ton="ink">automatique</Badge>}
+
+                            {/* QUALIFICATION DE L'APPEL, a droite — probleme
+                                rencontre et issue, saisis par Jay a l'etape D
+                                du retour de demo du 11/08/2026. Le serveur ne
+                                rend encore rien : l'emplacement existe et
+                                reste vide, il se remplira sans retoucher cet
+                                ecran. */}
+                            <span style={styles.qualification}>
+                                {badgesQualification(e.probleme, e.issue_qualification)
+                                    .map((b, j) => <Badge key={j} ton={b.ton}>{b.texte}</Badge>)}
+                            </span>
                         </div>
                         {e.genre === 'commande' && (
                             <div style={styles.entreeTexte}>
@@ -755,6 +783,12 @@ function Timeline({ entrees }) {
                             </div>
                         )}
                         {e.contenu && <div style={styles.entreeTexte}>{e.contenu}</div>}
+                        {/* Le commentaire de qualification vit dans sa propre
+                            colonne en base (qualif_commentaire, migration
+                            005) : `contenu` garde le texte machine de n8n,
+                            celui-ci porte les mots de Jay. Les deux peuvent
+                            coexister sur une meme ligne d'appel. */}
+                        {e.commentaire && <div style={styles.entreeTexte}>{e.commentaire}</div>}
                     </div>
                 </div>
             ))}
@@ -858,5 +892,6 @@ const styles = {
     entreeCorps: { flex: 1, minWidth: 0 },
     entreeHaut: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
     entreeMeta: { fontSize: 13, color: C.soft },
+    qualification: { marginLeft: 'auto', display: 'inline-flex', gap: 6, flexWrap: 'wrap' },
     entreeTexte: { marginTop: 5, fontSize: 14, color: C.ink, whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
 };

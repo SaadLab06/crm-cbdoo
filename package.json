@@ -25,6 +25,7 @@
   "//devDependencies": "react et react-dom sont ICI VOLONTAIREMENT, ce n'est pas une erreur a corriger. Vite les empaquette dans dist/ au build : Node ne les charge JAMAIS a l'execution. Les remonter dans dependencies les ferait installer dans l'image finale sans qu'aucun code ne les importe. Si tu changes ca, relis le commentaire de l'etage 2 du Dockerfile avant.",
   "devDependencies": {
     "@vitejs/plugin-react": "6.0.5",
+    "libphonenumber-js": "^1.13.10",
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "vite": "8.2.0"

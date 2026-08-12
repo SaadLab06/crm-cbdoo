@@ -330,6 +330,22 @@ n'apparaissent pas dans l'onglet Mails, seulement dans la timeline de la fiche.
 **`taches.type`** n'a aucune contrainte, c'est du texte libre.
 `taches.statut` ∈ `a_faire` | `fait` seulement — il n'y a pas d'état intermédiaire.
 
+**La qualification des appels vit sur `interactions`, pas sur `taches`**
+(migration 005, retour de démo du 11/08/2026) : `qualif_probleme` ∈
+`livraison` | `produits` | `information` | `grattage` | `paiement` |
+`satisfaction` | `sans_suite`, `qualif_issue` ∈ `resolu` | `en_cours`,
+`qualif_commentaire` en texte libre. `sans_suite` est la sortie pour ce qui
+n'est pas un client — démarcheur, faux numéro, sans réponse : sans elle, ces
+tâches seraient inclôturables, le panneau étant obligatoire. **Sans `CHECK`
+en base, délibéré** — listes blanches côté serveur, libellés français côté
+appli seulement (`src/format.js`, source unique des menus déroulants et des
+badges). **`contenu` n'est jamais modifié par la qualification** : il garde
+le texte machine de n8n (« Appel manqué. Sonnerie 18 s. »), le commentaire
+de Jay vit dans `qualif_commentaire` — les deux s'affichent séparément.
+`taches.interaction_id` (FK, `ON DELETE SET NULL`) pointe la ligne
+qualifiée. L'appli est le seul écrivain de ces quatre colonnes, n8n ne les
+touche pas.
+
 **`commandes.statut`** n'a pas de `CHECK`. Valeurs observées : `completed`, `on-hold`,
 `wait-transfert`, `failed`, `cancelled`. `wait-transfert` est un statut personnalisé.
 **Un statut inconnu doit s'afficher brut, en style neutre, sans jamais casser l'écran.**
@@ -428,6 +444,22 @@ un **secret aléatoire** dans `.env`, jamais une chaîne choisie à la main.
   client et commande, **y compris celles à `numero_inconnu`**
 - `POST /api/taches`
 - `PATCH /api/taches/:id`
+- `POST /api/taches/:id/qualifier` — le panneau « Je suis en train d'appeler
+  le client », ouvert quand Jay coche une tâche `rappeler` ou `a_completer`
+  (tout autre type se coche directement, sans panneau). Problème et issue
+  obligatoires, commentaire facultatif. **C'est cette route qui clôt la
+  tâche — cocher ne clôt rien tout seul.** Une transaction : qualification
+  posée sur l'interaction de l'appel d'origine (retrouvée par
+  `source_evenement_id`), à défaut sur une ligne `note_vocale` autonome créée
+  pour l'occasion — jamais une ligne d'appel sortant, qui doublonnerait avec
+  n8n —, puis `interaction_id` et `statut = fait` sur la tâche. En cas
+  d'échec, la saisie de Jay reste à l'écran.
+- **Deux types de tâches cohabitent dans la file, une tâche par appel** :
+  `rappeler` (appel manqué — workflow n8n existant, dédoublonné par numéro)
+  et `a_completer` (appel reçu — spec `infra/n8n-a-completer.md`, **pas de
+  dédoublonnage, c'est voulu**, et **date de mise en service obligatoire**
+  dans la requête sous peine de tâcher tout l'historique au premier
+  balayage).
 
 **Clients**
 - `GET /api/clients?q=` — recherche nom / email / téléphone

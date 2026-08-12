@@ -5,23 +5,32 @@
 // transforme qu'a l'affichage, jamais dans l'autre sens.
 
 import { C } from './palette.js';
+import { parsePhoneNumberFromString } from 'libphonenumber-js';
 
 /**
- * +33642187703  ->  06 42 18 77 03
+ * +33642187703  ->  06 42 18 77 03      (francais : format national)
+ * +32465219829  ->  +32 465 21 98 29    (etranger : format international
+ *                                        du pays, via libphonenumber-js)
  *
  * La base stocke en E.164 et ne stockera jamais autre chose. Le formatage
- * lisible se fait ICI, cote appli, jamais en base.
+ * lisible se fait ICI, cote appli, jamais en base — et NULLE PART AILLEURS :
+ * tous les ecrans passent par cette fonction.
  *
- * Un numero qui ne ressemble pas a du francais est rendu tel quel plutot que
- * deforme : les numeros etrangers existent, le motif pays_hors_perimetre:XX
- * de clients.telephone_motif en atteste.
+ * Le decoupage etranger vient de libphonenumber-js — le meme paquet qui
+ * normalise dans n8n — parce que chaque pays a son propre groupement de
+ * chiffres : un decoupage par paires a la francaise rendrait un numero belge
+ * illisible pour un Belge. Un numero que la librairie ne comprend pas est
+ * rendu tel quel plutot que deforme.
  */
 export function telephoneLisible(e164) {
     if (!e164) return null;
     const fr = /^\+33(\d{9})$/.exec(e164);
-    if (!fr) return e164;
-    const n = '0' + fr[1];
-    return n.replace(/(\d{2})(?=\d)/g, '$1 ').trim();
+    if (fr) {
+        const n = '0' + fr[1];
+        return n.replace(/(\d{2})(?=\d)/g, '$1 ').trim();
+    }
+    const p = parsePhoneNumberFromString(e164);
+    return p ? p.formatInternational() : e164;
 }
 
 /**
@@ -147,23 +156,26 @@ export function issueAppel(sens, issue) {
  * Nettoie le `detail` d'une tache a l'AFFICHAGE.
  *
  * `taches.detail` est fige par n8n au moment de la creation et ne se met
- * jamais a jour. Quand l'appelant etait inconnu, le detail porte une mention
- * du genre « (aucune fiche client) ». Si la fiche apparait ensuite — cas
- * courant, on appelle avant de commander — la ligne affiche le nom du client
- * ET « aucune fiche client » dans la meme phrase.
+ * jamais a jour. Il porte des mentions que la carte affiche deja ailleurs :
+ * « depuis +33608946932 » double le numero en gros juste au-dessus, et
+ * « (aucune fiche client) » double l'absence de badge commandes. Depuis le
+ * retour de demo du 11/08/2026, la ligne de detail ne garde que le fait —
+ * « Appel manque le 07/08 a 15:59 » — et rien d'autre.
  *
  * ON NE CORRIGE PAS LA BASE : ce detail est une trace historique, vraie au
- * moment ou elle a ete ecrite. On retire seulement la mention a l'affichage,
- * et uniquement quand une fiche existe reellement.
+ * moment ou elle a ete ecrite. On retire seulement les mentions a
+ * l'affichage. Un detail tape a la main par Jay n'est touche que s'il
+ * contient exactement ces motifs-la.
  *
  * Le rattachement de fond — poser `client_id` sur les taches orphelines dont
  * la fiche est apparue depuis — est un point ouvert, voir
  * infra/points-ouverts.md, section 2.
  */
-export function detailTache(detail, aUneFiche) {
+export function detailTache(detail) {
     if (!detail) return null;
-    if (!aUneFiche) return detail;
     const nettoye = detail
+        // « ... depuis +33608946932 » : le numero est deja en gros au-dessus.
+        .replace(/\s*depuis\s+\+\d{6,15}/giu, '')
         // Entre parentheses : « ... (aucune fiche client) ».
         .replace(/\s*\([^)]*aucune?\s+fiche[^)]*\)/giu, '')
         // Apres un separateur : « ... — aucune fiche client », « ..., aucune fiche »
@@ -171,6 +183,80 @@ export function detailTache(detail, aUneFiche) {
         .replace(/\s{2,}/g, ' ')
         .trim();
     return nettoye.length > 0 ? nettoye : null;
+}
+
+/**
+ * Qualification d'un appel — retour de demo du 11/08/2026, migration 005.
+ *
+ * Les VALEURS STABLES vivent en base sur `interactions.qualif_probleme` et
+ * `qualif_issue` ; les libelles francais n'existent qu'ici, cote appli. Ces
+ * deux listes sont LA SOURCE UNIQUE : elles remplissent les menus deroulants
+ * du panneau de qualification ET traduisent l'affichage — un ecart entre les
+ * deux ferait saisir une valeur qu'aucun badge ne sait nommer.
+ *
+ * Elles doivent rester alignees avec les listes blanches du serveur
+ * (PROBLEMES_APPEL / ISSUES_APPEL dans server.js), qui refusent tout le reste.
+ */
+export const PROBLEMES_APPEL = [
+    { valeur: 'livraison', texte: 'Problème livraison' },
+    { valeur: 'produits', texte: 'Non content des produits' },
+    { valeur: 'information', texte: 'Demande information' },
+    { valeur: 'grattage', texte: 'Demande de grattage' },
+    { valeur: 'paiement', texte: 'Problème paiement' },
+    { valeur: 'satisfaction', texte: 'Enquête satisfaction' },
+    // La sortie honnete pour ce qui n'est pas un client : demarcheur, faux
+    // numero, appel sans reponse. Sans elle, ces taches seraient
+    // INCLOTURABLES — les six motifs ci-dessus presupposent tous un client,
+    // et la validation est obligatoire pour fermer. Constate en production
+    // le 12/08/2026 : la plus vieille tache de ce genre datait du 05/08.
+    // `texteBadge` : le libelle complet guide le choix dans le menu, la
+    // parenthese n'apporte rien sur un badge de tableau.
+    { valeur: 'sans_suite', texte: 'Sans suite (pas un client, faux numéro, sans réponse)', texteBadge: 'Sans suite' },
+];
+
+export const ISSUES_APPEL = [
+    { valeur: 'resolu', texte: 'Problème résolu' },
+    { valeur: 'en_cours', texte: 'Problème toujours en cours' },
+];
+
+/**
+ * Les badges affiches sur la fiche et l'onglet Telephone. Rien tant que
+ * l'appel n'est pas qualifie : les emplacements restent simplement vides.
+ *
+ * Meme regle que statutCommande : une valeur inconnue s'affiche BRUTE en ton
+ * neutre plutot que de casser l'ecran ou de disparaitre.
+ */
+export function badgesQualification(probleme, issue) {
+    const badges = [];
+    if (probleme) {
+        const connu = PROBLEMES_APPEL.find((p) => p.valeur === probleme);
+        badges.push(connu
+            ? { texte: connu.texteBadge ?? connu.texte, ton: connu.valeur === 'sans_suite' ? 'ink' : 'blue' }
+            : { texte: probleme, ton: 'ink' });
+    }
+    if (issue) {
+        badges.push({
+            resolu: { texte: 'Problème résolu', ton: 'sage' },
+            en_cours: { texte: 'Problème toujours en cours', ton: 'amber' },
+        }[issue] ?? { texte: issue, ton: 'ink' });
+    }
+    return badges;
+}
+
+/**
+ * Les deux types de taches de la file, distinguables au premier coup d'oeil :
+ * « À rappeler » vient d'un appel manque, « À compléter » d'un appel recu —
+ * tous deux ouvrent le meme panneau de qualification a la cloture.
+ *
+ * `taches.type` est du texte libre : tout autre type s'affiche brut, en ton
+ * neutre, et se coche sans panneau — la qualification ne concerne que les
+ * appels.
+ */
+export function typeTache(type) {
+    return {
+        rappeler: { texte: 'À rappeler', ton: 'red', qualifiable: true },
+        a_completer: { texte: 'À compléter', ton: 'sage', qualifiable: true },
+    }[type] ?? { texte: type, ton: 'ink', qualifiable: false };
 }
 
 /**

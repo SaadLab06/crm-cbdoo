@@ -262,6 +262,9 @@ CREATE TABLE public.interactions (
     gmail_thread_id text,
     transfere_par text,
     est_traite boolean,
+    qualif_probleme text,
+    qualif_issue text,
+    qualif_commentaire text,
     CONSTRAINT interactions_check CHECK (((client_id IS NOT NULL) OR (numero_inconnu IS NOT NULL) OR (email_expediteur IS NOT NULL))),
     CONSTRAINT interactions_type_check CHECK ((type = ANY (ARRAY['appel_entrant'::text, 'appel_sortant'::text, 'appel_manque'::text, 'sms_recu'::text, 'sms_envoye'::text, 'mail_recu'::text, 'mail_envoye'::text, 'chat'::text, 'note_vocale'::text])))
 );
@@ -448,6 +451,7 @@ CREATE TABLE public.taches (
     cree_le timestamp with time zone DEFAULT now() NOT NULL,
     fait_le timestamp with time zone,
     source_evenement_id bigint,
+    interaction_id integer,
     CONSTRAINT taches_check CHECK (((client_id IS NOT NULL) OR (numero_inconnu IS NOT NULL))),
     CONSTRAINT taches_priorite_check CHECK ((priorite = ANY (ARRAY['haute'::text, 'moyenne'::text, 'basse'::text]))),
     CONSTRAINT taches_statut_check CHECK ((statut = ANY (ARRAY['a_faire'::text, 'fait'::text])))
@@ -964,6 +968,14 @@ ALTER TABLE ONLY public.taches
 
 ALTER TABLE ONLY public.taches
     ADD CONSTRAINT taches_commande_id_fkey FOREIGN KEY (commande_id) REFERENCES public.commandes(id) ON DELETE SET NULL;
+
+
+--
+-- Name: taches taches_interaction_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.taches
+    ADD CONSTRAINT taches_interaction_id_fkey FOREIGN KEY (interaction_id) REFERENCES public.interactions(id) ON DELETE SET NULL;
 
 
 --

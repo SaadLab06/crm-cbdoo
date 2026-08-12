@@ -8,7 +8,7 @@ import { useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
 import { lireAppels } from './api.js';
 import { Badge, Carte, Th, Td, Vide } from './composants.jsx';
-import { dateHeure, duree, telephoneLisible, typeInteraction } from './format.js';
+import { dateHeure, duree, telephoneLisible, typeInteraction, badgesQualification } from './format.js';
 
 export default function HistoriqueAppels({ surOuvrirFiche, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
@@ -56,6 +56,13 @@ export default function HistoriqueAppels({ surOuvrirFiche, surErreurDonnees }) {
                                     genere. On affiche ce que l'interaction
                                     contient, et le titre le dit. */}
                                 <Th>Contenu enregistré</Th>
+                                {/* Qualification saisie par Jay — etape D du
+                                    retour de demo du 11/08/2026. La colonne
+                                    existe des maintenant et reste vide tant
+                                    que la migration n'est pas faite : le
+                                    serveur ne rend encore ni probleme ni
+                                    issue de qualification. */}
+                                <Th>Qualification</Th>
                             </tr>
                         </thead>
                         <tbody>
@@ -111,6 +118,26 @@ function LigneAppel({ appel, surOuvrirFiche }) {
                     ? <span style={styles.contenu}>{appel.contenu}</span>
                     : <span style={styles.absent}>—</span>}
             </Td>
+
+            <Td>
+                {(() => {
+                    const badges = badgesQualification(appel.probleme, appel.issue_qualification);
+                    if (badges.length === 0) return <span style={styles.absent}>—</span>;
+                    return (
+                        <>
+                            <span style={styles.qualification}>
+                                {badges.map((b, j) => <Badge key={j} ton={b.ton}>{b.texte}</Badge>)}
+                            </span>
+                            {/* Les mots de Jay, sous les badges. La colonne
+                                « Contenu enregistre » garde le texte machine
+                                de n8n : les deux ne se melangent jamais. */}
+                            {appel.commentaire && (
+                                <div style={styles.commentaire}>{appel.commentaire}</div>
+                            )}
+                        </>
+                    );
+                })()}
+            </Td>
         </tr>
     );
 }
@@ -130,4 +157,6 @@ const styles = {
     numeroSeul: { fontFamily: mono, fontSize: 13.5, fontWeight: 700, color: C.ink, marginBottom: 4 },
     absent: { color: C.soft, fontSize: 12.5 },
     contenu: { fontSize: 13, whiteSpace: 'pre-wrap' },
+    qualification: { display: 'inline-flex', gap: 6, flexWrap: 'wrap' },
+    commentaire: { fontSize: 13, whiteSpace: 'pre-wrap', marginTop: 5 },
 };

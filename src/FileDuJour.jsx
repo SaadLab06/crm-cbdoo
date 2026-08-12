@@ -47,11 +47,14 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
-import { lireFileDuJour, modifierTache } from './api.js';
+import { lireFileDuJour, modifierTache, qualifierTache } from './api.js';
 import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
 import FormulaireTache from './FormulaireTache.jsx';
 import { plusRecent } from './pouls.js';
-import { telephoneLisible, dateCourte, dateHeure, prioriteTache, detailTache } from './format.js';
+import {
+    telephoneLisible, dateHeure, detailTache, typeTache,
+    PROBLEMES_APPEL, ISSUES_APPEL,
+} from './format.js';
 
 /**
  * Ce que le serveur annonce, comparé à CE QUI EST A L'ECRAN.
@@ -121,6 +124,8 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
     const [echecBascule, setEchecBascule] = useState(null);
     const [formulaire, setFormulaire] = useState(false);
     const [actualisation, setActualisation] = useState(false);
+    // La tache dont le panneau de qualification est ouvert, ou null.
+    const [enQualification, setEnQualification] = useState(null);
 
     const charger = useCallback(async () => {
         try {
@@ -145,6 +150,38 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
     // fiche s'ouvre : revenir le remonte, donc le rafraichit. Une tache close
     // sur la fiche ne peut pas reapparaitre ici.
     useEffect(() => { charger(); }, [charger]);
+
+    /**
+     * Cocher une tache d'appel — « À rappeler », « À compléter » — N'EST PAS
+     * la clore : ca ouvre le panneau de qualification, et c'est sa validation
+     * qui clot, cote serveur, dans la meme transaction que l'ecriture de la
+     * qualification. La case reste decochee tant que rien n'est valide.
+     *
+     * Les autres types de taches — « verifier », texte libre — se cochent
+     * directement : la qualification decrit un appel, pas une course a faire.
+     * Decocher (rouvrir) est toujours direct, quel que soit le type.
+     */
+    function cocher(tache) {
+        if (typeTache(tache.type).qualifiable) {
+            setEchecBascule(null);
+            setEnQualification(tache.id);
+        } else {
+            basculer(tache, 'fait');
+        }
+    }
+
+    /** La reponse du panneau : la tache est close ET qualifiee, d'un bloc. */
+    function qualifiee(tache, maj) {
+        setEnQualification(null);
+        setDonnees((d) => {
+            const ouvertes = d.taches.filter((t) => t.id !== tache.id);
+            const faites = d.taches_faites.filter((t) => t.id !== tache.id);
+            return { ...d, taches: ouvertes, taches_faites: [{ ...tache, ...maj }, ...faites] };
+        });
+        // Meme raison que dans basculer() : le geste de Jay rebat le pouls,
+        // sinon le bandeau annonce la tache qu'il vient de fermer.
+        surBattre?.();
+    }
 
     /**
      * Coche ou decoche. On ne deplace la ligne QU'APRES confirmation du
@@ -182,11 +219,14 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
     // plus « a traiter », meme si la ligne reste affichee.
     const nombre = donnees?.taches.length;
     const nouveau = echec ? null : nouveautes(pouls, donnees);
+    // « File du jour » ne reste que pour les etats ou le nombre est inconnu :
+    // le titre ne peut pas compter ce qu'on n'a pas pu lire. Des que le compte
+    // est connu, il EST le titre — retour de demo du 11/08/2026.
     const titre = (echec || donnees === null)
         ? 'File du jour'
         : nombre === 0
-            ? 'File du jour — rien à traiter'
-            : `File du jour — ${nombre} tâche${nombre > 1 ? 's' : ''} à traiter`;
+            ? 'Rien à traiter'
+            : `${nombre} tâche${nombre > 1 ? 's' : ''} à traiter`;
 
     return (
         <div style={styles.page}>
@@ -264,8 +304,16 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
                                 key={t.id}
                                 tache={t}
                                 faite={false}
-                                surBasculer={() => basculer(t, 'fait')}
+                                surBasculer={() => cocher(t)}
                                 surOuvrir={t.client_id ? () => surOuvrirFiche(t.client_id) : null}
+                                panneau={enQualification === t.id && (
+                                    <PanneauQualification
+                                        surValidee={(maj) => qualifiee(t, maj)}
+                                        surAnnuler={() => setEnQualification(null)}
+                                        surErreurDonnees={surErreurDonnees}
+                                        tache={t}
+                                    />
+                                )}
                             />
                         ))}
 
@@ -286,6 +334,11 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
                     {donnees.tronque && (
                         <div style={styles.note}>Liste tronquée : toutes les tâches ne sont pas affichées.</div>
                     )}
+
+                    {/* L'alerte Tasker vit EN BAS, apres la liste — le haut de
+                        page ne garde que la ligne factuelle. Retour de demo du
+                        11/08/2026. */}
+                    <AlerteTasker tasker={donnees.tasker} />
                 </>
             )}
         </div>
@@ -293,46 +346,82 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
 }
 
 /**
- * Preuve de vie du canal Tasker.
+ * Preuve de vie du canal Tasker — SCINDEE EN DEUX depuis le retour de demo du
+ * 11/08/2026 : le FAIT en haut de page, l'ALERTE en bas, apres la liste.
  *
- * Affiche en permanence — pas seulement en cas de panne. Une file vide sans
- * cette ligne ne prouve rien ; avec elle, « dernier appel reçu il y a 12
- * minutes » dit que la chaine fonctionne.
+ * En haut, une seule ligne factuelle : « Dernier appel reçu le ... ». C'est la
+ * preuve de vie, affichee en permanence — une file vide sans cette ligne ne
+ * prouve rien.
  *
- * L'alerte, elle, ne se declenche que pendant les heures ouvrees. La nuit, le
- * silence est normal : alerter en permanence apprendrait a ignorer l'alerte,
- * et elle ne servirait plus le jour ou elle compte.
+ * Tout ce qui commente — le silence anormal, les heures d'ouverture — descend
+ * sous la liste : Jay ouvre cet ecran pour savoir qui rappeler, pas pour lire
+ * l'etat de la tuyauterie. L'alerte reste sur la page, elle ne passe plus
+ * AVANT les taches.
+ *
+ * L'alerte de silence ne se declenche que pendant les heures ouvrees (calcul
+ * cote serveur). La nuit, le silence est normal : alerter en permanence
+ * apprendrait a ignorer l'alerte, et elle ne servirait plus le jour ou elle
+ * compte.
  */
 function EtatTasker({ tasker }) {
     const quand = tasker?.dernier_evenement;
-
-    if (tasker?.silence_anormal) {
-        return (
-            <Carte style={styles.panne}>
-                <strong>Le téléphone ne transmet plus rien depuis plus de deux heures.</strong>
-                <div style={styles.panneDetail}>
-                    {quand
-                        ? <>Dernier événement reçu le {dateHeure(quand)}. Les appels manqués
-                           n’arrivent probablement plus : cette liste peut être incomplète.</>
-                        : <>Aucun événement n’a jamais été reçu. Cette liste ne peut pas être fiable.</>}
-                </div>
-            </Carte>
-        );
-    }
-
     return (
         <div style={styles.viePaisible}>
             {quand
                 ? <>Dernier appel reçu le {dateHeure(quand)}.</>
                 : <>Aucun appel reçu à ce jour.</>}
-            {!tasker?.fenetre_ouverte && <> Hors des heures d’ouverture.</>}
         </div>
     );
 }
 
-function LigneTache({ tache, faite, surBasculer, surOuvrir }) {
-    const priorite = prioriteTache(tache.priorite);
+/** Le versant alerte, rendu APRES la liste des taches. */
+function AlerteTasker({ tasker }) {
+    const quand = tasker?.dernier_evenement;
+
+    if (tasker?.silence_anormal) {
+        return (
+            <Carte style={styles.panneBas}>
+                <strong>Le téléphone ne transmet plus rien depuis plus de deux heures.</strong>
+                <div style={styles.panneDetail}>
+                    {quand
+                        ? <>Dernier événement reçu le {dateHeure(quand)}. Les appels manqués
+                           n’arrivent probablement plus : la liste ci-dessus peut être incomplète.</>
+                        : <>Aucun événement n’a jamais été reçu. La liste ci-dessus ne peut pas être fiable.</>}
+                </div>
+            </Carte>
+        );
+    }
+
+    if (!tasker?.fenetre_ouverte) {
+        return <div style={styles.horsHeures}>Hors des heures d’ouverture.</div>;
+    }
+
+    return null;
+}
+
+/**
+ * Le badge de la carte dit le NOMBRE DE COMMANDES de la fiche rattachee —
+ * c'est ce qui situe l'appelant avant de composer : un habitue, un premier
+ * achat, ou quelqu'un qui n'a encore rien commande (panier abandonne).
+ *
+ * SANS FICHE RATTACHEE : AUCUN BADGE, et c'est une decision, pas un oubli
+ * (retour de demo du 11/08/2026). Ni « Nouveau client » — faux, on n'en sait
+ * rien —, ni « Inconnu » ou « Aucune fiche client » — redondant avec la carte
+ * elle-meme, qui n'affiche que le numero et la ligne de detail. Ne pas
+ * remettre de badge de repli.
+ */
+function BadgeCommandes({ tache }) {
+    if (!tache.client_id || tache.nb_commandes === null || tache.nb_commandes === undefined) {
+        return null;
+    }
+    if (tache.nb_commandes === 0) return <Badge ton="blue">Nouveau client</Badge>;
+    if (tache.nb_commandes === 1) return <Badge ton="blue">1re commande</Badge>;
+    return <Badge ton="sage">{tache.nb_commandes} commandes</Badge>;
+}
+
+function LigneTache({ tache, faite, surBasculer, surOuvrir, panneau }) {
     const tel = telephoneLisible(tache.numero);
+    const etiquette = typeTache(tache.type);
     const cliquable = surOuvrir !== null;
 
     return (
@@ -366,13 +455,19 @@ function LigneTache({ tache, faite, surBasculer, surOuvrir }) {
                 aria-label={faite ? 'Rouvrir la tâche' : 'Marquer la tâche comme faite'}
             />
             <div style={{ flex: 1, minWidth: 0 }}>
+            {/* PAS DE BADGE DE PRIORITE : la priorite continue de trier la
+                file cote serveur, elle ne s'affiche plus. Retour de demo du
+                11/08/2026. Le badge de TYPE, lui, est requis : « À rappeler »
+                et « À compléter » cohabitent et doivent se distinguer au
+                premier coup d'oeil (etape D). */}
             <div style={styles.ligneHaut}>
                 {tache.client_nom && (
                     <span style={{ ...styles.nom, ...(faite ? styles.barre : null) }}>
                         {tache.client_nom}
                     </span>
                 )}
-                {!faite && <Badge ton={priorite.ton}>{priorite.texte}</Badge>}
+                {!faite && <Badge ton={etiquette.ton}>{etiquette.texte}</Badge>}
+                {!faite && <BadgeCommandes tache={tache} />}
 
                 {/* A PARTIR DE 2 SEULEMENT. « 1 appel manqué » est le cas
                     normal : l'afficher partout noierait l'exception. Au-dela,
@@ -382,8 +477,6 @@ function LigneTache({ tache, faite, surBasculer, surOuvrir }) {
                 {!faite && tache.nb_appels_manques >= 2 && (
                     <Badge ton="red">{tache.nb_appels_manques} appels manqués</Badge>
                 )}
-
-                {!cliquable && <Badge ton="amber">Aucune fiche client</Badge>}
             </div>
 
             {/* LE NUMERO EST L'ELEMENT DOMINANT DE LA LIGNE, forme reprise du
@@ -395,17 +488,19 @@ function LigneTache({ tache, faite, surBasculer, surOuvrir }) {
                 <span aria-hidden="true">📞</span> {tel ?? 'numéro inconnu'}
             </div>
 
-            {/* Les separateurs sont poses ENTRE les morceaux presents, jamais
-                devant chacun : ecrire « · {x} » sur chaque element fait
-                apparaitre une puce orpheline en tete de ligne des que le
-                premier morceau est absent. */}
+            {/* LA LIGNE DE DETAIL NE DIT QUE LE FAIT — « Appel manqué le
+                07/08 à 15:59 » — et rien d'autre. Ville, numero repete,
+                « depuis le ... » : tout ce que la carte disait deja ailleurs
+                a ete retire au retour de demo du 11/08/2026. Seule exception,
+                les taches faites gardent leur heure de cloture : c'est
+                l'information qui permet de rouvrir la bonne ligne apres un
+                clic sur la mauvaise. */}
             <div style={styles.ligneBas}>
                 {[
-                    tache.client_ville,
-                    detailTache(tache.detail, Boolean(tache.client_id)),
+                    detailTache(tache.detail),
                     faite && tache.fait_le
                         ? `fait à ${dateHeure(tache.fait_le).slice(-5)}`
-                        : `depuis le ${dateCourte(tache.cree_le)}`,
+                        : null,
                 ]
                     .filter(Boolean)
                     .map((morceau, i) => (
@@ -413,18 +508,134 @@ function LigneTache({ tache, faite, surBasculer, surOuvrir }) {
                     ))}
             </div>
 
-            {/* Meme traitement que la commande orpheline de la recherche :
-                la ligne existe, on montre ce que la base sait plutot que rien,
-                et on dit pourquoi rien ne s'ouvre au clic. */}
-            {!cliquable && !faite && (
-                <div style={styles.noteOrpheline}>
-                    Ce numéro n’est rattaché à aucune fiche. Les informations
-                    ci-dessus sont tout ce que la base contient à son sujet.
+            {/* Le panneau de qualification, rendu DANS la carte de la tache
+                qu'il concerne. stopPropagation : la carte est cliquable et
+                ouvrirait la fiche a chaque clic dans un menu deroulant. */}
+            {panneau && (
+                <div
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => e.stopPropagation()}
+                >
+                    {panneau}
                 </div>
             )}
             </div>
           </div>
         </Carte>
+    );
+}
+
+/**
+ * « Je suis en train d'appeler le client » — le panneau de l'etape D.
+ *
+ * Probleme et issue OBLIGATOIRES, commentaire facultatif. Tant que Valider
+ * n'a pas abouti, la tache reste ouverte : fermer le panneau, recharger la
+ * page, tout laisse la file intacte. C'est le serveur qui clot la tache et
+ * ecrit la qualification en une transaction — POST /api/taches/:id/qualifier.
+ *
+ * EN CAS D'ECHEC, LA SAISIE NE DISPARAIT JAMAIS : le panneau reste ouvert,
+ * choix et commentaire en place, avec un bouton « Réessayer ». Meme regle que
+ * la note apres appel.
+ */
+function PanneauQualification({ tache, surValidee, surAnnuler, surErreurDonnees }) {
+    const [probleme, setProbleme] = useState('');
+    const [issue, setIssue] = useState('');
+    const [commentaire, setCommentaire] = useState('');
+    const [enCours, setEnCours] = useState(false);
+    const [erreur, setErreur] = useState(null);
+
+    const pret = probleme !== '' && issue !== '';
+
+    async function valider(evenement) {
+        evenement.preventDefault();
+        if (!pret || enCours) return;
+        setEnCours(true);
+        setErreur(null);
+        try {
+            const { tache: maj } = await qualifierTache(tache.id, { probleme, issue, commentaire });
+            surValidee(maj);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setErreur(err.message === 'tache deja close'
+                ? 'Cette tâche a déjà été close — actualisez la liste.'
+                : 'La qualification n’a pas pu être enregistrée. Votre saisie est conservée.');
+        } finally {
+            setEnCours(false);
+        }
+    }
+
+    return (
+        <form onSubmit={valider} style={styles.panneau}>
+            <div style={styles.panneauTitre}>Je suis en train d’appeler le client</div>
+
+            <div style={styles.panneauRangee}>
+                <label style={styles.panneauChamp}>
+                    <span style={styles.panneauEtiquette}>Problème rencontré</span>
+                    <select
+                        value={probleme}
+                        onChange={(e) => setProbleme(e.target.value)}
+                        style={styles.panneauSaisie}
+                        disabled={enCours}
+                    >
+                        <option value="">— choisir —</option>
+                        {PROBLEMES_APPEL.map((p) => (
+                            <option key={p.valeur} value={p.valeur}>{p.texte}</option>
+                        ))}
+                    </select>
+                </label>
+
+                <label style={styles.panneauChamp}>
+                    <span style={styles.panneauEtiquette}>Issue</span>
+                    <select
+                        value={issue}
+                        onChange={(e) => setIssue(e.target.value)}
+                        style={styles.panneauSaisie}
+                        disabled={enCours}
+                    >
+                        <option value="">— choisir —</option>
+                        {ISSUES_APPEL.map((i) => (
+                            <option key={i.valeur} value={i.valeur}>{i.texte}</option>
+                        ))}
+                    </select>
+                </label>
+            </div>
+
+            <label style={styles.panneauChamp}>
+                <span style={styles.panneauEtiquette}>Commentaire (facultatif)</span>
+                <textarea
+                    value={commentaire}
+                    onChange={(e) => setCommentaire(e.target.value)}
+                    rows={2}
+                    style={{ ...styles.panneauSaisie, resize: 'vertical' }}
+                    disabled={enCours}
+                />
+            </label>
+
+            {erreur && <div style={styles.panneauErreur}>{erreur}</div>}
+
+            <div style={styles.panneauActions}>
+                <button
+                    type="submit"
+                    disabled={enCours || !pret}
+                    style={{
+                        ...styles.panneauBouton,
+                        ...(enCours || !pret ? styles.panneauBoutonInactif : null),
+                    }}
+                >
+                    {enCours ? 'Enregistrement…' : erreur ? 'Réessayer' : 'Valider'}
+                </button>
+                <BoutonSecondaire onClick={surAnnuler} disabled={enCours}>
+                    Annuler
+                </BoutonSecondaire>
+                {/* Un bouton desactive doit dire pourquoi — meme regle que le
+                    formulaire de tache. */}
+                {!pret && !enCours && (
+                    <span style={styles.panneauRaison}>
+                        Choisissez le problème et l’issue.
+                    </span>
+                )}
+            </div>
+        </form>
     );
 }
 
@@ -445,8 +656,9 @@ const styles = {
         border: 'none', borderRadius: 8,
         padding: '7px 14px', cursor: 'pointer', whiteSpace: 'nowrap',
     },
-    panne: { padding: '14px 16px', marginBottom: 14, background: C.redBg, borderColor: '#EBC7C1', color: C.red, fontSize: 14 },
+    panneBas: { padding: '14px 16px', marginTop: 18, background: C.redBg, borderColor: '#EBC7C1', color: C.red, fontSize: 14 },
     panneDetail: { marginTop: 5, fontSize: 13.5 },
+    horsHeures: { fontSize: 13, color: C.soft, margin: '18px 2px 0' },
     viePaisible: { fontSize: 13, color: C.soft, margin: '0 2px 14px' },
     ligne: { padding: '14px 16px', marginBottom: 10 },
     ligneFaite: { opacity: 0.55, borderColor: C.line },
@@ -458,14 +670,42 @@ const styles = {
         color: C.soft, fontWeight: 700, margin: '22px 2px 10px',
     },
     cliquable: { cursor: 'pointer' },
-    orpheline: { borderColor: '#E8D3AE' },
+    // Une carte sans fiche n'a plus AUCUN marqueur visuel — ni badge, ni
+    // phrase, ni bordure ambre : elle n'est simplement pas cliquable.
+    // Decision du retour de demo du 11/08/2026.
+    orpheline: {},
     ligneHaut: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' },
     nom: { fontWeight: 700, fontSize: 16, color: C.ink },
+    // 22 px : LE NUMERO DOMINE LA CARTE. C'est ce que Jay compose, les yeux
+    // sur son telephone — monte d'un cran au retour de demo du 11/08/2026.
     telephone: {
-        font: `700 19px ${mono}`, letterSpacing: '0.02em',
+        font: `700 22px ${mono}`, letterSpacing: '0.02em',
         color: C.ink, marginTop: 8,
     },
     ligneBas: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6, fontSize: 13.5, color: C.soft },
-    noteOrpheline: { marginTop: 10, fontSize: 12.5, color: C.amber },
     note: { marginTop: 12, fontSize: 13, color: C.soft },
+
+    // Le panneau de qualification, dans la carte de la tache. Fond et bordure
+    // sauge comme le formulaire de tache : c'est une saisie, pas une alerte.
+    panneau: {
+        marginTop: 14, padding: '14px 16px', cursor: 'default',
+        background: '#FBFCFA', border: `1px solid ${C.sageLine}`, borderRadius: 10,
+    },
+    panneauTitre: { font: `700 15px ${font}`, color: C.ink, marginBottom: 12 },
+    panneauRangee: { display: 'flex', gap: 12, flexWrap: 'wrap' },
+    panneauChamp: { display: 'flex', flexDirection: 'column', flex: 1, minWidth: 200, marginBottom: 12 },
+    panneauEtiquette: { fontSize: 12, color: C.soft, marginBottom: 5 },
+    panneauSaisie: {
+        font: `14px ${font}`, color: C.ink, padding: '9px 11px',
+        border: `1px solid ${C.sageLine}`, borderRadius: 8,
+        background: C.card, outlineColor: C.forest, width: '100%',
+    },
+    panneauErreur: { color: C.red, fontSize: 13.5, marginBottom: 10 },
+    panneauActions: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' },
+    panneauBouton: {
+        font: `600 14px ${font}`, color: '#FFFFFF', background: C.forest,
+        border: 'none', borderRadius: 8, padding: '9px 16px', cursor: 'pointer',
+    },
+    panneauBoutonInactif: { background: C.sageLine, color: C.soft, cursor: 'default' },
+    panneauRaison: { fontSize: 13, color: C.amber },
 };

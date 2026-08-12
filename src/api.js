@@ -225,3 +225,14 @@ export const lireSms = (id) => appelerApi(`/api/clients/${id}/sms`);
 /** statut vaut 'fait' ou 'a_faire' — les deux sens sont autorises. */
 export const modifierTache = (id, statut) =>
     appelerApi(`/api/taches/${id}`, { methode: 'PATCH', corps: { statut } });
+
+/**
+ * Le panneau « Je suis en train d'appeler le client ». C'est CETTE route qui
+ * clot la tache : cocher la case n'appelle jamais modifierTache() pour une
+ * tache qualifiable — la cloture et la qualification sont une seule ecriture,
+ * transactionnelle cote serveur.
+ */
+export const qualifierTache = (id, { probleme, issue, commentaire }) =>
+    appelerApi(`/api/taches/${id}/qualifier`, {
+        methode: 'POST', corps: { probleme, issue, commentaire },
+    });

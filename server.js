@@ -898,7 +898,8 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
         // =============================================================
         const interactions = await pool.query(
             `SELECT id, type, date_interaction, duree_sec, contenu,
-                    envoye_auto, source_evenement_id
+                    envoye_auto, source_evenement_id,
+                    qualif_probleme, qualif_issue, qualif_commentaire
                FROM interactions
               WHERE client_id = $1
               ORDER BY date_interaction DESC
@@ -1002,6 +1003,12 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
                 duree_sec: i.duree_sec,
                 contenu: i.contenu,
                 envoye_auto: i.envoye_auto,
+                // La qualification saisie a la cloture de tache (migration
+                // 005). Les noms sont ceux que le front attend ; `issue` est
+                // deja pris par les appels de la vue, d'ou le suffixe.
+                probleme: i.qualif_probleme,
+                issue_qualification: i.qualif_issue,
+                commentaire: i.qualif_commentaire,
                 cle: `i-${i.id}`,
             })),
             ...appels.rows
@@ -1087,6 +1094,7 @@ app.get('/api/appels', exigerSession, async (req, res) => {
         const interactions = await pool.query(
             `SELECT i.id, i.type, i.date_interaction, i.duree_sec, i.contenu,
                     i.source_evenement_id, i.client_id, i.numero_inconnu,
+                    i.qualif_probleme, i.qualif_issue, i.qualif_commentaire,
                     c.nom AS client_nom,
                     COALESCE(c.telephone, i.numero_inconnu) AS numero
                FROM interactions i
@@ -1123,6 +1131,9 @@ app.get('/api/appels', exigerSession, async (req, res) => {
                 numero: i.numero,
                 client_id: i.client_id,
                 client_nom: i.client_nom,
+                probleme: i.qualif_probleme,
+                issue_qualification: i.qualif_issue,
+                commentaire: i.qualif_commentaire,
             })),
             ...appels.rows
                 .filter((a) => !dejaVus.has(String(a.premier_evenement_id)))
@@ -1138,6 +1149,11 @@ app.get('/api/appels', exigerSession, async (req, res) => {
                     numero: a.numero,
                     client_id: a.client_id,
                     client_nom: a.client_nom,
+                    // La vue lit les evenements bruts : une qualification n'y
+                    // existe pas encore — elle arrive avec l'interaction n8n.
+                    probleme: null,
+                    issue_qualification: null,
+                    commentaire: null,
                 })),
         ].sort((x, y) => new Date(y.date) - new Date(x.date));
 
@@ -2049,6 +2065,10 @@ app.get('/api/file-du-jour', exigerSession, async (req, res) => {
         // tache, pas depuis toujours. Sinon un client qui appelle souvent
         // trainerait un compteur historique qui ne dirait plus rien de sa
         // journee.
+        // nb_commandes alimente le badge de la carte : « Nouveau client » (0),
+        // « 1re commande » (1), « N commandes ». NULL quand la tache n'a pas
+        // de fiche — le front n'affiche alors AUCUN badge, par decision du
+        // retour de demo du 11/08/2026, pas par oubli.
         const taches = await pool.query(
             `SELECT t.id, t.type, t.detail, t.priorite, t.cree_le, t.commande_id,
                     t.client_id, t.numero_inconnu,
@@ -2058,7 +2078,12 @@ app.get('/api/file-du-jour', exigerSession, async (req, res) => {
                        FROM vue_appels_tasker a
                       WHERE a.issue = 'manque'
                         AND a.numero = COALESCE(c.telephone, t.numero_inconnu)
-                        AND a.t_debut >= t.cree_le) AS nb_appels_manques
+                        AND a.t_debut >= t.cree_le) AS nb_appels_manques,
+                    CASE WHEN t.client_id IS NULL THEN NULL
+                         ELSE (SELECT count(*)::int
+                                 FROM commandes cmd
+                                WHERE cmd.client_id = t.client_id)
+                    END AS nb_commandes
                FROM taches t
                LEFT JOIN clients c ON c.id = t.client_id
               WHERE t.statut = 'a_faire'
@@ -2193,8 +2218,10 @@ const LONGUEUR_TYPE_MAX = 60;
  * AUCUNE NORMALISATION E.164 N'EXISTAIT DANS CETTE APPLI avant celle-ci.
  * `suffixeTelephone()` fait l'operation INVERSE et destructrice : elle reduit
  * une saisie a un suffixe pour chercher. Ne pas la reutiliser ici.
- * libphonenumber-js, qui fait ce travail dans n8n, n'est pas une dependance
- * de l'appli — l'ajouter serait une decision a part entiere.
+ * libphonenumber-js, qui fait ce travail dans n8n, est depuis le 11/08/2026
+ * une devDependency du FRONT — empaquetee par Vite pour l'AFFICHAGE des
+ * numeros etrangers (format.js), jamais chargee par ce processus Node.
+ * L'utiliser ici pour NORMALISER resterait une decision a part entiere.
  *
  * CETTE FONCTION REFUSE PLUTOT QUE DE DEVINER. Chaque branche est exacte ;
  * tout ce qui n'y entre pas rend `null` et l'appel echoue avec un message.
@@ -2802,6 +2829,157 @@ app.patch('/api/taches/:id', exigerSession, express.json({ limit: '4kb' }), asyn
     } catch (err) {
         console.error('[tache] mise a jour impossible :', err.message);
         res.status(503).json({ erreur: 'enregistrement impossible' });
+    }
+});
+
+
+// ---------------------------------------------------------------------
+// 4 quater. QUALIFICATION DES APPELS — retour de demo du 11/08/2026.
+// ---------------------------------------------------------------------
+
+// LISTES BLANCHES, PAS DE CHECK EN BASE — meme decision que retours.statut,
+// reconduite par la migration 005. Les valeurs sont STABLES en base ; les
+// libelles francais n'existent que cote appli, dans src/format.js. Les deux
+// listes doivent rester alignees avec celles de format.js.
+// `sans_suite` est la sortie pour ce qui n'est pas un client — demarcheur,
+// faux numero, sans reponse. Sans elle, ces taches seraient incloturables :
+// le panneau est obligatoire et les six autres motifs presupposent un client.
+const PROBLEMES_APPEL = ['livraison', 'produits', 'information', 'grattage', 'paiement', 'satisfaction', 'sans_suite'];
+const ISSUES_APPEL = ['resolu', 'en_cours'];
+
+/**
+ * POST /api/taches/:id/qualifier — le panneau « Je suis en train d'appeler
+ * le client ». Probleme et issue obligatoires, commentaire facultatif.
+ *
+ * LA QUALIFICATION APPARTIENT A L'APPEL, PAS A LA TACHE. Elle s'ecrit sur
+ * `interactions` — c'est ce que la fiche et l'onglet Telephone affichent —
+ * et la tache ne fait que POINTER la ligne qualifiee via `interaction_id`.
+ *
+ * OU ELLE S'ECRIT, deux cas valides le 12/08/2026 :
+ *   - la tache vient d'un appel (`source_evenement_id` renseigne) et n8n a
+ *     deja cree l'interaction : la qualification se pose SUR CETTE LIGNE.
+ *     C'est elle que l'onglet Telephone affiche — creer une ligne d'appel
+ *     sortant a la place ferait doublon avec celle que n8n peut creer.
+ *   - pas d'interaction a qualifier (tache manuelle, ou n8n pas encore
+ *     passe — il peut avoir jusqu'a 2 minutes de retard) : on CREE une ligne
+ *     `note_vocale` autonome qui porte la qualification. Le precedent exact
+ *     de la note apres appel : aucune course avec n8n, et ca marche pour un
+ *     appel qui n'est jamais remonte.
+ *
+ * `contenu` N'EST JAMAIS MODIFIE. Il porte le texte machine de n8n
+ * (« Appel manque. Sonnerie 18 s. ») que la colonne « Contenu enregistre »
+ * affiche. Le commentaire de Jay vit dans `qualif_commentaire`, toujours.
+ *
+ * UNE TRANSACTION — la premiere de l'appli, et elle est necessaire : la
+ * tache ne doit pas pouvoir se clore sans sa qualification, ni l'inverse.
+ * Deux ecritures separees pourraient laisser, sur une coupure, une tache
+ * close muette ou une qualification orpheline — et la regle « la saisie de
+ * Jay ne disparait jamais » vaut aussi pour ces trois champs.
+ *
+ * COCHER NE CLOT RIEN TOUT SEUL : c'est cette route qui passe la tache a
+ * `fait`, jamais un PATCH depuis le panneau. Tant qu'elle n'a pas repondu,
+ * la tache reste ouverte.
+ */
+app.post('/api/taches/:id/qualifier', exigerSession, express.json({ limit: '32kb' }), async (req, res) => {
+    const id = identifiant(req.params.id);
+    if (id === null) return res.status(400).json({ erreur: 'identifiant invalide' });
+
+    const { probleme, issue } = req.body ?? {};
+    if (!PROBLEMES_APPEL.includes(probleme)) {
+        return res.status(400).json({ erreur: 'probleme invalide' });
+    }
+    if (!ISSUES_APPEL.includes(issue)) {
+        return res.status(400).json({ erreur: 'issue invalide' });
+    }
+
+    // Facultatif, jamais dans `contenu`. NULL plutot que chaine vide : une
+    // colonne « rien a dire » doit se lire comme un NULL, pas comme un texte.
+    const brut = req.body?.commentaire;
+    if (brut !== undefined && brut !== null && typeof brut !== 'string') {
+        return res.status(400).json({ erreur: 'commentaire invalide' });
+    }
+    const commentaire = (brut ?? '').trim().slice(0, LONGUEUR_NOTE_MAX) || null;
+
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+
+        // FOR UPDATE : deux validations simultanees du meme panneau — double
+        // clic, deux onglets — se serialisent ici au lieu d'ecrire deux fois.
+        const taches = await client.query(
+            `SELECT id, client_id, numero_inconnu, source_evenement_id, statut
+               FROM taches WHERE id = $1 FOR UPDATE`,
+            [id]
+        );
+        if (taches.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ erreur: 'tache introuvable' });
+        }
+        const tache = taches.rows[0];
+        if (tache.statut !== 'a_faire') {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ erreur: 'tache deja close' });
+        }
+
+        // L'interaction de l'appel d'origine, si n8n l'a creee. Un meme
+        // evenement peut avoir produit PLUSIEURS interactions — c'est la cle
+        // de uq_interactions_source, (source_evenement_id, COALESCE(client_id,
+        // 0)) — on prefere celle qui porte le meme client que la tache.
+        let interactionId = null;
+        if (tache.source_evenement_id !== null) {
+            const existantes = await client.query(
+                `SELECT id FROM interactions
+                  WHERE source_evenement_id = $1
+                  ORDER BY (client_id IS NOT DISTINCT FROM $2::int) DESC, id
+                  LIMIT 1
+                    FOR UPDATE`,
+                [tache.source_evenement_id, tache.client_id]
+            );
+            if (existantes.rows.length > 0) interactionId = existantes.rows[0].id;
+        }
+
+        if (interactionId !== null) {
+            await client.query(
+                `UPDATE interactions
+                    SET qualif_probleme = $2, qualif_issue = $3, qualif_commentaire = $4
+                  WHERE id = $1`,
+                [interactionId, probleme, issue, commentaire]
+            );
+        } else {
+            // interactions_check exige client_id OU numero_inconnu OU
+            // email_expediteur ; taches_check garantit un des deux premiers.
+            // date_interaction prend son defaut now() : l'appel, c'est
+            // maintenant — Jay remplit ce panneau le combine en main.
+            const creee = await client.query(
+                `INSERT INTO interactions
+                     (client_id, numero_inconnu, type,
+                      qualif_probleme, qualif_issue, qualif_commentaire)
+                 VALUES ($1, $2, 'note_vocale', $3, $4, $5)
+                 RETURNING id`,
+                [tache.client_id, tache.numero_inconnu, probleme, issue, commentaire]
+            );
+            interactionId = creee.rows[0].id;
+        }
+
+        const maj = await client.query(
+            `UPDATE taches
+                SET statut = 'fait', fait_le = now(), interaction_id = $2
+              WHERE id = $1
+          RETURNING id, type, detail, priorite, statut, cree_le, fait_le,
+                    commande_id, interaction_id`,
+            [id, interactionId]
+        );
+
+        await client.query('COMMIT');
+        res.json({ tache: maj.rows[0] });
+    } catch (err) {
+        // Un ROLLBACK qui echoue n'a rien a ajouter : la connexion part en
+        // release et PostgreSQL annule la transaction restee ouverte.
+        try { await client.query('ROLLBACK'); } catch { /* deja perdu */ }
+        console.error('[tache] qualification impossible :', err.message);
+        res.status(503).json({ erreur: 'enregistrement impossible' });
+    } finally {
+        client.release();
     }
 });
 
