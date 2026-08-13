@@ -2163,6 +2163,68 @@ app.get('/api/file-du-jour', exigerSession, async (req, res) => {
     }
 });
 
+/**
+ * GET /api/taches/faites?date=AAAA-MM-JJ — l'historique des taches closes.
+ *
+ * L'archive de la file, un jour a la fois. « Fait aujourd'hui » reste le
+ * raccourci du jour dans /api/file-du-jour — cette route sert a remonter
+ * plus loin, elle ne le remplace pas. Elle est SEPAREE plutot qu'un
+ * parametre de date sur la file : l'ecran d'accueil et la consultation
+ * d'archive sont deux intentions, et changer de jour ne doit pas recharger
+ * toute la file.
+ *
+ * La « journee » est bornee minuit-minuit HEURE DE PARIS, comme le bloc
+ * « fait aujourd'hui » : $1::date::timestamp est un minuit sans fuseau, que
+ * AT TIME ZONE 'Europe/Paris' convertit en l'instant exact de ce minuit-la
+ * a Paris.
+ *
+ * La qualification vient de la jointure sur taches.interaction_id
+ * (migration 005). Deux absences NORMALES, a afficher sans bruit : une
+ * tache close avant le deploiement de la qualification n'a pas
+ * d'interaction_id — elle rend ses champs qualif_* a NULL — et une tache
+ * close puis rouverte puis reclose n'apparait qu'a la date de sa DERNIERE
+ * cloture, fait_le etant ecrase a chaque passage.
+ */
+app.get('/api/taches/faites', exigerSession, async (req, res) => {
+    const date = req.query.date;
+    // Format strict, puis validite reelle : '2026-02-31' passe la forme mais
+    // pas le calendrier. On refuse ici — laisser PostgreSQL lever une erreur
+    // de cast transformerait une saisie invalide en fausse panne 503.
+    if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        return res.status(400).json({ erreur: 'date invalide' });
+    }
+    const controle = new Date(`${date}T00:00:00Z`);
+    if (Number.isNaN(controle.getTime()) || controle.toISOString().slice(0, 10) !== date) {
+        return res.status(400).json({ erreur: 'date invalide' });
+    }
+
+    try {
+        const faites = await pool.query(
+            `SELECT t.id, t.type, t.detail, t.priorite, t.cree_le, t.fait_le,
+                    t.client_id, t.numero_inconnu, t.commande_id,
+                    c.nom AS client_nom,
+                    COALESCE(c.telephone, t.numero_inconnu) AS numero,
+                    i.qualif_probleme, i.qualif_issue, i.qualif_commentaire
+               FROM taches t
+               LEFT JOIN clients c ON c.id = t.client_id
+               LEFT JOIN interactions i ON i.id = t.interaction_id
+              WHERE t.statut = 'fait'
+                AND t.fait_le >= $1::date::timestamp AT TIME ZONE 'Europe/Paris'
+                AND t.fait_le <  ($1::date + 1)::timestamp AT TIME ZONE 'Europe/Paris'
+              ORDER BY t.fait_le DESC
+              LIMIT $2`,
+            [date, LIMITE_FILE]
+        );
+        res.json({
+            taches: faites.rows,
+            tronque: faites.rows.length >= LIMITE_FILE,
+        });
+    } catch (err) {
+        console.error('[taches] historique impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
 
 // ---------------------------------------------------------------------
 // 4 ter. ECRITURE LEGERE — ETAPE 2.
@@ -2844,7 +2906,7 @@ app.patch('/api/taches/:id', exigerSession, express.json({ limit: '4kb' }), asyn
 // `sans_suite` est la sortie pour ce qui n'est pas un client — demarcheur,
 // faux numero, sans reponse. Sans elle, ces taches seraient incloturables :
 // le panneau est obligatoire et les six autres motifs presupposent un client.
-const PROBLEMES_APPEL = ['livraison', 'produits', 'information', 'grattage', 'paiement', 'satisfaction', 'sans_suite'];
+const PROBLEMES_APPEL = ['livraison', 'produits', 'information', 'grattage', 'paiement', 'satisfaction', 'autre', 'sans_suite'];
 const ISSUES_APPEL = ['resolu', 'en_cours'];
 
 /**

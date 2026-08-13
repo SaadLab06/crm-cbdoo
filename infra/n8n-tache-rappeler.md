@@ -1,374 +1,273 @@
-# Specification — dedoublonnage de la tache « rappeler »
+# Pas-a-pas — corriger le dedoublonnage de la tache « rappeler » dans n8n
 
-**Prerequis de l'etape 2, pas une suite.** Livrer la cloture de tache sans ce
-correctif livrerait une fonctionnalite qui frustre des le premier usage : Jay
-rappelle une fois, marque la tache faite, et six autres restent ouvertes pour
-le meme appelant.
+**Version 2, du 13/08/2026.** La version 1 de ce document specifiait une
+insertion PAR APPEL, en parametres `$1`-`$5`. **La production n'a jamais ete
+ecrite comme ca** : le noeud « Creer les taches Rappeler » balaie
+`vue_appels_rattaches` en UNE instruction ensembliste. Ce document decrit
+desormais ce qui tourne reellement, les quatre trous constates les
+12-13/08/2026, et la correction. Le raisonnement de fond (dedoublonner par
+numero, garder l'`ON CONFLICT`, ne jamais toucher aux interactions) reste
+valable et est conserve en annexe.
 
-**Modification a faire dans n8n, par l'humain.** Claude ne touche pas aux
-workflows de production. Ce document dit QUOI faire, pas comment cliquer.
-
----
-
-## 1. Le principe : une seule instruction, pas un controle suivi d'une insertion
-
-La tentation est d'ajouter un noeud « verifier si une tache existe » puis un
-noeud « creer si non ». **Ne pas faire ca.** Deux appels manques arrivant a
-quelques secondes d'intervalle — un appelant qui insiste, exactement le cas
-qu'on veut traiter — peuvent tous deux passer le controle avant que l'un des
-deux n'ait insere. On obtiendrait deux taches malgre le correctif, de facon
-intermittente donc difficile a reproduire.
-
-**Le controle et l'insertion doivent etre la MEME instruction SQL.** Un
-`INSERT ... SELECT ... WHERE NOT EXISTS` est evalue en une passe : la course
-n'existe pas. C'est aussi un noeud de moins.
+Ce document est un mode d'emploi a la souris, dans l'interface n8n, meme
+forme que `n8n-a-completer.md`. Les libelles exacts peuvent varier d'une
+version de n8n a l'autre ; les etapes, non.
 
 ---
 
-## 2. Ou la modification s'insere
+## 1. Les quatre trous du SQL actuel — constat du 12-13/08/2026
 
-Le workflow « appel manque » du Lot 2 n'a pas ete relu ici — les exports JSON
-ne sont pas encore au depot. L'emplacement est donc decrit par ce qui l'entoure,
-a reporter sur les noeuds reels :
+Cas reel : le +3271374073 a produit QUATRE taches « rappeler » le 12/08 en
+23 minutes, chaine strictement identique, type exact — verifie en base.
 
-```
-  evenement Tasker recu
-        |
-  identification de l'appelant        <- inchange
-        |
-  INSERT dans interactions            <- INCHANGE, et c'est essentiel
-        |
-  INSERT dans taches                  <- REMPLACE par la requete de la section 3
-        |
-  fin
-```
+**Trou 1 — le `NOT EXISTS` ne voit pas son propre lot.** Une instruction SQL
+s'execute sur une photographie de la base prise a son debut. L'insertion
+etant ensembliste, deux appels du meme numero dans le meme balayage sont
+testes tous les deux contre l'etat d'AVANT l'instruction : aucun ne voit la
+tache que l'autre est en train de creer, les deux passent. C'est la cause
+des paires du 12/08 (appels a 90 secondes d'ecart).
 
-**L'ordre compte.** L'interaction s'insere AVANT la tache. Si la tache est
-ecartee par le garde-fou, l'appel reste enregistre. Dans l'autre ordre, un
-echec sur l'interaction laisserait une tache sans trace de ce qui l'a causee.
+**Trou 2 — le frere de rafale ressuscite.** Meme corrige du trou 1 (une
+seule tache par lot), l'appel ecarte du lot n'a pas de tache : une fois la
+tache du lot CLOSE, plus rien ne le bloque — ni le `NOT EXISTS` (plus de
+tache `a_faire`), ni l'`ON CONFLICT` (son evenement n'a jamais ete tache).
+Le balayage suivant lui cree une tache pour un appel deja traite.
 
-**LE GARDE-FOU NE S'APPLIQUE QU'A LA TACHE.** L'insertion dans `interactions`
-reste inconditionnelle, une ligne par appel manque, sans exception. C'est ce
-qui garantit que l'information ne se perd pas — voir la section 5.
+**Trou 3 — la cle de conflit change quand l'appelant devient connu.**
+`uq_taches_source` porte sur `(source_evenement_id, COALESCE(client_id, 0))`.
+Un appelant inconnu commande, sa fiche apparait, la vue rattache
+retroactivement ses appels : le MEME evenement passe de la cle `(E, 0)` a la
+cle `(E, 73)`. Une fois la premiere tache close, l'`ON CONFLICT` ne bloque
+plus rien et l'evenement regenere une tache. Latent aujourd'hui, mais c'est
+le scenario nominal du projet — on appelle avant de commander.
 
----
+**Trou 4 — le balayage retente tout l'historique.** Aucune borne de date :
+chaque cycle de 2 minutes retente l'insertion de chaque appel manque de
+l'historique dont la tache est close. L'`ON CONFLICT` les bloque mais
+consomme un identifiant de sequence par tentative — ~370-390 par cycle
+constates, ~4 300 en 23 minutes. Sans danger a court terme (sequence
+integer, ~20 ans a ce rythme), mais c'est du travail jete a chaque cycle.
 
-## 3. La requete
+## 2. Le SQL corrige
 
-A executer avec le role **`crm_app`**, celui de n8n. Pas `crm_web`, qui est le
-role de l'appli web et n'a rien a faire ici.
+A coller tel quel a l'etape 4, **apres avoir remplace
+`DATE-DE-CORRECTION`** par la date du jour de l'application, format
+`AAAA-MM-JJ`, apostrophes conservees.
 
 ```sql
-INSERT INTO taches
-    (client_id, numero_inconnu, type, detail, priorite, statut, source_evenement_id)
-SELECT
-    $1, $2, 'rappeler', $3, 'haute', 'a_faire', $4
-WHERE NOT EXISTS (
-    SELECT 1
-      FROM taches t
-      LEFT JOIN clients c ON c.id = t.client_id
-     WHERE t.statut = 'a_faire'
-       AND t.type   = 'rappeler'
-       AND ( c.telephone     = $5
-          OR t.numero_inconnu = $5 )
+INSERT INTO taches (
+    client_id, numero_inconnu, type, detail,
+    priorite, statut, cree_le, source_evenement_id
 )
-ON CONFLICT DO NOTHING
-RETURNING id;
+SELECT
+    n.client_id, n.numero_inconnu, 'rappeler', n.detail,
+    'haute', 'a_faire', n.t_debut, n.premier_evenement_id
+FROM (
+    SELECT
+        a.client_id,
+        CASE WHEN a.client_id IS NULL
+             THEN COALESCE(a.numero, a.numero_brut, 'numero_masque') END AS numero_inconnu,
+        'Appel manque le '
+            || to_char(a.t_debut AT TIME ZONE 'Europe/Paris', 'DD/MM a HH24:MI')
+            || ' depuis ' || COALESCE(a.numero, 'un numero masque')
+            || CASE WHEN a.client_id IS NULL THEN ' (aucune fiche client)' ELSE '' END AS detail,
+        a.t_debut,
+        a.premier_evenement_id,
+        COALESCE(a.numero, a.numero_brut, 'numero_masque') AS cle_numero,
+        -- Trou 1 : au plus UNE tache par numero et par balayage. On garde
+        -- l'appel le plus RECENT du lot — voir la section 3, l'ordre DESC
+        -- n'est pas un detail. Le dernier critere departage le cas du numero
+        -- partage par plusieurs fiches (deux lignes de vue pour le MEME
+        -- appel — l'ancien SQL en aurait fait DEUX taches) : le choix de la
+        -- fiche reste arbitraire, comme identifier_appelant(), mais il est
+        -- deterministe, et il n'y a qu'UNE tache.
+        row_number() OVER (
+            PARTITION BY COALESCE(a.numero, a.numero_brut, 'numero_masque')
+            ORDER BY a.t_debut DESC, a.premier_evenement_id DESC, a.client_id
+        ) AS rang
+    FROM vue_appels_rattaches a
+    WHERE a.est_termine AND a.issue = 'manque'
+      -- Trou 4 : ne considerer que les appels posterieurs a la correction.
+      -- L'historique d'avant est fige : ni tache, ni tentative, ni
+      -- consommation de sequence.
+      AND a.t_debut >= 'DATE-DE-CORRECTION'
+) n
+WHERE n.rang = 1
+  -- Garde-fou par NUMERO, jamais par client_id (annexe A.1). Deux volets :
+  --   statut = 'a_faire'          -> cette personne a deja un rappel ouvert
+  --   source_evenement_id >= ...  -> un appel AU MOINS AUSSI RECENT de ce
+  --                                  numero a deja sa tache, ouverte OU
+  --                                  close. C'est ce qui empeche le frere
+  --                                  de rafale ecarte (trou 2) et le meme
+  --                                  evenement sous une autre cle de
+  --                                  conflit (trou 3) de ressusciter apres
+  --                                  cloture. Les identifiants d'evenements
+  --                                  croissent avec le temps : « >= » se lit
+  --                                  « pas plus ancien que ».
+  AND NOT EXISTS (
+      SELECT 1
+        FROM taches t
+        LEFT JOIN clients c ON c.id = t.client_id
+       WHERE t.type = 'rappeler'
+         AND COALESCE(c.telephone, t.numero_inconnu) = n.cle_numero
+         AND ( t.statut = 'a_faire'
+            OR t.source_evenement_id >= n.premier_evenement_id )
+  )
+-- Conserve : deux executions du workflow qui se chevaucheraient (un balayage
+-- long) tenteraient le meme evenement en parallele ; l'index uq_taches_source
+-- en refuse un. En regime normal, le NOT EXISTS filtre AVANT — l'ON CONFLICT
+-- ne consomme donc quasiment plus de sequence.
+ON CONFLICT DO NOTHING;
 ```
 
-### LES DEUX GARDE-FOUS SONT NECESSAIRES. NE PAS EN RETIRER UN.
+Deux changements assumes par rapport au SQL en place, a connaitre :
 
-**Correction du 03/08/2026.** La premiere version de cette specification
-proposait de REMPLACER l'insertion existante par le `NOT EXISTS`, ce qui
-aurait supprime le `ON CONFLICT DO NOTHING` d'origine. **Ca aurait introduit
-une boucle de recreation toutes les deux minutes.** L'erreur venait d'avoir lu
-`ON CONFLICT` comme une simple protection contre les doublons, alors qu'il
-remplit une seconde fonction, invisible tant qu'on ne regarde pas le
-declencheur.
+- **`AT TIME ZONE 'Europe/Paris'` dans le `detail`.** L'ancien `to_char`
+  rendait l'heure dans le fuseau du serveur PostgreSQL, quel qu'il soit. Si
+  ce fuseau etait deja Paris, rien ne change ; sinon, les nouvelles taches
+  porteront enfin l'heure locale. Deterministe dans les deux cas, et aligne
+  sur `n8n-a-completer.md`.
+- **`'numero_masque'` est conserve** a l'identique. C'est une entorse au
+  contrat de `numero_inconnu` (les points ouverts refusent les sentinelles
+  dans cette colonne), mais elle est en production depuis le debut et la
+  retirer changerait le comportement pour les appelants masques. A trancher
+  un autre jour, pas dans une correction de bug.
 
-Le workflow est declenche **toutes les 2 minutes** et **balaie
-`vue_appels_rattaches` en entier, sans filtre de date**. Chaque passage
-reexamine donc tous les appels manques de l'historique, y compris ceux traites
-il y a des semaines.
+## 3. L'ordre `DESC` du rang n'est pas un detail
 
-Les deux clauses repondent a deux questions differentes :
+C'est la piece qui fait tenir les trous 2 et 3 avec le meme `>=`.
 
-| Clause | Question posee | Ce qu'elle empeche |
-|---|---|---|
-| `ON CONFLICT DO NOTHING` sur `uq_taches_source` | **Cet EVENEMENT a-t-il deja produit une tache ?** | Le RETRAITEMENT : recreer une tache pour un appel deja traite, a chaque balayage |
-| `NOT EXISTS` sur le numero | **Cette PERSONNE a-t-elle deja un rappel ouvert ?** | L'EMPILEMENT : sept taches pour sept appels manques du meme numero |
+La tache du lot est donnee a l'appel **le plus recent** : son
+`source_evenement_id` est le plus grand de la rafale. Tous les appels plus
+anciens du meme numero — les freres ecartes — verifient alors
+`t.source_evenement_id >= leur evenement` pour toujours, tache ouverte ou
+close : ils ne reviennent jamais. Un appel **nouveau**, lui, porte un
+identifiant plus grand que tout ce qui est en base : rien ne le bloque des
+que la tache precedente est close. Une promesse tenue n'empeche pas la
+suivante, mais un appel deja couvert ne revient pas.
 
-**Le point qui rend le `ON CONFLICT` irremplacable** : le `NOT EXISTS` filtre
-sur `t.statut = 'a_faire'`. Des que Jay **clot** la tache, ce filtre ne trouve
-plus rien — la condition redevient vraie, et le balayage suivant recreerait une
-tache pour chacun des appels manques historiques de ce numero. Une tache close
-reviendrait donc au bout de deux minutes, indefiniment, et clore ne servirait
-plus a rien.
+Avec un rang ASC (le plus ancien du lot garde la tache), les freres PLUS
+RECENTS ne seraient bloques que par le `statut = 'a_faire'` — et
+ressusciteraient a la cloture. Ne pas « corriger » cet ordre.
 
-`ON CONFLICT`, lui, s'appuie sur `uq_taches_source (source_evenement_id,
-COALESCE(client_id, 0))` — une cle **immuable**, qui ne depend pas du statut.
-La ligne close reste en base, l'index la voit toujours, la reinsertion est donc
-refusee pour toujours.
+Cas couverts, pour memoire : tache manuelle de Jay (`source_evenement_id`
+NULL — bloque par son seul statut tant qu'elle est ouverte, comme avant) ;
+appelant devenu connu (trou 3 — l'ancienne tache du meme numero porte le
+meme evenement, `>=` le voit quel que soit `client_id`) ; doublons de la
+periode cassee (leurs taches closes bloquent leurs propres evenements, et la
+borne de date fige tout ce qui precede de toute facon).
 
-Autrement dit : `NOT EXISTS` seul serait **strictement pire que l'existant**.
-Il reglerait l'empilement et creerait une panne plus grave a sa place.
+## 4. Appliquer, a la souris
 
-> Si un jour quelqu'un juge le `ON CONFLICT` redondant parce que le `NOT
-> EXISTS` « fait deja le travail » : les deux ne portent pas sur la meme
-> chose. L'un identifie un evenement, l'autre un etat. L'etat change, pas
-> l'evenement.
+1. **Sauvegarde d'abord.** Le JSON du workflow est deja telecharge — le
+   garder. Ouvrir en plus le noeud « Creer les taches Rappeler », copier
+   TOUT le champ Query et le coller dans un fichier texte local. C'est le
+   retour arriere le plus rapide.
+2. Ouvrir n8n : `https://n8n.srv1048592.hstgr.cloud`, workflow
+   **« CRM CBDOO - Lot 2 - Appels vers interactions et taches »**.
+3. Double-cliquer le noeud **« Creer les taches Rappeler »**.
+4. Selectionner tout le contenu du champ **Query** et le remplacer par le
+   SQL de la section 2 — avec la vraie date a la place de
+   `DATE-DE-CORRECTION`.
+5. Ne toucher ni a la credential, ni aux branchements, ni aux autres noeuds.
+6. **Save** en haut a droite. Le workflow est actif : le nouveau SQL tourne
+   au prochain declenchement, dans les 2 minutes.
+7. Enchainer avec la reprise des doublons ouverts (section 5), puis les
+   verifications (section 6).
 
-| Parametre | Contenu |
-|---|---|
-| `$1` | `client_id` de l'appelant, ou `NULL` s'il est inconnu |
-| `$2` | `numero_inconnu` : le numero en E.164 si `$1` est `NULL`, sinon `NULL` |
-| `$3` | le `detail` que le workflow compose deja aujourd'hui |
-| `$4` | `source_evenement_id`, l'evenement de sonnerie |
-| `$5` | **le numero en E.164, toujours renseigne**, y compris quand l'appelant est connu |
+## 5. Reprise : les doublons encore ouverts
 
-`RETURNING id` est ce qui permet a n8n de savoir ce qui s'est passe : **une
-ligne** signifie tache creee, **zero ligne** signifie tache deja ouverte. Rien
-n'echoue, il n'y a pas d'erreur a rattraper — l'absence de resultat EST la
-reponse.
-
-La contrainte `taches_check` impose qu'au moins un de `client_id` et
-`numero_inconnu` soit non nul : la logique existante qui remplit l'un ou
-l'autre reste inchangee.
-
-### Verifier d'abord le libelle reel de `type`
-
-**`taches.type` n'a AUCUNE contrainte, c'est du texte libre.** La requete
-ci-dessus compare a `'rappeler'` en minuscules. Si le workflow ecrit
-`'Rappeler'` ou `'rappel'`, le garde-fou ne verra jamais les taches existantes
-et ne servira a rien — sans le moindre message.
-
-A passer avant toute modification :
+La correction empeche les nouveaux doublons, elle ne resorbe pas ceux de la
+periode cassee. Dans DBeaver :
 
 ```sql
-SELECT type, statut, count(*) AS n
-  FROM taches
- GROUP BY type, statut
- ORDER BY n DESC;
-```
-
-Reporter la valeur exacte dans la requete, **aux deux endroits** : celui qui
-insere et celui qui compare. Ou profiter de l'occasion pour normaliser en
-minuscules, ce qui est preferable a long terme mais demande alors de mettre a
-jour les lignes existantes.
-
----
-
-## 3 bis. TOUTE ECRITURE DE `taches.type` DOIT ETRE NORMALISEE
-
-**Regle absolue, valable pour l'appli et pour toute voie d'ecriture future.**
-
-Le garde-fou ci-dessus repose sur une comparaison **stricte** :
-`t.type = 'rappeler'`. Or `taches.type` n'a **aucune contrainte**, c'est du
-texte libre. Une tache ecrite `Rappeler`, `RAPPELER` ou `rappeler ` avec une
-espace finale est donc **invisible** pour ce garde-fou.
-
-Consequence : n8n recreerait une tache a chaque appel manque de ce numero, et
-l'on retomberait exactement sur les sept taches empilees que ce correctif
-elimine — **a cause d'une majuscule que personne ne voit a l'ecran**.
-
-**`POST /api/taches` normalise donc le type COTE SERVEUR : `trim()` puis
-minuscules.** Pas seulement dans le formulaire : un champ de saisie libre
-finira toujours par recevoir une majuscule, et une validation qui ne vit que
-dans l'interface se contourne au premier appel direct.
-
-**Si une autre voie d'ecriture est ajoutee un jour** — import, second
-workflow, script de reprise — elle doit appliquer la meme normalisation. Le
-garde-fou n'est pas dans la base, il est dans une comparaison de chaine : il
-ne protege que ce qui lui ressemble.
-
-> Contrepartie assumee : `Rappeler` et `rappeler` ne peuvent pas coexister
-> comme deux types distincts. La casse n'a aucun sens metier ici, l'echange
-> est bon.
-
----
-
-## 4. Sur le NUMERO, pas sur le client_id
-
-**C'est la decision structurante de cette specification.**
-
-Le garde-fou porte sur `c.telephone = $5 OR t.numero_inconnu = $5`, et non sur
-`client_id = $1`. Quatre raisons, par ordre d'importance :
-
-1. **L'unite de travail est la personne, pas la fiche.** Ce que Jay doit faire,
-   c'est rappeler un numero. Une fiche est une representation de cette personne,
-   et il peut y en avoir plusieurs. Dedoublonner par `client_id` recreerait
-   exactement le probleme qu'on corrige, une tache par fiche au lieu d'une par
-   appel.
-
-2. **Le cas du numero partage arrive.** `GET /api/sante` compte les numeros
-   portes par plusieurs fiches : il vaut zero aujourd'hui, et `CLAUDE.md`
-   prevoit qu'un ecran de fusion devienne necessaire le jour ou il passe a 1.
-   Un garde-fou par numero traverse ce jour-la sans rien changer.
-
-3. **L'appelant peut passer d'inconnu a connu entre deux appels.** Premier
-   appel manque : aucune fiche, tache creee avec `numero_inconnu`. Le client
-   commande dans l'heure, n8n cree sa fiche. Deuxieme appel manque : il est
-   maintenant connu, `client_id` est renseigne. Un garde-fou par `client_id`
-   ne verrait pas la premiere tache et en creerait une seconde. Le garde-fou
-   par numero les rattache toutes les deux.
-
-4. **`identifier_appelant()` ne rend qu'une fiche** — `SELECT id FROM f LIMIT 1`
-   apres un `ORDER BY id`. Sur un numero partage, le workflow ne connait donc
-   qu'une des fiches, et laquelle depend d'un tri. Faire reposer la
-   deduplication sur cette valeur, c'est la faire reposer sur un choix
-   arbitraire.
-
-**Cout de ce choix :** une jointure de plus dans le `NOT EXISTS`. Sur une table
-qui contient quelques dizaines de lignes ouvertes, c'est nul.
-
-**Aucun risque de regression aujourd'hui :** tant qu'aucun numero n'est partage,
-un garde-fou par numero et un garde-fou par `client_id` se comportent a
-l'identique. La difference n'apparait que le jour ou elle compte.
-
----
-
-## 5. Ce qui est deja journalise, et qu'il ne faut pas casser
-
-**Rien de nouveau n'est a journaliser.** Le compte des appels manques existe
-deja, a deux endroits, et le correctif n'y touche pas :
-
-| Table | Contenu | Granularite |
-|---|---|---|
-| `evenements_tasker` | les evenements bruts du telephone | 2 lignes par appel — sonnerie, raccroche |
-| `interactions` | une ligne `appel_manque` par appel | **une par appel** |
-| `taches` | ce qu'il reste a faire | **une par personne a rappeler** |
-
-C'est la separation voulue : `interactions` est l'HISTORIQUE, `taches` est la
-LISTE DE CHOSES A FAIRE. Sept appels manques doivent produire sept
-interactions et une seule tache. C'est le meme principe que la note apres
-appel, ligne `interactions` autonome plutot que modification de la ligne
-d'appel.
-
-**A ne pas casser :** l'insertion dans `interactions` reste inconditionnelle.
-Si quelqu'un deplace un jour le garde-fou plus haut dans le workflow « pour
-economiser une requete », il supprimera l'historique en croyant supprimer un
-doublon.
-
-### Retrouver le nombre d'appels derriere une tache
-
-```sql
-SELECT count(*) AS appels_manques_depuis
-  FROM interactions i
- WHERE i.client_id = $1
-   AND i.type = 'appel_manque'
-   AND i.date_interaction >= (
-       SELECT min(t.cree_le) FROM taches t
-        WHERE t.client_id = $1 AND t.type = 'rappeler' AND t.statut = 'a_faire'
-   );
-```
-
-L'appli pourra s'en servir a l'etape 3 pour afficher « Rappeler — 3 appels
-manques » sur une seule ligne de la file du jour. **Ce n'est pas requis par ce
-correctif**, c'est une possibilite qu'il ouvre.
-
----
-
-## 6. Verifier apres modification
-
-### 6.1 Releve avant
-
-```sql
-SELECT coalesce(c.telephone, t.numero_inconnu) AS numero,
-       count(*) AS taches_ouvertes
+-- 5.1 Releve : quels numeros ont plusieurs rappels ouverts ?
+SELECT COALESCE(c.telephone, t.numero_inconnu) AS numero,
+       count(*) AS taches_ouvertes,
+       array_agg(t.id ORDER BY t.cree_le) AS ids
   FROM taches t
   LEFT JOIN clients c ON c.id = t.client_id
  WHERE t.statut = 'a_faire' AND t.type = 'rappeler'
  GROUP BY 1
+HAVING count(*) > 1
  ORDER BY 2 DESC;
 ```
 
-Aujourd'hui, cette requete doit montrer la ligne a 7 constatee le 03/08/2026.
-
-### 6.2 Essai a deux appels
-
-Depuis un telephone d'essai, laisser sonner sans decrocher, **deux fois de
-suite**. Puis :
-
 ```sql
--- Attendu : 1
-SELECT count(*) FROM taches t
-  LEFT JOIN clients c ON c.id = t.client_id
- WHERE t.statut = 'a_faire' AND t.type = 'rappeler'
-   AND (c.telephone = '+33...' OR t.numero_inconnu = '+33...');
-
--- Attendu : 2  — l'historique NE DOIT PAS avoir ete dedoublonne
-SELECT count(*) FROM interactions
- WHERE type = 'appel_manque' AND date_interaction > now() - interval '10 minutes';
+-- 5.2 Nettoyage : clore les plus recentes, GARDER LA PLUS ANCIENNE —
+-- elle porte la date de la premiere promesse. AUCUNE suppression, jamais :
+-- passer a 'fait' conserve l'historique et sort la ligne de la file.
+WITH doublons AS (
+    SELECT t.id,
+           row_number() OVER (
+               PARTITION BY COALESCE(c.telephone, t.numero_inconnu)
+               ORDER BY t.cree_le
+           ) AS rang
+      FROM taches t
+      LEFT JOIN clients c ON c.id = t.client_id
+     WHERE t.statut = 'a_faire' AND t.type = 'rappeler'
+)
+UPDATE taches
+   SET statut = 'fait', fait_le = now()
+ WHERE id IN (SELECT id FROM doublons WHERE rang > 1);
 ```
 
-**Ce deuxieme controle est le plus important des deux.** Un correctif qui
-ramene la tache a 1 mais l'interaction a 1 aussi n'a pas dedoublonne : il a
-supprime de l'historique.
+Rejouer le 5.1 apres : **zero ligne attendu**, et il doit le rester. Toute
+ligne qui reapparait plus tard signale que le garde-fou ne tient plus.
 
-### 6.3 Essai apres cloture — DEUX controles, pas un
+## 6. Verifier que ca marche
 
-**Premier controle : la cloture ne doit RIEN ressusciter.**
+1. **Rafale.** Depuis un telephone d'essai, laisser sonner sans decrocher
+   **deux fois en moins de deux minutes**. Attendre un balayage. Attendu :
+   **UNE** tache — c'etait le bug — et **deux** interactions `appel_manque`
+   (l'historique ne doit jamais etre dedoublonne).
+2. **Cloture sans resurrection.** Clore la tache dans l'appli (motif
+   `sans_suite`), attendre 4 minutes, soit deux balayages. Attendu : aucune
+   tache ne reapparait — ni pour l'appel tache, ni pour le frere de rafale
+   ecarte. C'est le test des trous 2 et 3.
+3. **Un nouvel appel cree une tache.** Troisieme appel manque, apres la
+   cloture. Attendu : une nouvelle tache. Une promesse tenue n'empeche pas
+   la suivante.
+4. **La sequence ne brule plus.** `SELECT last_value FROM taches_id_seq;`
+   note, puis re-execute 10 minutes plus tard : la valeur doit etre quasi
+   stable (elle bougeait de ~1 800 par 10 minutes avant la borne).
 
-Passer la tache a `fait`, puis **attendre au moins 4 minutes**, soit deux
-balayages complets. **Aucune tache ne doit reapparaitre.**
+## 7. Revenir en arriere si ca cloche
 
-C'est le test du garde-fou `ON CONFLICT`, et le seul qui detecte la boucle de
-recreation decrite en section 3. Le `NOT EXISTS` seul echouerait ici : la
-tache close ne satisfait plus son filtre `statut = 'a_faire'`, et tous les
-appels manques historiques de ce numero redeviendraient eligibles.
-
-```sql
-SELECT count(*) FROM taches
- WHERE type = 'rappeler' AND statut = 'a_faire'
-   AND numero_inconnu = '+33XXXXXXXXX';
-```
-
-Attendu : `0`, et il doit le rester au balayage suivant. Si le compte remonte
-a 1 sans nouvel appel, le `ON CONFLICT` a ete perdu.
-
-**Second controle : un NOUVEL appel doit bien creer une tache.**
-
-Provoquer ensuite un troisieme appel manque. **Une nouvelle tache doit
-apparaitre** : c'est un evenement inedit, absent de `uq_taches_source`, et le
-`NOT EXISTS` ne trouve aucune tache ouverte. Une promesse tenue ne doit pas
-empecher la suivante.
-
-Les deux controles ensemble prouvent que les garde-fous se completent au lieu
-de se recouvrir : le premier verifie qu'on ne retraite pas le passe, le second
-qu'on n'ignore pas le present.
-
-### 6.4 Detecteur de regression, a rejouer plus tard
-
-La requete du 6.1 doit renvoyer **zero ligne** une fois les doublons existants
-resorbes. Toute ligne qui reapparait signale que le garde-fou ne fonctionne
-plus — un libelle de `type` qui a change, ou un noeud remis dans le desordre.
+Rouvrir le noeud, recoller l'ANCIEN SQL garde a l'etape 4.1, Save. L'etat
+d'avant est integralement restaure — la correction ne touche ni table, ni
+index, ni donnee, seulement le texte de la requete du noeud. (Les
+clotures de la section 5 restent faites, et c'est voulu : ce sont des
+doublons dans tous les cas.) En dernier recours, le JSON telecharge se
+reimporte : menu du workflow → Import from File.
 
 ---
 
-## 7. Les sept taches deja presentes
+## Annexe — le raisonnement conserve de la version 1
 
-**Le correctif empeche les nouveaux doublons, il ne resorbe pas les anciens.**
+**A.1 Sur le NUMERO, pas sur client_id.** L'unite de travail est la
+personne, pas la fiche : l'appelant peut passer d'inconnu a connu entre deux
+appels, un numero peut porter plusieurs fiches, et `identifier_appelant()`
+ne rend qu'une fiche arbitraire sur numero partage. Dedoublonner par
+`client_id` recreerait une tache par fiche au lieu d'une par personne.
 
-Les sept lignes constatees le 03/08/2026 sont sur la fiche ZZZ CRM TEST, donc
-sans consequence metier. Elles restent neanmoins un cas a trancher, et la
-decision appartient a l'humain.
+**A.2 Les interactions restent inconditionnelles.** `interactions` est
+l'HISTORIQUE — une ligne par appel manque, sans exception, inseree par le
+noeud precedent. `taches` est la LISTE DE CHOSES A FAIRE — une par personne.
+Sept appels manques doivent produire sept interactions et une tache. Si
+quelqu'un deplace un jour le garde-fou plus haut dans le workflow « pour
+economiser une requete », il supprimera l'historique en croyant supprimer un
+doublon.
 
-Les regarder avant toute chose :
+**A.3 Toute ecriture de `taches.type` reste normalisee.** Le garde-fou
+compare `t.type = 'rappeler'` strictement, et la colonne est du texte libre :
+une majuscule ou une espace le rendrait aveugle sans le moindre message.
+`POST /api/taches` normalise (trim + minuscules) ; toute voie d'ecriture
+future doit faire pareil. Verifie le 13/08/2026 : les quatre doublons
+portaient bien `rappeler`, longueur 8 — ce n'etait pas la cause, mais la
+regle tient.
 
-```sql
-SELECT t.id, t.client_id, t.numero_inconnu, t.detail, t.cree_le, t.source_evenement_id
-  FROM taches t
-  LEFT JOIN clients c ON c.id = t.client_id
- WHERE t.statut = 'a_faire' AND t.type = 'rappeler'
- ORDER BY coalesce(c.telephone, t.numero_inconnu), t.cree_le;
-```
-
-Deux facons de faire, si nettoyage il y a : passer les plus recentes a `fait`
-en gardant la plus ancienne — la plus ancienne porte la date de la premiere
-promesse, c'est elle qui doit rester —, ou les laisser telles quelles
-puisqu'elles sont sur une fiche d'essai.
-
-**Aucune suppression.** `taches` est en `ON DELETE CASCADE` depuis `clients`,
-et rien ne justifie d'effacer une trace ici : passer a `fait` conserve
-l'historique et sort la ligne de la file du jour. C'est la meme logique que
-l'absence totale de `DELETE` pour `crm_web`.
+**A.4 Ce que l'`ON CONFLICT` couvre encore.** Avec le `NOT EXISTS` elargi,
+il ne bloque plus le quotidien ; il reste la ceinture contre deux executions
+du workflow qui se chevauchent. Le retirer serait sans effet visible jusqu'au
+jour ou un balayage lent en croiserait un autre.

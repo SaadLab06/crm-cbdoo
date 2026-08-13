@@ -86,6 +86,10 @@ export const lireFiche = (id) => appelerApi(`/api/clients/${id}`);
  */
 export const lireFileDuJour = () => appelerApi('/api/file-du-jour');
 
+/** L'historique des taches closes un jour donne (AAAA-MM-JJ, jour de Paris). */
+export const lireTachesFaites = (date) =>
+    appelerApi(`/api/taches/faites?date=${encodeURIComponent(date)}`);
+
 /**
  * Historique d'appels, tous clients confondus. La deduplication entre
  * interactions et vue_appels_rattaches est faite cote serveur.

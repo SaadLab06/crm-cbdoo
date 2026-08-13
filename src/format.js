@@ -204,12 +204,16 @@ export const PROBLEMES_APPEL = [
     { valeur: 'grattage', texte: 'Demande de grattage' },
     { valeur: 'paiement', texte: 'Problème paiement' },
     { valeur: 'satisfaction', texte: 'Enquête satisfaction' },
+    // Le motif de repli pour un vrai echange client qui n'entre dans aucune
+    // case. A garder AVANT sans_suite : l'ordre de la liste est l'ordre des
+    // boutons du panneau, et les deux replis ferment la marche.
+    { valeur: 'autre', texte: 'Autre' },
     // La sortie honnete pour ce qui n'est pas un client : demarcheur, faux
     // numero, appel sans reponse. Sans elle, ces taches seraient
-    // INCLOTURABLES — les six motifs ci-dessus presupposent tous un client,
+    // INCLOTURABLES — les motifs ci-dessus presupposent tous un client,
     // et la validation est obligatoire pour fermer. Constate en production
     // le 12/08/2026 : la plus vieille tache de ce genre datait du 05/08.
-    // `texteBadge` : le libelle complet guide le choix dans le menu, la
+    // `texteBadge` : le libelle complet guide le choix dans le panneau, la
     // parenthese n'apporte rien sur un badge de tableau.
     { valeur: 'sans_suite', texte: 'Sans suite (pas un client, faux numéro, sans réponse)', texteBadge: 'Sans suite' },
 ];
@@ -256,6 +260,10 @@ export function typeTache(type) {
     return {
         rappeler: { texte: 'À rappeler', ton: 'red', qualifiable: true },
         a_completer: { texte: 'À compléter', ton: 'sage', qualifiable: true },
+        // La tache J+2 du primo-client (spec infra/n8n-appel-nouveau-client.md).
+        // Qualifiable : c'est un appel, le panneau s'applique — et sans_suite
+        // couvre le client injoignable.
+        appeler_nouveau: { texte: 'Appel de bienvenue', ton: 'blue', qualifiable: true },
     }[type] ?? { texte: type, ton: 'ink', qualifiable: false };
 }
 

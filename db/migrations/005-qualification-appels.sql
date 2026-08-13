@@ -6,9 +6,9 @@
 --   Ajoute a interactions, NULLABLES, SANS DEFAUT :
 --     qualif_probleme     text  — valeur stable parmi : livraison, produits,
 --                                 information, grattage, paiement,
---                                 satisfaction, sans_suite (demarcheur, faux
---                                 numero, sans reponse — la sortie pour ce
---                                 qui n'est pas un client)
+--                                 satisfaction, autre, sans_suite
+--                                 (demarcheur, faux numero, sans reponse —
+--                                 la sortie pour ce qui n'est pas un client)
 --     qualif_issue        text  — valeur stable parmi : resolu, en_cours
 --     qualif_commentaire  text  — le commentaire facultatif de Jay, TEL QUEL
 --   Ajoute a taches :

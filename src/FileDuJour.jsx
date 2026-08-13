@@ -47,13 +47,13 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
-import { lireFileDuJour, modifierTache, qualifierTache } from './api.js';
+import { lireFileDuJour, lireTachesFaites, modifierTache, qualifierTache } from './api.js';
 import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
 import FormulaireTache from './FormulaireTache.jsx';
 import { plusRecent } from './pouls.js';
 import {
-    telephoneLisible, dateHeure, detailTache, typeTache,
-    PROBLEMES_APPEL, ISSUES_APPEL,
+    telephoneLisible, dateCourte, dateHeure, detailTache, typeTache,
+    badgesQualification, PROBLEMES_APPEL, ISSUES_APPEL,
 } from './format.js';
 
 /**
@@ -280,7 +280,6 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
 
             {!echec && donnees !== null && (
                 <>
-                    <EtatTasker tasker={donnees.tasker} />
                     {echecBascule && (
                         <Carte style={styles.alerte}>{echecBascule}</Carte>
                     )}
@@ -335,10 +334,19 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
                         <div style={styles.note}>Liste tronquée : toutes les tâches ne sont pas affichées.</div>
                     )}
 
-                    {/* L'alerte Tasker vit EN BAS, apres la liste — le haut de
-                        page ne garde que la ligne factuelle. Retour de demo du
-                        11/08/2026. */}
-                    <AlerteTasker tasker={donnees.tasker} />
+                    {/* TOUT l'etat Tasker vit EN BAS, apres la liste — la
+                        ligne factuelle comme l'alerte. Le haut de page ne
+                        garde que le titre et « + Ajouter une tache ».
+                        Precision du 12/08/2026 sur le retour de demo. */}
+                    <EtatTasker tasker={donnees.tasker} />
+
+                    {/* L'archive, tout en bas : « Fait aujourd'hui » est le
+                        raccourci du jour, ceci sert a remonter plus loin. */}
+                    <Historique
+                        surOuvrirFiche={surOuvrirFiche}
+                        surErreurDonnees={surErreurDonnees}
+                        surFileChangee={() => { charger(); surBattre?.(); }}
+                    />
                 </>
             )}
         </div>
@@ -346,17 +354,17 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
 }
 
 /**
- * Preuve de vie du canal Tasker — SCINDEE EN DEUX depuis le retour de demo du
- * 11/08/2026 : le FAIT en haut de page, l'ALERTE en bas, apres la liste.
+ * Preuve de vie du canal Tasker — rendue EN BAS de la file, en entier.
  *
- * En haut, une seule ligne factuelle : « Dernier appel reçu le ... ». C'est la
- * preuve de vie, affichee en permanence — une file vide sans cette ligne ne
- * prouve rien.
+ * Le retour de demo du 11/08/2026, precise le 12/08 : le haut de page ne
+ * garde que le titre-compteur et « + Ajouter une tache ». La ligne factuelle
+ * « Dernier appel reçu le ... » ET l'alerte descendent toutes les deux sous
+ * la liste — Jay ouvre cet ecran pour savoir qui rappeler, pas pour lire
+ * l'etat de la tuyauterie.
  *
- * Tout ce qui commente — le silence anormal, les heures d'ouverture — descend
- * sous la liste : Jay ouvre cet ecran pour savoir qui rappeler, pas pour lire
- * l'etat de la tuyauterie. L'alerte reste sur la page, elle ne passe plus
- * AVANT les taches.
+ * La ligne factuelle reste affichee en permanence : une file vide sans elle
+ * ne prouve rien — c'est elle qui distingue « rien a faire » de « le
+ * telephone ne parle plus au serveur ». Elle a change de place, pas de role.
  *
  * L'alerte de silence ne se declenche que pendant les heures ouvrees (calcul
  * cote serveur). La nuit, le silence est normal : alerter en permanence
@@ -365,38 +373,143 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
  */
 function EtatTasker({ tasker }) {
     const quand = tasker?.dernier_evenement;
+
     return (
-        <div style={styles.viePaisible}>
-            {quand
-                ? <>Dernier appel reçu le {dateHeure(quand)}.</>
-                : <>Aucun appel reçu à ce jour.</>}
-        </div>
+        <>
+            <div style={styles.piedTasker}>
+                {quand
+                    ? <>Dernier appel reçu le {dateHeure(quand)}.</>
+                    : <>Aucun appel reçu à ce jour.</>}
+                {!tasker?.fenetre_ouverte && <> Hors des heures d’ouverture.</>}
+            </div>
+
+            {tasker?.silence_anormal && (
+                <Carte style={styles.panneBas}>
+                    <strong>Le téléphone ne transmet plus rien depuis plus de deux heures.</strong>
+                    <div style={styles.panneDetail}>
+                        {quand
+                            ? <>Dernier événement reçu le {dateHeure(quand)}. Les appels manqués
+                               n’arrivent probablement plus : la liste ci-dessus peut être incomplète.</>
+                            : <>Aucun événement n’a jamais été reçu. La liste ci-dessus ne peut pas être fiable.</>}
+                    </div>
+                </Carte>
+            )}
+        </>
     );
 }
 
-/** Le versant alerte, rendu APRES la liste des taches. */
-function AlerteTasker({ tasker }) {
-    const quand = tasker?.dernier_evenement;
+/**
+ * L'historique des taches closes, un jour a la fois.
+ *
+ * Un bouton discret, un champ de date natif (Chrome est la seule cible —
+ * aucune librairie de calendrier), et les MEMES cartes que « Fait
+ * aujourd'hui », qualification comprise. Rien ne se charge tant qu'aucune
+ * date n'est choisie.
+ *
+ * ROUVRIR RESTE POSSIBLE DEPUIS L'HISTORIQUE, comme depuis « Fait
+ * aujourd'hui » : rouvrir AJOUTE une tache a la file — geste visible et
+ * reparable d'un clic — il ne detruit rien. La regle d'interface ne demande
+ * un geste explicite qu'a ce qui peut detruire. Apres reouverture, la ligne
+ * quitte l'historique (elle n'est plus close) et la file au-dessus se
+ * recharge par surFileChangee.
+ */
+function Historique({ surOuvrirFiche, surErreurDonnees, surFileChangee }) {
+    const [ouvert, setOuvert] = useState(false);
+    const [date, setDate] = useState('');
+    const [donnees, setDonnees] = useState(null);
+    const [echec, setEchec] = useState(false);
+    const [chargement, setChargement] = useState(false);
 
-    if (tasker?.silence_anormal) {
+    // La date du jour du POSTE, en AAAA-MM-JJ : borne haute du calendrier.
+    // fr-CA rend exactement ce format ; toISOString serait la date UTC, en
+    // avance d'un jour sur Paris a partir de 22h ou 23h l'hiver.
+    const aujourdhui = new Date().toLocaleDateString('fr-CA');
+
+    async function charger(jour) {
+        setChargement(true);
+        setEchec(false);
+        setDonnees(null);
+        try {
+            setDonnees(await lireTachesFaites(jour));
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setEchec(true);
+        } finally {
+            setChargement(false);
+        }
+    }
+
+    function choisirDate(jour) {
+        setDate(jour);
+        if (jour) charger(jour);
+        else setDonnees(null);
+    }
+
+    async function rouvrir(tache) {
+        try {
+            await modifierTache(tache.id, 'a_faire');
+            // La ligne n'est plus close : elle quitte l'archive, et la file
+            // au-dessus recupere sa tache par rechargement.
+            setDonnees((d) => d && { ...d, taches: d.taches.filter((t) => t.id !== tache.id) });
+            surFileChangee();
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setEchec(true);
+        }
+    }
+
+    if (!ouvert) {
         return (
-            <Carte style={styles.panneBas}>
-                <strong>Le téléphone ne transmet plus rien depuis plus de deux heures.</strong>
-                <div style={styles.panneDetail}>
-                    {quand
-                        ? <>Dernier événement reçu le {dateHeure(quand)}. Les appels manqués
-                           n’arrivent probablement plus : la liste ci-dessus peut être incomplète.</>
-                        : <>Aucun événement n’a jamais été reçu. La liste ci-dessus ne peut pas être fiable.</>}
-                </div>
-            </Carte>
+            <button type="button" onClick={() => setOuvert(true)} style={styles.boutonHistorique}>
+                Historique
+            </button>
         );
     }
 
-    if (!tasker?.fenetre_ouverte) {
-        return <div style={styles.horsHeures}>Hors des heures d’ouverture.</div>;
-    }
+    return (
+        <div style={styles.historique}>
+            <div style={styles.historiqueHaut}>
+                <span style={styles.historiqueTitre}>Historique</span>
+                <input
+                    type="date"
+                    value={date}
+                    max={aujourdhui}
+                    onChange={(e) => choisirDate(e.target.value)}
+                    style={styles.historiqueDate}
+                    aria-label="Jour à consulter"
+                />
+                <BoutonSecondaire onClick={() => setOuvert(false)}>Fermer</BoutonSecondaire>
+            </div>
 
-    return null;
+            {!date && !chargement && (
+                <div style={styles.historiqueAide}>
+                    Choisissez un jour pour voir les tâches faites ce jour-là.
+                </div>
+            )}
+            {chargement && <div style={styles.historiqueAide}>Chargement…</div>}
+            {echec && (
+                <Carte style={styles.alerte}>
+                    <strong>Les données ne sont pas accessibles pour le moment.</strong>{' '}
+                    L’historique de ce jour ne peut pas être lu.
+                </Carte>
+            )}
+            {!echec && donnees && donnees.taches.length === 0 && (
+                <Carte><Vide>Aucune tâche faite le {dateCourte(date)}.</Vide></Carte>
+            )}
+            {!echec && donnees && donnees.taches.map((t) => (
+                <LigneTache
+                    key={t.id}
+                    tache={t}
+                    faite
+                    surBasculer={() => rouvrir(t)}
+                    surOuvrir={t.client_id ? () => surOuvrirFiche(t.client_id) : null}
+                />
+            ))}
+            {!echec && donnees?.tronque && (
+                <div style={styles.note}>Liste tronquée : toutes les tâches de ce jour ne sont pas affichées.</div>
+            )}
+        </div>
+    );
 }
 
 /**
@@ -508,6 +621,25 @@ function LigneTache({ tache, faite, surBasculer, surOuvrir, panneau }) {
                     ))}
             </div>
 
+            {/* La qualification, sur les cartes CLOSES qui en portent une —
+                c'est l'historique qui fournit ces champs. Les lignes de
+                /api/file-du-jour ne les envoient pas : « Fait aujourd'hui »
+                ne change pas, par decision du 13/08/2026. Une tache close
+                sans qualification (avant la migration 005, ou type non
+                qualifiable) n'affiche simplement rien. */}
+            {faite && (() => {
+                const badges = badgesQualification(tache.qualif_probleme, tache.qualif_issue);
+                if (badges.length === 0 && !tache.qualif_commentaire) return null;
+                return (
+                    <div style={styles.qualifClose}>
+                        {badges.map((b, i) => <Badge key={i} ton={b.ton}>{b.texte}</Badge>)}
+                        {tache.qualif_commentaire && (
+                            <span style={styles.qualifCommentaire}>{tache.qualif_commentaire}</span>
+                        )}
+                    </div>
+                );
+            })()}
+
             {/* Le panneau de qualification, rendu DANS la carte de la tache
                 qu'il concerne. stopPropagation : la carte est cliquable et
                 ouvrirait la fiche a chaque clic dans un menu deroulant. */}
@@ -522,6 +654,37 @@ function LigneTache({ tache, faite, surBasculer, surOuvrir, panneau }) {
             </div>
           </div>
         </Carte>
+    );
+}
+
+/**
+ * Un groupe de choix en BOUTONS, pas en menu deroulant.
+ *
+ * Jay remplit ce panneau le telephone a l'oreille, en parlant. Un menu a
+ * huit entrees demande d'ouvrir une popup et de LIRE une liste ; des boutons
+ * montrent tout d'un coup, se reperent par position — le meme motif est
+ * toujours au meme endroit — et se choisissent d'un seul clic. Meme
+ * raisonnement que le numero en gros sur la carte : ce qui se fait les yeux
+ * ailleurs doit se faire sans lecture attentive.
+ *
+ * Se corrige d'un clic : choisir un autre bouton remplace le choix, il n'y a
+ * pas d'etat coche/decoche a comprendre.
+ */
+function ChoixBoutons({ options, valeur, surChoisir, enCours }) {
+    return (
+        <div style={styles.groupeChoix} role="radiogroup">
+            {options.map((o) => (
+                <button
+                    key={o.valeur}
+                    type="button"
+                    onClick={() => surChoisir(o.valeur)}
+                    disabled={enCours}
+                    role="radio"
+                    aria-checked={valeur === o.valeur}
+                    style={valeur === o.valeur ? styles.choixActif : styles.choix}
+                >{o.texte}</button>
+            ))}
+        </div>
     );
 }
 
@@ -568,45 +731,29 @@ function PanneauQualification({ tache, surValidee, surAnnuler, surErreurDonnees 
         <form onSubmit={valider} style={styles.panneau}>
             <div style={styles.panneauTitre}>Je suis en train d’appeler le client</div>
 
-            <div style={styles.panneauRangee}>
-                <label style={styles.panneauChamp}>
-                    <span style={styles.panneauEtiquette}>Problème rencontré</span>
-                    <select
-                        value={probleme}
-                        onChange={(e) => setProbleme(e.target.value)}
-                        style={styles.panneauSaisie}
-                        disabled={enCours}
-                    >
-                        <option value="">— choisir —</option>
-                        {PROBLEMES_APPEL.map((p) => (
-                            <option key={p.valeur} value={p.valeur}>{p.texte}</option>
-                        ))}
-                    </select>
-                </label>
+            <div style={styles.panneauEtiquette}>Problème rencontré</div>
+            <ChoixBoutons
+                options={PROBLEMES_APPEL}
+                valeur={probleme}
+                surChoisir={setProbleme}
+                enCours={enCours}
+            />
 
-                <label style={styles.panneauChamp}>
-                    <span style={styles.panneauEtiquette}>Issue</span>
-                    <select
-                        value={issue}
-                        onChange={(e) => setIssue(e.target.value)}
-                        style={styles.panneauSaisie}
-                        disabled={enCours}
-                    >
-                        <option value="">— choisir —</option>
-                        {ISSUES_APPEL.map((i) => (
-                            <option key={i.valeur} value={i.valeur}>{i.texte}</option>
-                        ))}
-                    </select>
-                </label>
-            </div>
+            <div style={styles.panneauEtiquette}>Issue</div>
+            <ChoixBoutons
+                options={ISSUES_APPEL}
+                valeur={issue}
+                surChoisir={setIssue}
+                enCours={enCours}
+            />
 
-            <label style={styles.panneauChamp}>
+            <label style={styles.panneauChampCommentaire}>
                 <span style={styles.panneauEtiquette}>Commentaire (facultatif)</span>
                 <textarea
                     value={commentaire}
                     onChange={(e) => setCommentaire(e.target.value)}
                     rows={2}
-                    style={{ ...styles.panneauSaisie, resize: 'vertical' }}
+                    style={styles.panneauSaisie}
                     disabled={enCours}
                 />
             </label>
@@ -656,10 +803,9 @@ const styles = {
         border: 'none', borderRadius: 8,
         padding: '7px 14px', cursor: 'pointer', whiteSpace: 'nowrap',
     },
-    panneBas: { padding: '14px 16px', marginTop: 18, background: C.redBg, borderColor: '#EBC7C1', color: C.red, fontSize: 14 },
+    panneBas: { padding: '14px 16px', marginTop: 12, background: C.redBg, borderColor: '#EBC7C1', color: C.red, fontSize: 14 },
     panneDetail: { marginTop: 5, fontSize: 13.5 },
-    horsHeures: { fontSize: 13, color: C.soft, margin: '18px 2px 0' },
-    viePaisible: { fontSize: 13, color: C.soft, margin: '0 2px 14px' },
+    piedTasker: { fontSize: 13, color: C.soft, margin: '18px 2px 0' },
     ligne: { padding: '14px 16px', marginBottom: 10 },
     ligneFaite: { opacity: 0.55, borderColor: C.line },
     corps: { display: 'flex', gap: 14, alignItems: 'flex-start' },
@@ -684,28 +830,73 @@ const styles = {
     },
     ligneBas: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6, fontSize: 13.5, color: C.soft },
     note: { marginTop: 12, fontSize: 13, color: C.soft },
+    qualifClose: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 },
+    qualifCommentaire: { fontSize: 13.5, color: C.ink, whiteSpace: 'pre-wrap' },
+
+    // L'acces a l'archive : un bouton texte, pas une carte — il ne doit pas
+    // concurrencer la file, juste etre trouvable.
+    boutonHistorique: {
+        font: `600 13px ${font}`, color: C.soft, background: 'transparent',
+        border: 'none', padding: 0, margin: '14px 2px 0', cursor: 'pointer',
+        textDecoration: 'underline', textUnderlineOffset: 3,
+    },
+    historique: { marginTop: 16 },
+    historiqueHaut: {
+        display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
+        marginBottom: 10,
+    },
+    historiqueTitre: {
+        fontSize: 11.5, textTransform: 'uppercase', letterSpacing: '0.06em',
+        color: C.soft, fontWeight: 700,
+    },
+    historiqueDate: {
+        font: `14px ${font}`, color: C.ink, padding: '7px 10px',
+        border: `1px solid ${C.sageLine}`, borderRadius: 8,
+        background: C.card, outlineColor: C.forest,
+    },
+    historiqueAide: { fontSize: 13, color: C.soft, margin: '4px 2px 8px' },
 
     // Le panneau de qualification, dans la carte de la tache. Fond et bordure
     // sauge comme le formulaire de tache : c'est une saisie, pas une alerte.
+    //
+    // TOUT EST PLUS GROS QUE LE RESTE DE L'ECRAN, et c'est voulu (retour du
+    // 13/08/2026) : Jay le remplit le telephone a l'oreille, en parlant a un
+    // client. Meme raisonnement que le numero en 22 px sur la carte — ce qui
+    // se fait les yeux ailleurs doit se voir sans lecture attentive. Ne pas
+    // « harmoniser » ces tailles vers le bas.
     panneau: {
-        marginTop: 14, padding: '14px 16px', cursor: 'default',
+        marginTop: 14, padding: '18px 20px', cursor: 'default',
         background: '#FBFCFA', border: `1px solid ${C.sageLine}`, borderRadius: 10,
     },
-    panneauTitre: { font: `700 15px ${font}`, color: C.ink, marginBottom: 12 },
-    panneauRangee: { display: 'flex', gap: 12, flexWrap: 'wrap' },
-    panneauChamp: { display: 'flex', flexDirection: 'column', flex: 1, minWidth: 200, marginBottom: 12 },
-    panneauEtiquette: { fontSize: 12, color: C.soft, marginBottom: 5 },
+    panneauTitre: { font: `700 19px ${font}`, color: C.ink, marginBottom: 14 },
+    panneauEtiquette: {
+        display: 'block', fontSize: 13, textTransform: 'uppercase',
+        letterSpacing: '0.05em', fontWeight: 700, color: C.soft, marginBottom: 8,
+    },
+    groupeChoix: { display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 16 },
+    choix: {
+        font: `600 15.5px ${font}`, color: C.ink, background: C.card,
+        border: `1.5px solid ${C.sageLine}`, borderRadius: 10,
+        padding: '12px 18px', cursor: 'pointer', textAlign: 'left',
+    },
+    choixActif: {
+        font: `700 15.5px ${font}`, color: '#FFFFFF', background: C.forest,
+        border: `1.5px solid ${C.forest}`, borderRadius: 10,
+        padding: '12px 18px', cursor: 'pointer', textAlign: 'left',
+    },
+    panneauChampCommentaire: { display: 'block', marginBottom: 14 },
     panneauSaisie: {
-        font: `14px ${font}`, color: C.ink, padding: '9px 11px',
+        font: `15px/1.5 ${font}`, color: C.ink, padding: '11px 13px',
         border: `1px solid ${C.sageLine}`, borderRadius: 8,
         background: C.card, outlineColor: C.forest, width: '100%',
+        resize: 'vertical',
     },
-    panneauErreur: { color: C.red, fontSize: 13.5, marginBottom: 10 },
+    panneauErreur: { color: C.red, fontSize: 14, marginBottom: 10 },
     panneauActions: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' },
     panneauBouton: {
-        font: `600 14px ${font}`, color: '#FFFFFF', background: C.forest,
-        border: 'none', borderRadius: 8, padding: '9px 16px', cursor: 'pointer',
+        font: `700 15.5px ${font}`, color: '#FFFFFF', background: C.forest,
+        border: 'none', borderRadius: 10, padding: '12px 22px', cursor: 'pointer',
     },
     panneauBoutonInactif: { background: C.sageLine, color: C.soft, cursor: 'default' },
-    panneauRaison: { fontSize: 13, color: C.amber },
+    panneauRaison: { fontSize: 13.5, color: C.amber },
 };

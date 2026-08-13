@@ -333,7 +333,7 @@ n'apparaissent pas dans l'onglet Mails, seulement dans la timeline de la fiche.
 **La qualification des appels vit sur `interactions`, pas sur `taches`**
 (migration 005, retour de démo du 11/08/2026) : `qualif_probleme` ∈
 `livraison` | `produits` | `information` | `grattage` | `paiement` |
-`satisfaction` | `sans_suite`, `qualif_issue` ∈ `resolu` | `en_cours`,
+`satisfaction` | `autre` | `sans_suite`, `qualif_issue` ∈ `resolu` | `en_cours`,
 `qualif_commentaire` en texte libre. `sans_suite` est la sortie pour ce qui
 n'est pas un client — démarcheur, faux numéro, sans réponse : sans elle, ces
 tâches seraient inclôturables, le panneau étant obligatoire. **Sans `CHECK`
