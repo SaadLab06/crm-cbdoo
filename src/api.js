@@ -183,6 +183,33 @@ export const changerStatutRetour = (id, statut) =>
 export const supprimerRetour = (id) =>
     appelerApi(`/api/retours/${id}`, { methode: 'DELETE' });
 
+// --- Renvois ---------------------------------------------------------
+//
+// LE CRM ECRIT, IL NE LIT JAMAIS LE SHEET. Jay saisit, modifie, coche
+// « traite » et supprime ici ; n8n repercutera vers le Google Sheet en
+// etape 2 (webhooks a venir, relais cote serveur). Une modification faite
+// directement dans le Sheet ne remontera jamais — assume. La suppression
+// est la DEUXIEME exception nommee a la regle « aucun DELETE »
+// (db/grants.sql, section 6 ter), derriere la meme confirmation en deux
+// temps que les retours.
+
+/** Le tableau ; `q` filtre par nom (fiche ou libre) et numero de commande. */
+export const lireRenvois = (q) =>
+    appelerApi(`/api/renvois?q=${encodeURIComponent(q ?? '')}`);
+
+/** Noter un renvoi. Le serveur exige produits et date_renvoi. */
+export const creerRenvoi = (champs) =>
+    appelerApi('/api/renvois', { methode: 'POST', corps: champs });
+
+/** Modification PARTIELLE : seuls les champs envoyes bougent. La bascule du
+ *  traite passe par ici, en n'envoyant que { traite }. */
+export const modifierRenvoi = (id, champs) =>
+    appelerApi(`/api/renvois/${id}`, { methode: 'PATCH', corps: champs });
+
+/** Effacer une ligne — APRES la confirmation explicite de l'ecran. */
+export const supprimerRenvoi = (id) =>
+    appelerApi(`/api/renvois/${id}`, { methode: 'DELETE' });
+
 // --- Ecriture (etape 2) ----------------------------------------------
 //
 // Les trois seules ecritures de l'appli. crm_web n'a INSERT et UPDATE que sur

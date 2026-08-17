@@ -24,6 +24,7 @@ import Commandes from './Commandes.jsx';
 import Telephone from './Telephone.jsx';
 import Mails from './Mails.jsx';
 import Retours from './Retours.jsx';
+import Renvois from './Renvois.jsx';
 import Fiche from './Fiche.jsx';
 
 /**
@@ -60,7 +61,7 @@ const ONGLETS = [
     { id: 'telephone', libelle: 'Téléphone', actif: true },
     { id: 'mails', libelle: 'Mails', actif: true },
     { id: 'retours', libelle: 'Retours', actif: true },
-    { id: 'renvois', libelle: 'Renvois', actif: false },   // Lot 6
+    { id: 'renvois', libelle: 'Renvois', actif: true },
     { id: 'chrono', libelle: 'Chronopost', actif: false }, // Lot 6
     { id: 'avis', libelle: 'Avis', actif: false },         // Lot 7
     { id: 'regles', libelle: 'Règles SAV', actif: false }, // Lot 6
@@ -113,7 +114,7 @@ export default function Accueil({
         setEcran((precedent) => ({
             nom: 'fiche',
             clientId,
-            origine: ['clients', 'commandes', 'telephone', 'mails'].includes(precedent.nom)
+            origine: ['clients', 'commandes', 'telephone', 'mails', 'renvois'].includes(precedent.nom)
                 ? precedent.nom : 'file',
         }));
     }, []);
@@ -197,6 +198,12 @@ export default function Accueil({
                 {ecran.nom === 'retours' && (
                     <Retours surErreurDonnees={surErreurDonnees} />
                 )}
+                {ecran.nom === 'renvois' && (
+                    <Renvois
+                        surOuvrirFiche={ouvrirFiche}
+                        surErreurDonnees={surErreurDonnees}
+                    />
+                )}
                 {ecran.nom === 'fiche' && (
                     <Fiche
                         clientId={ecran.clientId}
@@ -207,6 +214,7 @@ export default function Accueil({
                             commandes: '← Retour aux commandes',
                             telephone: '← Retour au téléphone',
                             mails: '← Retour aux mails',
+                            renvois: '← Retour aux renvois',
                         }[ecran.origine] ?? '← Retour à la file'}
                         surErreurDonnees={surErreurDonnees}
                     />

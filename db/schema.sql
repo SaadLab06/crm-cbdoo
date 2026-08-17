@@ -336,7 +336,10 @@ CREATE TABLE public.renvois (
     cause text,
     date_renvoi date,
     statut text DEFAULT 'À expédier'::text,
-    sheet_ligne_id text
+    sheet_ligne_id text,
+    commande_numero text,
+    client_nom text,
+    traite boolean DEFAULT false NOT NULL
 );
 
 
@@ -875,6 +878,20 @@ CREATE UNIQUE INDEX interactions_gmail_message_id_uniq ON public.interactions US
 --
 
 CREATE INDEX interactions_gmail_thread_id_idx ON public.interactions USING btree (gmail_thread_id) WHERE (gmail_thread_id IS NOT NULL);
+
+
+--
+-- Name: renvois_commande_numero_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX renvois_commande_numero_idx ON public.renvois USING btree (commande_numero);
+
+
+--
+-- Name: renvois_date_renvoi_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX renvois_date_renvoi_idx ON public.renvois USING btree (date_renvoi DESC);
 
 
 --

@@ -236,17 +236,19 @@ Fonctions : `identifier_appelant(text)`, `prochain_sms_a_envoyer()`.
 
 - `SELECT` sur les 11 tables et les 3 vues
 - `INSERT, UPDATE` sur `clients`, `taches`, `interactions`
-- `INSERT, UPDATE, DELETE` sur `retours` — la **seule** table avec `DELETE`
+- `INSERT, UPDATE, DELETE` sur `retours` **et** `renvois` — les deux seules
+  tables avec `DELETE`
 - `INSERT` seul sur `sms_sortants` (n8n gère `pris_le` et `envoye_le`)
 - `USAGE` sur les séquences correspondantes
-- **aucun `DELETE`, nulle part — à une exception nommée près : `retours`.**
-  La règle protège des cascades au départ de `clients` ; `retours` est une
-  ligne **feuille** saisie entièrement à la main (aucune table ne la
-  référence, aucun autre écrivain), et une erreur de frappe doit pouvoir
-  être effacée — derrière une confirmation explicite à l'écran. Ce n'est
-  **pas** un assouplissement général : toute nouvelle demande de `DELETE` se
-  justifie ligne à ligne, comme celle-ci. Le raisonnement complet est dans
-  `db/grants.sql`.
+- **aucun `DELETE`, nulle part — à deux exceptions nommées près : `retours`
+  et `renvois`.** La règle protège des cascades au départ de `clients` ;
+  ces deux tables sont des lignes **feuilles** tenues à la main par Jay
+  dans l'appli, seule écrivaine (aucune table ne les référence — l'import
+  Sheet des renvois était un one-shot terminé), et une erreur de frappe
+  doit pouvoir être effacée — derrière une confirmation explicite à
+  l'écran. Ce n'est **pas** un assouplissement général : toute nouvelle
+  demande de `DELETE` se justifie ligne à ligne, comme ces deux-là. Le
+  raisonnement complet est dans `db/grants.sql` (sections 6 bis et 6 ter).
 
 `grants.sql` doit être **rejouable sans effet de bord**. Aucune règle
 `ALTER DEFAULT PRIVILEGES` n'est posée pour `crm_web` : c'est délibéré, il ne reçoit que
@@ -293,6 +295,26 @@ fiche n'est rattachée — le cas le plus fréquent (~6 % de rattachement mesur�
 sur les mails). **Exclusif avec `client_id`, normalisé par le serveur** : une
 fiche rattachée gagne et met le nom libre à NULL ; les deux peuvent être
 nuls. À l'écran, nom de fiche en gras, nom libre en italique maigre.
+
+**`renvois` : le CRM écrit, il ne lit jamais le Sheet** (migration 006,
+appliquée hors dépôt puis versée pour la trace). La table porte 1 432
+lignes importées du Google Sheet « Renvois » par un one-shot n8n à
+déclencheur manuel, terminé — **l'appli est désormais la seule écrivaine**,
+et n8n répercutera chaque écriture vers le Sheet en étape 2 (webhooks à
+venir, emplacements marqués dans les routes). Une modification faite
+directement dans le Sheet ne remonte jamais, c'est assumé.
+`commande_numero` est du **texte libre sans FK** — délibérément pas le
+modèle de `retours.commande_id` : le Sheet ne connaît pas `commandes.id`.
+`transporteur` est libre aussi (le Sheet y range parfois des notes).
+`client_nom` suit le modèle de la migration 004 : exclusif avec
+`client_id`, normalisé par le serveur, les deux peuvent être nuls.
+`traite` (boolean NOT NULL DEFAULT false) est la case à cocher du Sheet ;
+une nouvelle ligne naît non traitée. `date_renvoi` est nullable —
+l'historique n'a souvent pas de date — mais **exigée par le serveur** à la
+création, comme `retours` (migration 003). `statut` est **inutilisée** :
+ni lue ni écrite, elle garde son défaut. `sheet_ligne_id` (UNIQUE, format
+`commande_date`) reste NULL sur les lignes créées par le CRM — l'identité
+Sheet se décidera avec les webhooks.
 
 **Index d'idempotence.** `uq_interactions_source (source_evenement_id, COALESCE(client_id,0))`
 et son jumeau sur `taches`. Toute réaffectation de `client_id` sur ces tables entre en
@@ -532,9 +554,26 @@ l'écran : ce serait une fausse promesse.
   rattachée met le nom libre à NULL (normalisation serveur).
 - `PATCH /api/retours/:id` — le **statut seul**, liste blanche, menu déroulant
   dans le tableau.
-- `DELETE /api/retours/:id` — **la seule suppression de toute l'appli**
-  (exception nommée, voir section 4), derrière une confirmation explicite à
-  l'écran : un clic seul n'efface jamais.
+- `DELETE /api/retours/:id` — suppression derrière une confirmation explicite
+  à l'écran : un clic seul n'efface jamais (exception nommée, voir section 4).
+
+**Renvois** — tableau au gabarit des Retours, trié `date_renvoi DESC NULLS
+LAST, id DESC` (l'historique sans date coule en bas ; pas de `cree_le` sur
+cette table, l'id départage). Sens unique CRM → Sheet, voir section 4.
+- `GET /api/renvois?q=` — la liste (limite 200 + mention « tronquée », pas de
+  pagination) ; `q` filtre par nom **des deux côtés** (fiche et `client_nom`
+  libre) **et** par `commande_numero`.
+- `POST /api/renvois` — création. `produits` et `date_renvoi` exigés ; tout
+  le reste facultatif (fiche OU nom libre — normalisation serveur, la fiche
+  gagne —, commande en texte libre, transporteur libre, cause). `traite`
+  n'est pas accepté : une ligne naît non traitée.
+- `PATCH /api/renvois/:id` — modification **partielle**, liste blanche :
+  l'édition d'une ligne (le formulaire envoie tout — `client_id` et
+  `client_nom` voyagent obligatoirement ensemble, le serveur refuse l'un
+  sans l'autre) et la bascule de `traite` (la case n'envoie que lui, PATCH
+  immédiat, retour visuel à l'état réel en cas d'échec).
+- `DELETE /api/renvois/:id` — la deuxième exception nommée (voir section 4),
+  même confirmation en deux temps que les retours.
 
 **Actualisation** — `GET /api/pouls` : compteurs et dates **uniquement**, aucune
 donnée métier, regroupés par écran. Les écrans ne se rafraîchissent pas seuls :
@@ -653,17 +692,20 @@ constante de module passée en props, pas un état — le flux de données de ch
 Son modèle de données diffère de la base : commandes imbriquées dans le client,
 téléphones au format national. **La base fait foi.**
 
-Dix onglets. **Six sont actifs** : File du jour, Clients, Commandes, Téléphone,
+Dix onglets. **Sept sont actifs** : File du jour, Clients, Commandes, Téléphone,
 **Mails** — sorti du Lot 5 le 07/08/2026, l'ordre des lots ayant été réordonné
 hors dépôt ; ingestion Gmail en production, vue conversation, réponse et état
-« traité » en place — et **Retours** — tableau saisi entièrement à la main,
-sans API transporteur ni n8n. Le brouillon IA que le prototype montre sur
-l'onglet Mails reste hors périmètre (Lot 6), et le `SourceTag` « statuts suivis
-via API transporteurs » de son onglet Retours n'est **pas** repris : fausse
-promesse.
+« traité » en place —, **Retours** — tableau saisi entièrement à la main,
+sans API transporteur ni n8n — et **Renvois** (17/08/2026) — le CRM écrit,
+n8n répercutera vers le Google Sheet en étape 2, le Sheet ne remonte jamais.
+Le brouillon IA que le prototype montre sur l'onglet Mails reste hors
+périmètre (Lot 6), le `SourceTag` « statuts suivis via API transporteurs »
+de son onglet Retours n'est **pas** repris, et le « Alimenté automatiquement
+depuis le Google Sheet » de son onglet Renvois non plus — il dit l'**inverse**
+du sens retenu. Fausses promesses dans les deux cas.
 
-Les quatre autres — Règles SAV, Renvois, Chronopost, Avis — appartiennent
-aux lots suivants. **On les masque** derrière `actif: false` dans `Accueil.jsx`,
+Les trois autres — Règles SAV, Chronopost, Avis — appartiennent aux lots
+suivants. **On les masque** derrière `actif: false` dans `Accueil.jsx`,
 sans supprimer le code. Ni visibles-mais-vides (Jay cliquerait dans le vide et
 perdrait confiance), ni livrés (rien ne remplit ces tables, et certaines
 n'existent même pas).

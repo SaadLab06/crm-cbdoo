@@ -29,7 +29,7 @@
 --   instruction PASSWORD n'y figure, et le bloc DO ne recree pas un role
 --   existant.
 --
--- POURQUOI AUCUN DELETE — A UNE EXCEPTION NOMMEE PRES : retours
+-- POURQUOI AUCUN DELETE — A DEUX EXCEPTIONS NOMMEES PRES : retours, renvois
 --   Les cles etrangeres de ce schema sont heterogenes. interactions, taches
 --   et retours sont en ON DELETE CASCADE ; commandes et renvois en
 --   ON DELETE SET NULL. Une seule suppression de fiche client detruirait donc
@@ -38,14 +38,17 @@
 --   L'appli est utilisee par une personne seule, sous pression, au telephone.
 --   Retirer le droit vaut mieux que promettre de ne pas s'en servir.
 --
---   L'EXCEPTION : DELETE sur retours, et sur retours SEULEMENT (section
---   6 bis). Le danger decrit ci-dessus est celui des CASCADES au depart de
---   clients ; retours est une ligne FEUILLE — aucune table ne la reference,
---   sa suppression n'entraine rien. C'est un tableau saisi entierement a la
---   main (aucun n8n, aucune API) : une erreur de frappe doit pouvoir etre
---   effacee. L'ecran exige une confirmation explicite avant l'appel.
+--   LES EXCEPTIONS : DELETE sur retours (section 6 bis) et sur renvois
+--   (section 6 ter), et sur elles seulement. Le danger decrit ci-dessus est
+--   celui des CASCADES au depart de clients ; retours et renvois sont des
+--   lignes FEUILLES — aucune table ne les reference, leur suppression
+--   n'entraine rien. Ce sont deux tableaux tenus a la main par Jay dans
+--   l'appli, qui en est le seul ecrivain (l'import Sheet des renvois etait
+--   un one-shot a declencheur manuel, termine — verifie le 17/08/2026) :
+--   une erreur de frappe doit pouvoir etre effacee. L'ecran exige une
+--   confirmation explicite avant chaque appel.
 --   Ce n'est PAS un assouplissement general : toute nouvelle demande de
---   DELETE se justifie ligne a ligne, comme celle-ci.
+--   DELETE se justifie ligne a ligne, comme ces deux-la.
 --
 --   Il n'y a pas non plus de TRUNCATE : il ignore les triggers et les regles
 --   de cle etrangere, et ne se recupere pas.
@@ -236,6 +239,24 @@ GRANT INSERT, UPDATE, DELETE ON TABLE public.retours TO crm_web;
 
 
 -- ---------------------------------------------------------------------
+-- 6 ter. renvois : la DEUXIEME exception DELETE, justifiee ligne a ligne.
+--    Onglet Renvois — le CRM ecrit, il ne lit jamais le Sheet : Jay saisit,
+--    modifie, coche « traite » et supprime dans l'appli ; n8n repercutera
+--    vers le Google Sheet (etape 2, webhooks a venir). Le Sheet ne remonte
+--    jamais — l'import des 1 432 lignes historiques etait un one-shot a
+--    declencheur manuel, il ne tournera plus : l'appli est desormais le
+--    SEUL ecrivain de cette table.
+--    Ligne FEUILLE : aucune table ne reference renvois (verifie au schema —
+--    sa seule cle etrangere SORT vers clients, en SET NULL). La suppression
+--    d'une ligne n'entraine aucune cascade, et l'ecran exige une
+--    confirmation explicite en deux temps avant l'appel.
+--    UPDATE couvre l'edition d'une ligne et la bascule de `traite` —
+--    l'equivalent de la case a cocher du Sheet.
+-- ---------------------------------------------------------------------
+GRANT INSERT, UPDATE, DELETE ON TABLE public.renvois TO crm_web;
+
+
+-- ---------------------------------------------------------------------
 -- 7. sms_sortants : INSERT seul, jamais UPDATE.
 --    L'appli depose un SMS dans la file, et c'est tout. Les colonnes pris_le,
 --    envoye_le, tentatives et erreur appartiennent au couple
@@ -250,7 +271,7 @@ GRANT INSERT ON TABLE public.sms_sortants TO crm_web;
 
 
 -- ---------------------------------------------------------------------
--- 8. Sequences : USAGE sur les cinq tables ou l'appli insere.
+-- 8. Sequences : USAGE sur les six tables ou l'appli insere.
 --    Sans USAGE, un INSERT sur une colonne id en DEFAULT nextval(...) echoue
 --    avec « permission denied for sequence », alors meme que l'INSERT sur la
 --    table est accorde. Piege classique, message peu parlant.
@@ -264,7 +285,8 @@ GRANT USAGE ON SEQUENCE
     public.taches_id_seq,
     public.interactions_id_seq,
     public.sms_sortants_id_seq,
-    public.retours_id_seq
+    public.retours_id_seq,
+    public.renvois_id_seq
 TO crm_web;
 
 

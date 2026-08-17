@@ -1988,6 +1988,279 @@ app.delete('/api/retours/:id', exigerSession, async (req, res) => {
     }
 });
 
+
+// ---------------------------------------------------------------------
+// 4 sexies. RENVOIS — le CRM ecrit, il ne lit jamais le Sheet.
+//
+// La table porte 1 432 lignes importees du Google Sheet « Renvois » par un
+// workflow n8n a DECLENCHEUR MANUEL, un one-shot termine (verifie le
+// 17/08/2026) : l'appli est desormais le SEUL ecrivain. Le sens unique est
+// assume — une modification faite directement dans le Sheet ne remontera
+// jamais.
+//
+// ETAPE 2 A VENIR : chaque ecriture (creation, modification, bascule du
+// traite, suppression) sera RELAYEE au Sheet par un webhook n8n, apres
+// l'ecriture en base — meme modele que l'envoi de mails. Les URLs seront
+// fournies plus tard ; l'emplacement du relais est marque dans chaque
+// route, rien n'est code d'ici la.
+//
+// commande_numero est du TEXTE LIBRE, sans cle etrangere — deliberement pas
+// le modele de retours.commande_id : le Sheet ne connait pas commandes.id
+// et son historique porte des numeros de toutes formes. Le transporteur
+// aussi est libre : le Sheet y range parfois des notes (« on profite de sa
+// commande 450699 pour envoyer avec »).
+//
+// statut ('À expédier' par defaut) est INUTILISEE : ni lue, ni ecrite.
+// sheet_ligne_id reste NULL sur les lignes creees ici — l'identite Sheet se
+// decidera avec les webhooks (etape 2).
+// ---------------------------------------------------------------------
+
+const LIMITE_RENVOIS = 200;
+const LIMITE_TEXTE_RENVOI = 2_000;
+
+/** Controle d'une date AAAA-MM-JJ par aller-retour — new Date('2026-02-30')
+ *  ne leve pas, il CORRIGE en silence, d'ou la comparaison. */
+function dateValide(saisie) {
+    if (typeof saisie !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(saisie)) return false;
+    const d = new Date(`${saisie}T00:00:00Z`);
+    return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === saisie;
+}
+
+/**
+ * GET /api/renvois?q=… — le tableau, trie par date de renvoi decroissante.
+ *
+ * NULLS LAST : l'historique importe du Sheet n'a souvent pas de date, il
+ * coule en bas sans casser l'ordre. id DESC departage — la table n'a pas de
+ * cree_le, l'id d'insertion est le seul ordre d'arrivee disponible.
+ *
+ * La recherche porte sur le nom DES DEUX COTES (fiche et texte libre) ET
+ * sur commande_numero — avec 1 432 lignes, c'est elle l'outil de rappel.
+ * Meme nommage de reponse que les retours : client_nom = la FICHE,
+ * nom_libre = le texte tape.
+ */
+app.get('/api/renvois', exigerSession, async (req, res) => {
+    const saisie = String(req.query.q ?? '').trim();
+    const sansRecherche = saisie.length === 0;
+    const motif = echapperLike(saisie);
+
+    try {
+        const { rows } = await pool.query(
+            `SELECT r.id, r.client_id, cl.nom AS client_nom,
+                    r.client_nom AS nom_libre,
+                    r.commande_numero, r.transporteur, r.produits, r.cause,
+                    r.date_renvoi, r.traite
+               FROM renvois r
+               LEFT JOIN clients cl ON cl.id = r.client_id
+              WHERE $2::boolean
+                 OR cl.nom ILIKE '%' || $3 || '%' ESCAPE '\\'
+                 OR r.client_nom ILIKE '%' || $3 || '%' ESCAPE '\\'
+                 OR r.commande_numero ILIKE '%' || $3 || '%' ESCAPE '\\'
+              ORDER BY r.date_renvoi DESC NULLS LAST, r.id DESC
+              LIMIT $1`,
+            [LIMITE_RENVOIS, sansRecherche, motif]
+        );
+        res.json({ renvois: rows, tronque: rows.length >= LIMITE_RENVOIS });
+    } catch (err) {
+        console.error('[renvois] liste impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * Le tronc commun POST / PATCH : valider et normaliser les champs recus.
+ *
+ * Rend { erreur } ou { champs } — un objet ne contenant QUE les champs
+ * presents dans la requete, normalises. Le POST exige ensuite ce qui est
+ * obligatoire a la creation ; le PATCH applique tel quel (modification
+ * partielle, seuls les champs envoyes bougent).
+ *
+ * La regle d'exclusivite client est NORMALISEE ici, comme aux retours : une
+ * fiche rattachee gagne, le nom libre passe a NULL. Rattacher une fiche en
+ * edition efface donc le nom libre, et inversement.
+ */
+function normaliserRenvoi(c) {
+    const champs = {};
+
+    if ('client_id' in c) {
+        const clientId = c.client_id ?? null;
+        if (clientId !== null && (!Number.isInteger(clientId) || clientId <= 0)) {
+            return { erreur: 'client invalide' };
+        }
+        champs.client_id = clientId;
+    }
+    if ('client_nom' in c) {
+        const nomLibre = typeof c.client_nom === 'string' && c.client_nom.trim().length > 0
+            ? c.client_nom.trim() : null;
+        if (nomLibre !== null && nomLibre.length > LIMITE_TEXTE_RENVOI) {
+            return { erreur: 'texte trop long' };
+        }
+        champs.client_nom = nomLibre;
+    }
+    // L'exclusivite : la fiche gagne. Elle s'applique des qu'un des deux
+    // champs est envoye — le formulaire envoie toujours les deux ensemble.
+    if (champs.client_id != null) champs.client_nom = null;
+
+    for (const nom of ['commande_numero', 'transporteur', 'cause']) {
+        if (!(nom in c)) continue;
+        const valeur = typeof c[nom] === 'string' && c[nom].trim().length > 0
+            ? c[nom].trim() : null;
+        if (valeur !== null && valeur.length > LIMITE_TEXTE_RENVOI) {
+            return { erreur: 'texte trop long' };
+        }
+        champs[nom] = valeur;
+    }
+
+    if ('produits' in c) {
+        const produits = typeof c.produits === 'string' ? c.produits.trim() : '';
+        if (produits.length === 0) return { erreur: 'les produits renvoyés sont obligatoires' };
+        if (produits.length > LIMITE_TEXTE_RENVOI) return { erreur: 'texte trop long' };
+        champs.produits = produits;
+    }
+
+    // Jamais NULL par ici : l'historique sans date reste tel quel en ne
+    // touchant pas au champ, mais une ligne qui EN a une (ou qui nait) ne
+    // peut pas la perdre — toutes les nouvelles lignes ont une date.
+    if ('date_renvoi' in c) {
+        if (!dateValide(c.date_renvoi)) return { erreur: 'date de renvoi invalide' };
+        champs.date_renvoi = c.date_renvoi;
+    }
+
+    if ('traite' in c) {
+        if (typeof c.traite !== 'boolean') return { erreur: 'traite invalide' };
+        champs.traite = c.traite;
+    }
+
+    return { champs };
+}
+
+/** La fiche rattachee doit exister — 400 parlant plutot que la FK en 503. */
+async function verifierFiche(clientId) {
+    if (clientId == null) return true;
+    const { rows } = await pool.query(`SELECT 1 FROM clients WHERE id = $1`, [clientId]);
+    return rows.length > 0;
+}
+
+/**
+ * POST /api/renvois — noter un renvoi.
+ *
+ * produits et date_renvoi sont EXIGES ICI alors que les colonnes sont
+ * nullables : l'historique du Sheet a le droit d'etre troue, pas une saisie
+ * neuve — meme partage base/serveur que les retours (migration 003). Tout
+ * le reste est facultatif : client (fiche OU texte libre), commande (texte
+ * libre), transporteur, cause. `traite` n'est PAS accepte a la creation :
+ * une nouvelle ligne nait non traitee, c'est le DEFAULT de la base.
+ */
+app.post('/api/renvois', exigerSession, express.json({ limit: '16kb' }), async (req, res) => {
+    const { erreur, champs } = normaliserRenvoi(req.body ?? {});
+    if (erreur) return res.status(400).json({ erreur });
+    if (!('produits' in champs)) {
+        return res.status(400).json({ erreur: 'les produits renvoyés sont obligatoires' });
+    }
+    if (!('date_renvoi' in champs)) {
+        return res.status(400).json({ erreur: 'la date de renvoi est obligatoire' });
+    }
+
+    try {
+        if (!(await verifierFiche(champs.client_id ?? null))) {
+            return res.status(400).json({ erreur: 'fiche client introuvable' });
+        }
+
+        const { rows } = await pool.query(
+            `INSERT INTO renvois
+                    (client_id, client_nom, commande_numero, transporteur,
+                     produits, cause, date_renvoi)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             RETURNING id`,
+            [champs.client_id ?? null, champs.client_nom ?? null,
+             champs.commande_numero ?? null, champs.transporteur ?? null,
+             champs.produits, champs.cause ?? null, champs.date_renvoi]
+        );
+        // ETAPE 2 : relais de la creation vers le Sheet (webhook n8n), ici.
+        res.status(201).json({ ok: true, id: rows[0].id });
+    } catch (err) {
+        console.error('[renvois] creation impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * PATCH /api/renvois/:id — modification PARTIELLE : seuls les champs envoyes
+ * bougent. Deux usages, une seule route : l'edition d'une ligne (le
+ * formulaire envoie tout) et la bascule du traite (la case n'envoie que
+ * lui) — l'equivalent de la case a cocher du Sheet.
+ *
+ * Le SET est construit champ par champ a partir de la liste blanche de
+ * normaliserRenvoi() : rien d'autre ne peut passer, et les valeurs
+ * voyagent toutes en parametres.
+ */
+app.patch('/api/renvois/:id', exigerSession, express.json({ limit: '16kb' }), async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+
+    const { erreur, champs } = normaliserRenvoi(req.body ?? {});
+    if (erreur) return res.status(400).json({ erreur });
+    const noms = Object.keys(champs);
+    if (noms.length === 0) {
+        return res.status(400).json({ erreur: 'aucun champ a modifier' });
+    }
+    // client_id et client_nom se modifient ENSEMBLE — l'exclusivite de
+    // normaliserRenvoi() ne peut s'arbitrer qu'en voyant les deux. Un nom
+    // libre envoye seul s'ajouterait a une fiche restee rattachee en base.
+    // La bascule du traite n'envoie ni l'un ni l'autre : elle passe.
+    if (('client_id' in champs) !== ('client_nom' in champs)) {
+        return res.status(400).json({ erreur: 'client_id et client_nom se modifient ensemble' });
+    }
+
+    try {
+        if ('client_id' in champs && !(await verifierFiche(champs.client_id))) {
+            return res.status(400).json({ erreur: 'fiche client introuvable' });
+        }
+
+        const affectations = noms.map((nom, i) => `${nom} = $${i + 2}`).join(', ');
+        const { rows } = await pool.query(
+            `UPDATE renvois SET ${affectations} WHERE id = $1 RETURNING id`,
+            [id, ...noms.map((nom) => champs[nom])]
+        );
+        if (rows.length === 0) {
+            return res.status(404).json({ erreur: 'renvoi introuvable' });
+        }
+        // ETAPE 2 : relais de la modification vers le Sheet (webhook n8n), ici.
+        res.json({ ok: true, id: rows[0].id });
+    } catch (err) {
+        console.error('[renvois] modification impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * DELETE /api/renvois/:id — la deuxieme suppression de l'appli, exception
+ * nommee comme celle des retours : ligne FEUILLE (rien ne reference
+ * renvois), appli seule ecrivaine, confirmation explicite en deux temps a
+ * l'ecran. Le raisonnement complet est dans db/grants.sql, section 6 ter.
+ */
+app.delete('/api/renvois/:id', exigerSession, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+
+    try {
+        const { rows } = await pool.query(
+            `DELETE FROM renvois WHERE id = $1 RETURNING id`, [id]
+        );
+        if (rows.length === 0) {
+            return res.status(404).json({ erreur: 'renvoi introuvable' });
+        }
+        // ETAPE 2 : relais de la suppression vers le Sheet (webhook n8n), ici.
+        res.json({ ok: true });
+    } catch (err) {
+        console.error('[renvois] suppression impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
 /**
  * GET /api/commandes — les dernieres commandes, en tableau.
  *
