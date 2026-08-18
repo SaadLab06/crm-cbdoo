@@ -300,9 +300,16 @@ nuls. À l'écran, nom de fiche en gras, nom libre en italique maigre.
 appliquée hors dépôt puis versée pour la trace). La table porte 1 432
 lignes importées du Google Sheet « Renvois » par un one-shot n8n à
 déclencheur manuel, terminé — **l'appli est désormais la seule écrivaine**,
-et n8n répercutera chaque écriture vers le Sheet en étape 2 (webhooks à
-venir, emplacements marqués dans les routes). Une modification faite
-directement dans le Sheet ne remonte jamais, c'est assumé.
+et chaque écriture est répercutée vers le Sheet par trois webhooks n8n
+(`CRM_WEBHOOK_RENVOI_CREER` / `_MODIFIER` / `_SUPPRIMER`, variables
+obligatoires au démarrage ; même secret `CRM_SECRET_WEBHOOK_MAIL` et même
+délai que les mails). **La base d'abord, le Sheet ensuite, jamais de
+rollback** : un échec du relais laisse la ligne en base et l'écran avertit
+Jay (`sheet_ok: false`) — une donnée en base sans son reflet dans le Sheet
+vaut mieux qu'une saisie perdue. n8n retrouve la ligne du Sheet par la
+paire (commande, date) **d'avant** modification — le serveur lit les clés
+avant chaque UPDATE et DELETE. Une modification faite directement dans le
+Sheet ne remonte jamais, c'est assumé.
 `commande_numero` est du **texte libre sans FK** — délibérément pas le
 modèle de `retours.commande_id` : le Sheet ne connaît pas `commandes.id`.
 `transporteur` est libre aussi (le Sheet y range parfois des notes).
@@ -697,7 +704,8 @@ Dix onglets. **Sept sont actifs** : File du jour, Clients, Commandes, Téléphon
 hors dépôt ; ingestion Gmail en production, vue conversation, réponse et état
 « traité » en place —, **Retours** — tableau saisi entièrement à la main,
 sans API transporteur ni n8n — et **Renvois** (17/08/2026) — le CRM écrit,
-n8n répercutera vers le Google Sheet en étape 2, le Sheet ne remonte jamais.
+n8n répercute vers le Google Sheet (webhooks branchés le 18/08/2026), le
+Sheet ne remonte jamais.
 Le brouillon IA que le prototype montre sur l'onglet Mails reste hors
 périmètre (Lot 6), le `SourceTag` « statuts suivis via API transporteurs »
 de son onglet Retours n'est **pas** repris, et le « Alimenté automatiquement

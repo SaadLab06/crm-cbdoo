@@ -51,6 +51,12 @@ const PORT = Number(process.env.CRM_PORT ?? 3000);
 const URL_WEBHOOK_MAIL = process.env.CRM_WEBHOOK_MAIL_ENVOI;
 const URL_WEBHOOK_MAIL_TRAITE = process.env.CRM_WEBHOOK_MAIL_TRAITE;
 const SECRET_WEBHOOK_MAIL = process.env.CRM_SECRET_WEBHOOK_MAIL;
+// Les trois webhooks n8n qui repercutent les RENVOIS vers le Google Sheet
+// (etape 2 de l'onglet Renvois) — memes regles que les mails : POST,
+// authentifies par le MEME secret dans x-crm-secret, reponse { ok: true }.
+const URL_WEBHOOK_RENVOI_CREER = process.env.CRM_WEBHOOK_RENVOI_CREER;
+const URL_WEBHOOK_RENVOI_MODIFIER = process.env.CRM_WEBHOOK_RENVOI_MODIFIER;
+const URL_WEBHOOK_RENVOI_SUPPRIMER = process.env.CRM_WEBHOOK_RENVOI_SUPPRIMER;
 
 const LONGUEUR_SECRET_MINIMALE = 32;
 
@@ -126,6 +132,26 @@ if (!SECRET_WEBHOOK_MAIL) {
         "         crm dans /root/docker-compose.yml. Sa valeur ne doit etre affichee\n" +
         "         nulle part."
     );
+}
+
+// Les trois webhooks renvois, meme politique : l'appli refuse de demarrer
+// mal configuree plutot que d'echouer en silence a la premiere ecriture.
+for (const [nom, url] of [
+    ['CRM_WEBHOOK_RENVOI_CREER', URL_WEBHOOK_RENVOI_CREER],
+    ['CRM_WEBHOOK_RENVOI_MODIFIER', URL_WEBHOOK_RENVOI_MODIFIER],
+    ['CRM_WEBHOOK_RENVOI_SUPPRIMER', URL_WEBHOOK_RENVOI_SUPPRIMER],
+]) {
+    if (!url || !url.startsWith('https://')) {
+        refuser(
+            `${nom} est absente, vide, ou ne commence pas par https://.\n` +
+            "         C'est une des trois URLs de webhook n8n qui repercutent les\n" +
+            "         renvois vers le Google Sheet (onglet Renvois, etape 2). Ajouter\n" +
+            "         la variable dans /root/.env sur le VPS, puis la ligne\n" +
+            "         correspondante au bloc environment: du service crm dans\n" +
+            "         /root/docker-compose.yml — Compose passe les variables une par une.\n" +
+            "         Le secret, lui, est le meme que les mails : CRM_SECRET_WEBHOOK_MAIL."
+        );
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1998,11 +2024,14 @@ app.delete('/api/retours/:id', exigerSession, async (req, res) => {
 // assume — une modification faite directement dans le Sheet ne remontera
 // jamais.
 //
-// ETAPE 2 A VENIR : chaque ecriture (creation, modification, bascule du
-// traite, suppression) sera RELAYEE au Sheet par un webhook n8n, apres
-// l'ecriture en base — meme modele que l'envoi de mails. Les URLs seront
-// fournies plus tard ; l'emplacement du relais est marque dans chaque
-// route, rien n'est code d'ici la.
+// ETAPE 2 BRANCHEE (18/08/2026) : chaque ecriture — creation,
+// modification, bascule du traite, suppression — est RELAYEE au Sheet par
+// un webhook n8n, APRES l'ecriture en base. LA BASE D'ABORD, LE SHEET
+// ENSUITE, et JAMAIS de rollback : si le relais echoue, la ligne reste en
+// base et le front recoit sheet_ok: false pour avertir Jay — une donnee en
+// base sans son reflet dans le Sheet vaut mieux qu'une saisie perdue.
+// n8n retrouve la ligne du Sheet par la paire (commande, date) d'AVANT
+// modification — d'ou la lecture des cles avant l'UPDATE et le DELETE.
 //
 // commande_numero est du TEXTE LIBRE, sans cle etrangere — deliberement pas
 // le modele de retours.commande_id : le Sheet ne connait pas commandes.id
@@ -2024,6 +2053,84 @@ function dateValide(saisie) {
     if (typeof saisie !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(saisie)) return false;
     const d = new Date(`${saisie}T00:00:00Z`);
     return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === saisie;
+}
+
+/**
+ * Relaye une ecriture de renvoi vers le Google Sheet, via n8n.
+ *
+ * Rend true si le Sheet a confirme ({ ok: true }), false sinon — L'ECHEC NE
+ * FAIT JAMAIS ECHOUER LA ROUTE : la base a deja ecrit, et il n'y a pas de
+ * rollback (decision du 18/08/2026). Le front recoit sheet_ok et avertit.
+ * Memes regles que les webhooks mails : meme secret, meme delai, et le
+ * secret ne s'ecrit QUE dans l'en-tete — jamais dans un journal, une
+ * erreur ou une reponse.
+ */
+async function relayerRenvoiSheet(url, corps, action) {
+    try {
+        const reponse = await fetch(url, {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                'x-crm-secret': SECRET_WEBHOOK_MAIL,
+            },
+            body: JSON.stringify(corps),
+            signal: AbortSignal.timeout(DELAI_WEBHOOK_MAIL_MS),
+        });
+        if (!reponse.ok) {
+            console.error(`[renvois] webhook ${action} en erreur, statut`, reponse.status);
+            return false;
+        }
+        const resultat = await reponse.json().catch(() => null);
+        if (resultat?.ok !== true) {
+            console.error(`[renvois] webhook ${action} : réponse inattendue`);
+            return false;
+        }
+        return true;
+    } catch (err) {
+        // TimeoutError = AbortSignal.timeout. err.message ne peut pas
+        // contenir le secret : il ne transite que dans l'en-tete.
+        console.error(
+            `[renvois] webhook ${action} impossible :`,
+            err.name === 'TimeoutError' ? 'délai dépassé' : err.message
+        );
+        return false;
+    }
+}
+
+/**
+ * La ligne relue pour le Sheet, apres ecriture. Les dates partent en
+ * 'AAAA-MM-JJ' calcule par PostgreSQL (to_char) : serialiser un Date JS en
+ * JSON donnerait un horodatage UTC qui glisse d'un jour selon le fuseau.
+ */
+async function lireRenvoiPourSheet(id) {
+    const { rows } = await pool.query(
+        `SELECT r.commande_numero, r.transporteur, r.produits, r.cause,
+                r.traite, r.client_nom AS nom_libre, cl.nom AS nom_fiche,
+                to_char(r.date_renvoi, 'YYYY-MM-DD') AS date_renvoi
+           FROM renvois r
+           LEFT JOIN clients cl ON cl.id = r.client_id
+          WHERE r.id = $1`,
+        [id]
+    );
+    return rows[0] ?? null;
+}
+
+/**
+ * Le corps commun des webhooks creation et modification : la ligne telle
+ * que le Sheet doit la montrer. `client_nom` y porte LE nom a afficher —
+ * celui de la fiche rattachee s'il y en a une, sinon le nom libre : le
+ * Sheet n'a qu'une colonne client et ne connait pas les fiches.
+ */
+function corpsRenvoiSheet(ligne) {
+    return {
+        date_renvoi: ligne.date_renvoi,
+        commande_numero: ligne.commande_numero,
+        client_nom: ligne.nom_fiche ?? ligne.nom_libre,
+        produits: ligne.produits,
+        cause: ligne.cause,
+        transporteur: ligne.transporteur,
+        traite: ligne.traite,
+    };
 }
 
 /**
@@ -2175,8 +2282,13 @@ app.post('/api/renvois', exigerSession, express.json({ limit: '16kb' }), async (
              champs.commande_numero ?? null, champs.transporteur ?? null,
              champs.produits, champs.cause ?? null, champs.date_renvoi]
         );
-        // ETAPE 2 : relais de la creation vers le Sheet (webhook n8n), ici.
-        res.status(201).json({ ok: true, id: rows[0].id });
+
+        // La base d'abord, le Sheet ensuite : l'INSERT est acquis, le
+        // relais peut echouer sans rien defaire.
+        const ligne = await lireRenvoiPourSheet(rows[0].id);
+        const sheetOk = ligne !== null && await relayerRenvoiSheet(
+            URL_WEBHOOK_RENVOI_CREER, corpsRenvoiSheet(ligne), 'création');
+        res.status(201).json({ ok: true, id: rows[0].id, sheet_ok: sheetOk });
     } catch (err) {
         console.error('[renvois] creation impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
@@ -2218,16 +2330,35 @@ app.patch('/api/renvois/:id', exigerSession, express.json({ limit: '16kb' }), as
             return res.status(400).json({ erreur: 'fiche client introuvable' });
         }
 
-        const affectations = noms.map((nom, i) => `${nom} = $${i + 2}`).join(', ');
-        const { rows } = await pool.query(
-            `UPDATE renvois SET ${affectations} WHERE id = $1 RETURNING id`,
-            [id, ...noms.map((nom) => champs[nom])]
+        // LES CLES DU SHEET SONT LES VALEURS D'AVANT MODIFICATION : c'est
+        // avec elles que n8n retrouve la ligne. On les lit avant l'UPDATE —
+        // si Jay change la commande ou la date, l'ancienne paire part en
+        // cle et la nouvelle en valeurs.
+        const avant = await pool.query(
+            `SELECT commande_numero AS cle_commande,
+                    to_char(date_renvoi, 'YYYY-MM-DD') AS cle_date
+               FROM renvois WHERE id = $1`,
+            [id]
         );
-        if (rows.length === 0) {
+        if (avant.rows.length === 0) {
             return res.status(404).json({ erreur: 'renvoi introuvable' });
         }
-        // ETAPE 2 : relais de la modification vers le Sheet (webhook n8n), ici.
-        res.json({ ok: true, id: rows[0].id });
+
+        const affectations = noms.map((nom, i) => `${nom} = $${i + 2}`).join(', ');
+        await pool.query(
+            `UPDATE renvois SET ${affectations} WHERE id = $1`,
+            [id, ...noms.map((nom) => champs[nom])]
+        );
+
+        // La ligne COMPLETE apres coup : le PATCH est partiel — la case
+        // « traite » n'envoie qu'un champ — mais le Sheet recoit toujours
+        // la ligne entiere, bascule du traite comprise.
+        const ligne = await lireRenvoiPourSheet(id);
+        const sheetOk = ligne !== null && await relayerRenvoiSheet(
+            URL_WEBHOOK_RENVOI_MODIFIER,
+            { ...avant.rows[0], ...corpsRenvoiSheet(ligne) },
+            'modification');
+        res.json({ ok: true, id, sheet_ok: sheetOk });
     } catch (err) {
         console.error('[renvois] modification impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
@@ -2248,13 +2379,16 @@ app.delete('/api/renvois/:id', exigerSession, async (req, res) => {
 
     try {
         const { rows } = await pool.query(
-            `DELETE FROM renvois WHERE id = $1 RETURNING id`, [id]
+            `DELETE FROM renvois WHERE id = $1
+          RETURNING commande_numero AS cle_commande,
+                    to_char(date_renvoi, 'YYYY-MM-DD') AS cle_date`, [id]
         );
         if (rows.length === 0) {
             return res.status(404).json({ erreur: 'renvoi introuvable' });
         }
-        // ETAPE 2 : relais de la suppression vers le Sheet (webhook n8n), ici.
-        res.json({ ok: true });
+        const sheetOk = await relayerRenvoiSheet(
+            URL_WEBHOOK_RENVOI_SUPPRIMER, rows[0], 'suppression');
+        res.json({ ok: true, sheet_ok: sheetOk });
     } catch (err) {
         console.error('[renvois] suppression impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });

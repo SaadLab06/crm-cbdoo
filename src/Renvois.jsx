@@ -4,9 +4,12 @@
 // LE CRM ECRIT, IL NE LIT JAMAIS LE SHEET.
 //
 // Le principe est arrete : Jay saisit, modifie, coche « traite » et
-// supprime ICI ; n8n repercutera chaque ecriture vers le Google Sheet
-// « Renvois » en etape 2 (webhooks a venir, relais cote serveur). Une
-// modification faite directement dans le Sheet ne remontera JAMAIS —
+// supprime ICI ; chaque ecriture est repercutee vers le Google Sheet
+// « Renvois » par n8n (relais cote serveur, etape 2 branchee le
+// 18/08/2026). Si le relais echoue, la base garde la ligne et l'ecran
+// affiche un avertissement ambre (sheet_ok: false) — rien n'est perdu,
+// le Sheet se corrige a la main. Une modification faite directement
+// dans le Sheet ne remontera JAMAIS —
 // c'est assume. Le prototype affichait « Alimente automatiquement depuis
 // le Google Sheet » : c'est l'INVERSE du sens retenu, la mention n'est
 // pas reprise — meme refus de fausse promesse que le SourceTag « API
@@ -51,6 +54,16 @@ export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
     // fois : ouvrir une confirmation ferme la precedente.
     const [aConfirmer, setAConfirmer] = useState(null);
     const [erreurAction, setErreurAction] = useState(null);
+    // L'ECRITURE EN BASE A REUSSI mais le relais vers le Google Sheet a
+    // echoue (sheet_ok: false). Ce n'est PAS une erreur — rien n'est perdu,
+    // pas de rollback — c'est un avertissement : le Sheet est en retard
+    // d'une ligne et Jay le corrigera a la main. Ambre, pas rouge.
+    const [avertissementSheet, setAvertissementSheet] = useState(null);
+
+    const AVERTISSEMENT_ECRITURE = 'Enregistré dans le CRM, mais le Google '
+        + 'Sheet n’a pas été mis à jour — pensez à l’y reporter à la main.';
+    const AVERTISSEMENT_SUPPRESSION = 'Supprimé du CRM, mais la ligne n’a '
+        + 'pas pu être retirée du Google Sheet — pensez à l’y supprimer à la main.';
 
     const chargerListe = useCallback(async () => {
         try {
@@ -79,8 +92,10 @@ export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
      */
     async function basculerTraite(renvoi) {
         setErreurAction(null);
+        setAvertissementSheet(null);
         try {
-            await modifierRenvoi(renvoi.id, { traite: !renvoi.traite });
+            const resultat = await modifierRenvoi(renvoi.id, { traite: !renvoi.traite });
+            if (resultat?.sheet_ok === false) setAvertissementSheet(AVERTISSEMENT_ECRITURE);
             await chargerListe();
         } catch (err) {
             if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
@@ -91,8 +106,10 @@ export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
 
     async function supprimer(id) {
         setErreurAction(null);
+        setAvertissementSheet(null);
         try {
-            await supprimerRenvoi(id);
+            const resultat = await supprimerRenvoi(id);
+            if (resultat?.sheet_ok === false) setAvertissementSheet(AVERTISSEMENT_SUPPRESSION);
             setAConfirmer(null);
             await chargerListe();
         } catch (err) {
@@ -123,8 +140,11 @@ export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
             {formulaire && (
                 <FormulaireRenvoi
                     renvoi={formulaire.renvoi}
-                    surTermine={async () => {
+                    surTermine={async (resultat) => {
                         setFormulaire(null);
+                        setAvertissementSheet(
+                            resultat?.sheet_ok === false ? AVERTISSEMENT_ECRITURE : null
+                        );
                         await chargerListe();
                     }}
                     surErreurDonnees={surErreurDonnees}
@@ -139,6 +159,11 @@ export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
             />
 
             {erreurAction && <div style={styles.erreurAction}>{erreurAction}</div>}
+            {avertissementSheet && (
+                <Carte style={styles.avertissementSheet} role="status">
+                    {avertissementSheet}
+                </Carte>
+            )}
 
             {echec && (
                 <Carte style={styles.echec}>
@@ -346,9 +371,10 @@ function FormulaireRenvoi({ renvoi, surTermine, surErreurDonnees }) {
             date_renvoi: dateRenvoi,
         };
         try {
-            if (renvoi) await modifierRenvoi(renvoi.id, champs);
-            else await creerRenvoi(champs);
-            await surTermine();
+            const resultat = renvoi
+                ? await modifierRenvoi(renvoi.id, champs)
+                : await creerRenvoi(champs);
+            await surTermine(resultat);
         } catch (err) {
             if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
             setErreur(err.message || 'Le renvoi n’a pas pu être enregistré — votre saisie est conservée.');
@@ -465,6 +491,10 @@ const styles = {
     etat: { fontSize: 13, color: C.soft, margin: '10px 2px' },
     echec: { padding: '14px 16px', background: C.amberBg, borderColor: '#E8D3AE', color: C.amber, fontSize: 14 },
     erreurAction: { color: C.red, fontSize: 13.5, margin: '0 0 10px' },
+    avertissementSheet: {
+        padding: '11px 14px', margin: '0 0 12px',
+        background: C.amberBg, borderColor: '#E8D3AE', color: C.amber, fontSize: 13.5,
+    },
     boutonAjout: {
         font: `600 14px ${font}`, color: '#FFFFFF', background: C.forest,
         border: 'none', borderRadius: 8, padding: '9px 16px', cursor: 'pointer',

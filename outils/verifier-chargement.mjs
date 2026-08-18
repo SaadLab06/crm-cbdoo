@@ -57,6 +57,9 @@ process.env.CRM_PASSWORD_HASH ??= '$argon2id$v=19$m=19456,t=2,p=1$controle$contr
 process.env.CRM_WEBHOOK_MAIL_ENVOI ??= 'https://controle.invalid/webhook';
 process.env.CRM_WEBHOOK_MAIL_TRAITE ??= 'https://controle.invalid/webhook-traite';
 process.env.CRM_SECRET_WEBHOOK_MAIL ??= 'controle-sans-valeur-secrete';
+process.env.CRM_WEBHOOK_RENVOI_CREER ??= 'https://controle.invalid/webhook-renvoi-creer';
+process.env.CRM_WEBHOOK_RENVOI_MODIFIER ??= 'https://controle.invalid/webhook-renvoi-modifier';
+process.env.CRM_WEBHOOK_RENVOI_SUPPRIMER ??= 'https://controle.invalid/webhook-renvoi-supprimer';
 process.env.CRM_PORT = '0';
 
 try {
