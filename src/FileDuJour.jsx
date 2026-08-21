@@ -53,6 +53,7 @@ import FormulaireTache from './FormulaireTache.jsx';
 import { plusRecent } from './pouls.js';
 import {
     telephoneLisible, dateCourte, dateHeure, detailTache, typeTache,
+    sourceAvis, etoilesAvis, couleurNoteAvis,
     badgesQualification, PROBLEMES_APPEL, ISSUES_APPEL,
 } from './format.js';
 
@@ -596,10 +597,27 @@ function LigneTache({ tache, faite, surBasculer, surOuvrir, panneau }) {
                 prototype : chasse fixe, 19 px, gras. C'est ce que Jay va
                 composer — la seule information de la carte dont il a besoin
                 les yeux sur son telephone plutot que sur l'ecran. Il est donc
-                en gros pour toutes les lignes, avec fiche ou non. */}
-            <div style={{ ...styles.telephone, ...(faite ? styles.barre : null) }}>
-                <span aria-hidden="true">📞</span> {tel ?? 'numéro inconnu'}
-            </div>
+                en gros pour toutes les lignes, avec fiche ou non.
+
+                SAUF POUR UNE TACHE D'AVIS, qui est le seul type de la file a
+                ne viser ni une fiche ni un numero : elle vise un avis. Sans
+                cette exception, la carte afficherait « numéro inconnu » en
+                19 px pour un avis Trustpilot — l'element le plus visible de
+                la ligne serait une information fausse. Elle affiche a la
+                place la note et la source, et dit ou aller. */}
+            {tache.avis_id
+                ? <div style={{ ...styles.avis, ...(faite ? styles.barre : null) }}>
+                    <span style={{ color: couleurNoteAvis(tache.avis_note) }}>
+                        {etoilesAvis(tache.avis_note) ?? 'Note inconnue'}
+                    </span>
+                    <span style={styles.avisSource}>
+                        {sourceAvis(tache.avis_source).texte}
+                        {!tache.client_id && ' · onglet Avis pour rattacher la fiche'}
+                    </span>
+                  </div>
+                : <div style={{ ...styles.telephone, ...(faite ? styles.barre : null) }}>
+                    <span aria-hidden="true">📞</span> {tel ?? 'numéro inconnu'}
+                  </div>}
 
             {/* LA LIGNE DE DETAIL NE DIT QUE LE FAIT — « Appel manqué le
                 07/08 à 15:59 » — et rien d'autre. Ville, numero repete,
@@ -828,6 +846,15 @@ const styles = {
         font: `700 22px ${mono}`, letterSpacing: '0.02em',
         color: C.ink, marginTop: 8,
     },
+    // La ligne dominante d'une tache d'AVIS. Meme place et meme poids que le
+    // numero — c'est l'information qu'on regarde en premier — mais en
+    // etoiles : il n'y a personne a appeler tant que la fiche n'est pas
+    // rattachee.
+    avis: {
+        display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap',
+        font: `700 20px ${font}`, letterSpacing: '0.06em', marginTop: 8,
+    },
+    avisSource: { font: `600 13px ${font}`, letterSpacing: 0, color: C.soft },
     ligneBas: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6, fontSize: 13.5, color: C.soft },
     note: { marginTop: 12, fontSize: 13, color: C.soft },
     qualifClose: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 },
