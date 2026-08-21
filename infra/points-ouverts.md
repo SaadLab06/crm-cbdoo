@@ -581,3 +581,39 @@ sans erreur, et l'affichage omet simplement la mention.
 
 Ce cas n'avait pas pu etre eprouve avant le deploiement, faute de base locale.
 Il l'est desormais.
+
+---
+
+## Migration 007 (avis) JAMAIS JOUEE EN BASE — decouvert le 20/08/2026
+
+`db/grants.sql` echoue sur `relation "public.avis" does not exist`. La
+migration `db/migrations/007-avis.sql` est dans le depot, l'onglet Avis
+est ecrit cote appli, **mais le SQL n'a jamais ete applique a
+`crm_cbdoo`**. Le chantier Avis est donc a moitie livre : du code qui
+nomme des tables absentes.
+
+**Comment l'erreur a ete faite, parce qu'elle se refera :** l'etat de la
+base a ete DEDUIT du depot — presence de `007-avis.sql`, mention de
+`avis` dans `db/schema.sql`, onglet ecrit — au lieu d'etre MESURE par une
+requete. Le depot dit ce qui a ete ecrit, jamais ce qui a ete joue. La
+seule source de verite sur l'etat de la base est la base :
+
+```sql
+SELECT to_regclass('public.avis')  AS avis,
+       to_regclass('public.colis') AS colis;
+```
+
+**Ce que ca bloque aujourd'hui :** `db/grants.sql` n'est pas rejouable
+tant que 007 n'est pas jouee — donc `crm_web` n'a de droit ni sur `avis`,
+ni sur `colis`, ni sur `vue_colis`. Sans consequence sur le chantier
+livraison, qui tourne entierement en `crm_app` (n8n).
+
+**Ce que ca bloque le jour venu :** l'onglet Avis en production, et le
+futur onglet Transporteur.
+
+**Ordre a respecter quand on le traitera :** `007-avis.sql`, puis
+`grants.sql`, puis `verif-crm-web.sql`. Verifier avant si l'appli
+deployee reference deja `avis` — si oui, elle est en panne sur cet onglet
+depuis sa mise en ligne, et personne ne l'a vu.
+
+**A traiter hors du chantier livraison.**
