@@ -477,7 +477,7 @@ app.get('/api/colis', exigerSession, async (req, res) => {
             // NULLS LAST : une date manquante (webhook purge a 30 jours) ne
             // doit pas se faire passer pour la plus ancienne.
             `SELECT v.commande_id, v.client_id, cl.nom AS client_nom,
-                    v.numero_affiche, v.transporteur, v.etat,
+                    v.numero_affiche, v.transporteur, v.etat, v.pays,
                     COALESCE(v.numero_suivi, cmd.tracking) AS numero_suivi,
                     v.expedie_le, v.dernier_evenement_le,
                     v.dernier_code, v.dernier_label

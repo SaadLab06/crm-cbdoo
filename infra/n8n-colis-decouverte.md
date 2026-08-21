@@ -11,6 +11,12 @@ de suivi, par **deux branches independantes** :
   l'API WooCommerce, avec extraction par motif, puis `INSERT` dans
   `colis`.
 
+- **branche Pays de livraison** — une requete SQL locale elle aussi.
+  `shipping.country` (repli `billing.country`) est deja dans
+  `evenements_woo.payload` ; il est copie **une fois** dans
+  `commandes.pays`, d'ou `vue_colis` l'expose a l'onglet Transporteur.
+  **Zero appel a WooCommerce**, tous transporteurs confondus.
+
 Il ne met a jour aucun statut, il ne cree aucune tache.
 
 > ## LA REGLE D'ORDRE — a lire avant tout le reste
@@ -252,6 +258,76 @@ RETURNING cmd.id, cmd.numero_affiche, cmd.tracking;
 > Transporteur montrera des dates vides sur l'historique, la reponse est
 > ecrite aux trois endroits.
 
+### 1.1 bis — Branche Pays de livraison : un seul noeud, zero appel API
+
+Le pays est deja en base. Cette requete le lit dans le payload et le pose
+dans `commandes.pays`, que la migration 010 expose dans `vue_colis`.
+
+**Sans borne de mise en service, et c'est volontaire** : ce n'est ni un
+appel API ni une tache, c'est une colonne d'affichage. Plus il y en a de
+remplies, mieux l'onglet Transporteur se lit. La fenetre de 35 jours ne
+protege de rien — elle evite seulement de rebalayer indefiniment des
+commandes dont les webhooks sont deja purges et qui n'auront jamais de
+pays.
+
+```sql
+WITH a_remplir AS (
+    SELECT cmd.id AS commande_id, p.pays
+      FROM commandes cmd
+      -- LE WEBHOOK LE PLUS RECENT QUI PORTE UN PAYS.
+      -- Mesure du 21/08/2026 : la commande 451862 a CINQ webhooks. Prendre
+      -- le premier venu donnerait un resultat dependant de l'ordre de
+      -- lecture ; prendre le plus recent est le meme choix que la branche
+      -- Colissimo fait deja pour le tracking.
+      -- Le sous-SELECT calcule le pays AVANT de filtrer dessus : ecrire le
+      -- COALESCE deux fois (une fois dans le SELECT, une fois dans le
+      -- WHERE) laisserait deux expressions a garder identiques.
+      CROSS JOIN LATERAL (
+          SELECT q.pays
+            FROM (SELECT upper(COALESCE(
+                             NULLIF(trim(e.payload->'shipping'->>'country'), ''),
+                             NULLIF(trim(e.payload->'billing'->>'country'), '')
+                         )) AS pays,
+                         e.recu_le
+                    FROM evenements_woo e
+                   WHERE e.commande_woo = cmd.id) q
+           WHERE q.pays IS NOT NULL
+           ORDER BY q.recu_le DESC
+           LIMIT 1
+      ) p
+     -- On n'ecrase JAMAIS un pays deja pose. C'est aussi ce qui fait que
+     -- le balayage horaire ne coute rien en regime etabli.
+     WHERE cmd.pays IS NULL
+       -- Au-dela de 35 jours, evenements_woo est purge (30 jours) : ces
+       -- commandes n'auront jamais de pays, inutile de les relire chaque
+       -- heure. La marge de 5 jours absorbe un decalage de purge.
+       AND cmd.date_commande > now() - interval '35 days'
+)
+UPDATE commandes cmd
+   SET pays = a.pays,
+       -- Pose a la main : aucun trigger sur ce schema. Sans danger pour
+       -- les dates de la vue : livre_le et expedie_le viennent
+       -- d'evenements_woo, pas de maj_le (migrations 008 et 009).
+       maj_le = now()
+  FROM a_remplir a
+ WHERE cmd.id = a.commande_id
+RETURNING cmd.id, cmd.numero_affiche, cmd.pays;
+```
+
+> **Pourquoi le repli sur `billing.country` est garde** alors que
+> l'echantillon du 21/08/2026 montre les deux champs identiques (BE/BE,
+> PT/PT) : WooCommerce laisse `shipping` rempli de **chaines vides** — et
+> non absent — quand la commande n'a pas d'adresse de livraison distincte.
+> Ce cas n'etait pas dans l'echantillon ; il n'est pas exclu. D'ou le
+> `NULLIF(trim(...), '')`, qui traite une chaine vide comme une absence.
+
+> **Ne JAMAIS deriver le pays de `clients.ville`** : mesure du
+> 21/08/2026, elle est NULL sur les commandes belges alors que le payload
+> porte « THUIN ». Ni de `clients.telephone` : le pays du mobile n'est pas
+> le pays de livraison.
+
+---
+
 ### 1.2 — Branche Chronopost / GLS : les commandes dont il faut lire les notes
 
 ```sql
@@ -340,10 +416,10 @@ etre desactive seul sans toucher aux appels ni aux SMS.
 - Pas de plage horaire ici : la decouverte tourne 24 h/24. Elle ne
   produit rien de visible pour Jay, seulement des lignes en base.
 
-Depuis ce declencheur, **tirer deux traits** : un vers le noeud 2.1 bis
-(Colissimo), un vers le noeud 2.2 (Chronopost / GLS). Les deux branches
-sont independantes, ne se rejoignent jamais, et **se desactivent
-separement** — clic droit sur le premier noeud d'une branche →
+Depuis ce declencheur, **tirer trois traits** : un vers le noeud 2.1 bis
+(Colissimo), un vers le noeud 2.1 ter (Pays de livraison), un vers le
+noeud 2.2 (Chronopost / GLS). Les trois branches sont independantes, ne
+se rejoignent jamais, et **se desactivent separement** — clic droit sur le premier noeud d'une branche →
 *Deactivate*.
 
 ### 2.1 bis — Postgres : « Tracking Colissimo » (branche courte)
@@ -365,6 +441,24 @@ affiche par l'appli — sur la fiche client (`Fiche.jsx`), dans l'onglet
 Commandes et dans la liste Clients. Le numero Colissimo apparait donc a
 Jay des le premier passage de ce noeud, **sans aucune modification de
 l'appli**.
+
+### 2.1 ter — Postgres : « Pays de livraison » (branche courte)
+
+**Un seul noeud, comme la branche Colissimo.** Pas d'appel HTTP, pas de
+noeud Code.
+
+- Type **Postgres**, operation **Execute a SQL query**.
+- Credential : **la meme que les noeuds Postgres existants**.
+- Coller le SQL de l'etape **1.1 bis**. **Aucune date a substituer** dans
+  celui-la.
+- Settings : **Retry On Fail** actif, **Max Tries** 3, **Wait** 2000,
+  **On Error** *Continue (using error output)*.
+
+Sortie : un item par commande dont le pays vient d'etre pose. **Zero item
+est le cas normal** une fois le rattrapage fait.
+
+**A relier au declencheur comme les deux autres** — troisieme trait,
+branche independante, desactivable seule.
 
 ### 2.2 — Postgres : « Commandes sans colis »
 

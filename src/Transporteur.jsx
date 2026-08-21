@@ -37,7 +37,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
 import { lireColis } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide } from './composants.jsx';
-import { dateHeure, ageDepuis, libelleTransporteur } from './format.js';
+import { dateHeure, ageDepuis, libelleTransporteur, libellePays } from './format.js';
 
 export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
@@ -79,6 +79,10 @@ export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
                 {' '}Colissimo ne remonte que l’état de la commande, sans le
                 détail des scans : ses lignes affichent « En acheminement »
                 jusqu’à la livraison.
+                {' '}Le pays de livraison est là pour que l’ancienneté ait un
+                sens — trois jours n’ont pas la même valeur pour Lille et
+                pour Barcelone. C’est à vous d’en juger : l’écran ne signale
+                aucun retard.
             </p>
 
             {echec && (
@@ -98,6 +102,7 @@ export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
                             <tr>
                                 <Th>Client</Th>
                                 <Th>Commande</Th>
+                                <Th>Pays</Th>
                                 <Th>Transporteur</Th>
                                 <Th>N° suivi</Th>
                                 <Th>Expédié le</Th>
@@ -154,6 +159,20 @@ function Ligne({ colis, surOuvrirFiche }) {
             </Td>
 
             <Td style={styles.mono}>{colis.numero_affiche ?? colis.commande_id}</Td>
+
+            {/* AFFICHE SUR TOUTES LES LIGNES, France comprise, ET SANS
+                AUCUNE MISE EN VALEUR. Jay balaie la colonne et voit
+                lui-meme ce qui part a l'etranger. Surligner l'etranger
+                reviendrait a dire « ici, c'est normal que ce soit long » —
+                donc a juger le delai a sa place, ce que cet ecran ne fait
+                nulle part.
+                C'est pourtant la colonne qui rend l'age lisible : trois
+                jours pour Barcelone n'ont rien a voir avec trois jours
+                pour Lille. Sans elle, « Depuis » ne veut rien dire. */}
+            <Td>
+                {libellePays(colis.pays)
+                    ?? <span style={styles.absent}>pays inconnu</span>}
+            </Td>
 
             <Td>
                 <Badge>{libelleTransporteur(colis.transporteur)}</Badge>

@@ -49,6 +49,31 @@
     {
       "parameters": {
         "operation": "executeQuery",
+        "query": "WITH a_remplir AS (\n    SELECT cmd.id AS commande_id, p.pays\n      FROM commandes cmd\n      -- LE WEBHOOK LE PLUS RECENT QUI PORTE UN PAYS.\n      -- Mesure du 21/08/2026 : la commande 451862 a CINQ webhooks. Prendre\n      -- le premier venu donnerait un resultat dependant de l'ordre de\n      -- lecture ; prendre le plus recent est le meme choix que la branche\n      -- Colissimo fait deja pour le tracking.\n      -- Le sous-SELECT calcule le pays AVANT de filtrer dessus : ecrire le\n      -- COALESCE deux fois (une fois dans le SELECT, une fois dans le\n      -- WHERE) laisserait deux expressions a garder identiques.\n      CROSS JOIN LATERAL (\n          SELECT q.pays\n            FROM (SELECT upper(COALESCE(\n                             NULLIF(trim(e.payload->'shipping'->>'country'), ''),\n                             NULLIF(trim(e.payload->'billing'->>'country'), '')\n                         )) AS pays,\n                         e.recu_le\n                    FROM evenements_woo e\n                   WHERE e.commande_woo = cmd.id) q\n           WHERE q.pays IS NOT NULL\n           ORDER BY q.recu_le DESC\n           LIMIT 1\n      ) p\n     -- On n'ecrase JAMAIS un pays deja pose. C'est aussi ce qui fait que\n     -- le balayage horaire ne coute rien en regime etabli.\n     WHERE cmd.pays IS NULL\n       -- Au-dela de 35 jours, evenements_woo est purge (30 jours) : ces\n       -- commandes n'auront jamais de pays, inutile de les relire chaque\n       -- heure. La marge de 5 jours absorbe un decalage de purge.\n       AND cmd.date_commande > now() - interval '35 days'\n)\nUPDATE commandes cmd\n   SET pays = a.pays,\n       -- Pose a la main : aucun trigger sur ce schema. Sans danger pour\n       -- les dates de la vue : livre_le et expedie_le viennent\n       -- d'evenements_woo, pas de maj_le (migrations 008 et 009).\n       maj_le = now()\n  FROM a_remplir a\n WHERE cmd.id = a.commande_id\nRETURNING cmd.id, cmd.numero_affiche, cmd.pays;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        40,
+        300
+      ],
+      "id": "Pays de livraison",
+      "name": "Pays de livraison",
+      "credentials": {
+        "postgres": {
+          "id": "A-SELECTIONNER",
+          "name": "Postgres CRM — le credential existant"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
         "query": "SELECT cmd.id\n  FROM commandes cmd\n -- 'completed' EST le statut d'expedition : c'est celui que prend la\n -- commande a la seconde ou le numero de suivi s'ecrit dans les notes\n -- (verifie sur une vraie commande, 19/08/2026).\n WHERE cmd.statut = 'completed'\n   AND cmd.date_commande >= 'DATE-DE-MISE-EN-SERVICE'\n   -- LA REGLE D'ORDRE, APPLIQUEE ICI. Voir l'encadre en tete de\n   -- document : une commande Colissimo ne doit JAMAIS voir ses notes\n   -- passees a la regex. Les numeros CB578727639FR et CM288071353FR\n   -- releves le 19/08/2026 ont exactement la forme du motif Chronopost.\n   -- Sans cette exclusion, ils entreraient dans `colis` comme des colis\n   -- Chronopost, seraient interroges en vain jusqu'a la fin des temps,\n   -- et leurs clients ne seraient jamais appeles.\n   -- C'est la meme cle que celle de la branche 1.1 : les deux branches\n   -- se partagent l'ensemble des commandes sans recouvrement possible.\n   AND NOT EXISTS (\n       SELECT 1 FROM evenements_woo e\n        WHERE e.commande_woo = cmd.id\n          AND jsonb_path_exists(\n                  e.payload,\n                  '$.meta_data[*] ? (@.key == \"lpc_outward_parcel_number\")')\n   )\n   -- LA SECONDE MOITIE DE LA REGLE D'ORDRE LPC. Ajoutee le 21/08/2026.\n   --\n   -- Le NOT EXISTS ci-dessus S'ERODE : il interroge evenements_woo, que\n   -- backup_crm.sh purge a 30 jours. Passe ce delai, une commande\n   -- Colissimo n'a plus de webhook a exhiber, le NOT EXISTS devient vrai,\n   -- et ses notes sont soumises au motif — qui attrape les numeros\n   -- Colissimo, ils ont exactement la meme forme que les Chronopost\n   -- (CB578727639FR). L'elargissement du motif au suffixe libre, le meme\n   -- jour, agrandit encore ce trou.\n   --\n   -- `commandes.tracking` est une COLONNE, pas un calcul : une fois\n   -- estampillee par la branche Colissimo (etape 1.1), elle ne s'efface\n   -- jamais et ne depend plus de la retention d'evenements_woo.\n   --\n   -- LES DEUX PROTECTIONS SE RELAIENT DANS LE TEMPS, elles ne font pas\n   -- doublon :\n   --   NOT EXISTS ci-dessus  -> les commandes FRAICHES, dont le webhook\n   --                            est encore en base (y compris au tout\n   --                            premier passage, avant que la branche\n   --                            1.1 n'ait rien estampille) ;\n   --   tracking IS NULL      -> les commandes ANCIENNES, dont le webhook\n   --                            a disparu mais dont le numero est reste.\n   -- Retirer l'une des deux rouvre exactement la moitie du trou qu'elle\n   -- couvrait.\n   --\n   -- Effet de bord nul sur Chronopost et GLS : rien ne remplit\n   -- `tracking` pour eux, la colonne reste NULL et la ligne les laisse\n   -- passer.\n   AND cmd.tracking IS NULL\n   -- Deja un colis connu pour cette commande : on ne redemande pas ses\n   -- notes a WooCommerce toutes les heures pour rien. C'est ce NOT\n   -- EXISTS qui fait que le balayage horaire coute presque rien en\n   -- regime etabli — seules les commandes expediees dans l'heure\n   -- ressortent.\n   AND NOT EXISTS (\n       SELECT 1 FROM colis c WHERE c.commande_id = cmd.id\n   )\n ORDER BY cmd.date_commande DESC\n -- Plafond de securite. En regime etabli il ne sert jamais (une\n -- poignee de commandes par heure). Il existe pour le jour ou quelque\n -- chose deraille — une borne mal substituee, un plugin qui n'ecrit\n -- plus ses notes : 50 appels API rates valent mieux que 2 000.\n LIMIT 50;",
         "options": {}
       },
@@ -145,6 +170,11 @@
         [
           {
             "node": "Tracking Colissimo",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Pays de livraison",
             "type": "main",
             "index": 0
           },

@@ -383,3 +383,41 @@ export function ageDepuis(iso) {
     const jours = Math.floor(heures / 24);
     return jours === 1 ? '1 jour' : `${jours} jours`;
 }
+
+/**
+ * Le pays de livraison, en francais, depuis un code ISO-2.
+ *
+ * `commandes.pays` stocke le code BRUT rendu par WooCommerce ('FR', 'BE',
+ * 'PT'...). La traduction est le travail de l'affichage, jamais de la
+ * base : une table de 250 pays en dur en SQL serait a maintenir pour
+ * rien. Intl.DisplayNames est fourni par le navigateur — la cible est
+ * Chrome — et rend « Belgique » depuis « BE ».
+ *
+ * REPLI SUR LE CODE, jamais sur un vide : si le navigateur ne connait pas
+ * la valeur, ou si elle n'a pas la forme d'un code pays, Jay lit « BE »
+ * plutot que rien. Meme regle que statutCommande — une valeur inattendue
+ * s'affiche brute et ne casse pas l'ecran.
+ *
+ * Rend null quand le pays est absent : c'est a l'appelant de choisir quoi
+ * en dire, et l'onglet Transporteur ecrit « pays inconnu ».
+ */
+let nomsDePays;
+export function libellePays(code) {
+    if (!code) return null;
+    const iso = String(code).trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(iso)) return iso;
+    if (nomsDePays === undefined) {
+        // Construit UNE FOIS : l'onglet appelle cette fonction par ligne.
+        try {
+            nomsDePays = new Intl.DisplayNames(['fr'], { type: 'region' });
+        } catch {
+            nomsDePays = null;
+        }
+    }
+    if (!nomsDePays) return iso;
+    try {
+        return nomsDePays.of(iso) ?? iso;
+    } catch {
+        return iso;
+    }
+}
