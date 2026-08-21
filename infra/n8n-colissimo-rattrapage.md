@@ -117,9 +117,30 @@ SELECT cmd.id AS commande_id, cmd.tracking AS numero_suivi
    AND cmd.livre_confirme_erreur IS NULL
    -- ON N'INTERROGE PAS UN COLIS FRAIS. En dessous du delai de transit
    -- normal, l'absence de livraison n'apprend rien et le webhook fera le
-   -- travail tout seul. Mesurer la valeur avec la requete de l'etape 5
-   -- et substituer ici : 5 jours est un point de depart raisonnable, pas
-   -- une mesure.
+   -- travail tout seul.
+   --
+   -- *** 5 JOURS EST UNE VALEUR MESUREE. NE PAS L'ABAISSER. ***
+   -- Mesure du 21/08/2026 sur 25 livraisons Colissimo reelles :
+   --     mediane   3 j 01:45
+   --     p90       4 j 02:44
+   --     maximum   6 j 04:29
+   -- Le seuil est place JUSTE AU-DESSUS DU p90 : neuf colis sur dix sont
+   -- arrives avant qu'on ne pense a demander.
+   --
+   -- L'ABAISSER POUR « TESTER PLUS VITE » EST LA TENTATION A CONNAITRE,
+   -- et c'est une fausse economie. A 3 jours on interrogerait la moitie
+   -- des colis en cours de route pour s'entendre repondre qu'il faut
+   -- attendre — des appels payes a un service sans quota documente, pour
+   -- une information que le webhook donnera gratuitement le lendemain.
+   -- Et on n'apprendrait rien de plus vite : un colis qui arrive
+   -- normalement n'a rien a rattraper.
+   -- Si le workflow semble ne jamais rien faire, ce n'est pas le seuil
+   -- qu'il faut bouger : c'est le signe que le plugin LPC fonctionne, et
+   -- c'est une bonne nouvelle. Voir l'etape 4.
+   --
+   -- Le maximum mesure a 6 j 04:29 dit qu'un colis peut legitimement
+   -- mettre plus de 5 jours : on en interrogera quelques-uns pour rien,
+   -- c'est le prix a payer pour ne pas rater ceux qui sont bloques.
    AND COALESCE(v.expedie_le, cmd.date_commande) < now() - interval '5 days'
    -- Au-dela, Colissimo ne sait plus (codes 107/108) et evenements_woo
    -- est purge depuis longtemps.
@@ -182,12 +203,49 @@ meme reponse, pour un service dont on ne connait aucun quota.
   Le `login` et le `password` viennent du credential et sont fusionnes
   par n8n. **Ils n'apparaissent nulle part dans le noeud.**
 
+- **Options → Response → « Never Error » : ACTIF.** Corrige le
+  21/08/2026, et ce n'est pas un detail de confort.
+
+> ### Sans « Never Error », une panne d'authentification serait MUETTE
+>
+> Le noeud Code contient un garde-fou explicite : les codes **401** et
+> **403** levent une exception qui arrete l'execution entiere, pour
+> qu'une panne d'acces soit bruyante et reparee.
+>
+> **Ce garde-fou ne pourrait jamais s'executer** sans cette option. Si
+> Colissimo repond avec un statut HTTP non-2xx, n8n considere le noeud en
+> erreur et route l'item vers sa **sortie d'erreur** — qui n'est reliee a
+> rien. Le noeud Code ne recoit alors AUCUN item, l'execution se termine
+> « reussie » avec zero ligne ecrite, et rien nulle part ne dit que le
+> credential est casse. On croirait a un lot vide.
+>
+> C'est exactement le mode de panne que ce chantier traque depuis trois
+> jours : vert partout, et rien qui se fait.
+>
+> **Ce que l'option change** : le corps de la reponse remonte dans la
+> sortie normale quel que soit le statut HTTP, le noeud Code le lit, et
+> son test sur 401/403 fait ce pour quoi il a ete ecrit.
+>
+> **Le releve du 21/08/2026 suggere que Colissimo repond en HTTP 200 avec
+> le code dans le corps** (`status.code = 0` sur un appel reussi). Si
+> c'est vrai pour 401 aussi, l'option ne sert a rien — mais elle ne coute
+> rien non plus, et elle couvre le cas ou ce ne serait pas vrai. On ne
+> pariera pas la visibilite d'une panne d'acces sur une hypothese non
+> mesuree.
+>
+> **Filet de securite, si Colissimo repondait 401 avec un corps VIDE** :
+> le noeud Code ne verrait ni code ni timeline, journaliserait « code
+> inattendu » et n'ecrirait rien. `livre_confirme_verifie_le` cesserait
+> alors d'avancer — c'est la requete de surveillance de l'etape 4 qui le
+> dirait. Deux filets valent mieux qu'un.
+
 - Settings :
   - **Retry On Fail : DESACTIVE.** Recherche unitaire, aucun quota
     documente : trois essais sur quarante colis feraient cent vingt
     appels en une execution. **La boucle de rattrapage EST la reprise** —
     un colis qui echoue reste `en_cours` et repasse au passage suivant.
-  - **On Error** : *Continue (using error output)*.
+  - **On Error** : *Continue (using error output)* — pour les vraies
+    pannes reseau, celles ou aucun corps ne revient.
 
 ### 2.4 — Code : « Lire la timeline Colissimo »
 
@@ -460,24 +518,51 @@ SELECT count(*) FILTER (WHERE livre_confirme_le IS NOT NULL)     AS rattrapes,
 
 ---
 
-## Etape 5 — mesurer le delai de transit, pour regler l'etape 1
+## Etape 5 — le delai de transit, MESURE le 21/08/2026
 
-Le `interval '5 days'` de la selection est un point de depart, **pas une
-mesure**. A remplacer par le delai reel une fois qu'il y aura de quoi le
-calculer :
+Le seuil de l'etape 1 n'est pas un reglage a l'instinct. Sur
+**25 livraisons Colissimo reelles** :
+
+| | |
+|---|---|
+| mediane | 3 j 01:45 |
+| **p90** | **4 j 02:44** |
+| maximum | 6 j 04:29 |
+
+**Le seuil de 5 jours est place juste au-dessus du p90.** Neuf colis sur
+dix arrivent avant qu'on ne pense a demander.
+
+**NE PAS L'ABAISSER.** La tentation vient quand le workflow rend zero
+item plusieurs jours de suite et qu'on veut « voir s'il marche ». C'est
+une fausse economie : a 3 jours on interrogerait la moitie des colis en
+cours de route pour s'entendre repondre qu'il faut attendre — des appels
+payes a un service sans quota documente, pour une information que le
+webhook donnera gratuitement le lendemain. Et on n'apprendrait rien plus
+vite : un colis qui arrive normalement n'a rien a rattraper.
+
+**Zero item est le resultat NORMAL et souhaitable.** Il veut dire que le
+plugin LPC fait son travail. C'est `rattrapes` a l'etape 4 qui mesure
+son defaut, pas le nombre d'appels.
+
+**Quand refaire la mesure** : si le transporteur change de contrat, si
+les delais se degradent visiblement, ou apres une centaine de livraisons
+de plus. La requete :
 
 ```sql
 SELECT count(*)                                                          AS mesures,
        percentile_disc(0.5) WITHIN GROUP (ORDER BY livre_le - expedie_le) AS mediane,
-       percentile_disc(0.9) WITHIN GROUP (ORDER BY livre_le - expedie_le) AS p90
+       percentile_disc(0.9) WITHIN GROUP (ORDER BY livre_le - expedie_le) AS p90,
+       max(livre_le - expedie_le)                                        AS maximum
   FROM vue_colis
  WHERE transporteur = 'colissimo' AND etat = 'livre'
    AND expedie_le IS NOT NULL AND livre_le IS NOT NULL;
 ```
 
-Regler le seuil **au-dessus du p90** : en dessous, on interrogerait des
-colis qui arrivent normalement, et on paierait des appels pour apprendre
-qu'il faut attendre.
+**Attention en la rejouant** : `expedie_le` et `livre_le` sont recalcules
+depuis `evenements_woo`, purge a 30 jours. La mesure ne porte donc que
+sur le mois ecoule — ce qui est une bonne chose ici, les delais recents
+etant les seuls pertinents, mais il faut le savoir avant de s'etonner que
+`mesures` ne monte jamais beaucoup.
 
 ---
 
