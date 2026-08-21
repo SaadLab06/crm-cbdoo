@@ -513,6 +513,14 @@ Noeud **Code**, mode **Run Once for All Items** :
 ```javascript
 // Entree : un item par paquet de 10. Sortie : un item par colis connu.
 
+// MEME DISCIPLINE QUE COTE CHRONOPOST, ET POUR LA MEME RAISON.
+// Le padding est MESURE chez Chronopost (voir le noeud « Lire l'etat
+// Chronopost ») ; chez GLS il ne l'est pas — l'API rend du JSON propre
+// sur les reponses observees. On normalise quand meme : le cout est nul,
+// et la panne que ca evite est silencieuse. Un `status` rendu
+// « DELIVERED » avec une espace ne correspondrait a aucune entree de
+// CORRESPONDANCE, le colis retomberait en 'en_cours', et il y resterait.
+// TOUT champ lu de la reponse passe par ici, jamais un seul en direct.
 function texte(v) {
     if (v === null || v === undefined) return null;
     const s = String(v).trim();
@@ -730,8 +738,26 @@ function trouverRetour(noeud, profondeur = 0) {
     return null;
 }
 
-// Un champ XML converti est tantot une valeur, tantot { _: valeur },
-// tantot un tableau d'un element. On normalise.
+// LE trim() DE CETTE FONCTION N'EST PAS DECORATIF — IL EST MESURE.
+// Chronopost PADDE ses champs avec des espaces, et de facon
+// INCONSTANTE. Releve du 21/08/2026, sur trois vrais colis :
+//     XN159951573JB (livre)    <code>D </code>    <- espace final
+//     XN161113794JB (en cours) <code>TA </code>   <- espace final
+//     XS473683111FR (livre)    <code>D</code>     <- SANS espace
+// Les autres champs aussi : <NPC> 59</NPC>, <zipCode> </zipCode> — donc
+// espace en tete comme en queue, et des champs qui ne contiennent QUE
+// des espaces.
+//
+// UN `code === 'D'` SUR LA VALEUR BRUTE MARCHERAIT DONC SUR CERTAINS
+// COLIS ET PAS SUR D'AUTRES, au hasard du formatage. Un colis livre
+// resterait 'en_cours' pour toujours, workflow vert, client jamais
+// appele. C'est la raison d'etre de cette fonction : TOUT champ lu de
+// la reponse passe par elle, jamais un seul en direct.
+// Le `s === '' ? null` fait le reste : <zipCode> </zipCode> devient
+// NULL et non une chaine d'espaces.
+//
+// Elle absorbe aussi les trois formes que produit la conversion XML :
+// une valeur, { _: valeur }, ou un tableau d'un element.
 function texte(v) {
     if (v === null || v === undefined) return null;
     if (Array.isArray(v)) return texte(v[0]);

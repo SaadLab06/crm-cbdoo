@@ -1,0 +1,198 @@
+{
+  "name": "CRM CBDOO - Colis - Decouverte des numeros de suivi",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 * * * *"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -220,
+        300
+      ],
+      "id": "Toutes les heures",
+      "name": "Toutes les heures"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH a_remplir AS (\n    SELECT cmd.id AS commande_id,\n           lpc.numero\n      FROM commandes cmd\n      -- Le DERNIER webhook de cette commande qui porte la cle LPC avec\n      -- une valeur non vide. ORDER BY recu_le DESC + LIMIT 1 : si le\n      -- plugin a corrige le numero, c'est la derniere version qui vaut.\n      CROSS JOIN LATERAL (\n          SELECT nullif(trim(\n                     jsonb_path_query_first(\n                         e.payload,\n                         '$.meta_data[*] ? (@.key == \"lpc_outward_parcel_number\").value'\n                     ) #>> '{}'\n                 ), '') AS numero\n            FROM evenements_woo e\n           WHERE e.commande_woo = cmd.id\n             AND jsonb_path_exists(\n                     e.payload,\n                     '$.meta_data[*] ? (@.key == \"lpc_outward_parcel_number\")')\n           ORDER BY e.recu_le DESC\n           LIMIT 1\n      ) lpc\n     -- AUCUN FILTRE SUR LE STATUT, ET C'EST DELIBERE.\n     -- Le plugin LPC ecrit lpc_outward_parcel_number A L'EXPEDITION, pas\n     -- a la livraison : mesure du 20/08/2026, les commandes en\n     -- 'lpc_transit' ont DEJA leur numero. Restreindre cette branche aux\n     -- 'lpc_delivered' priverait donc Jay du numero de suivi pendant tout\n     -- le trajet du colis — c'est-a-dire exactement quand il en a besoin,\n     -- puisque c'est pendant le transit que le client appelle pour savoir\n     -- ou en est sa commande.\n     -- On ne filtre pas non plus sur 'lpc_%' : la presence de la cle EST\n     -- le critere, il n'y a rien a y ajouter.\n     --\n     -- On n'ecrase JAMAIS un tracking existant. Cette ligne fait que le\n     -- balayage horaire ne coute rien en regime etabli : une commande\n     -- deja renseignee ne ressort plus jamais.\n     WHERE cmd.tracking IS NULL\n       AND cmd.date_commande >= 'DATE-DE-MISE-EN-SERVICE'\n       AND lpc.numero IS NOT NULL\n)\nUPDATE commandes cmd\n   SET tracking = a.numero,\n       -- Pose a la main : aucun trigger sur ce schema.\n       -- Ce maj_le qui bouge etait un probleme tant que vue_colis lisait\n       -- la date de livraison Colissimo dedans. Depuis la migration 008\n       -- elle la lit dans evenements_woo.recu_le, qui est immuable :\n       -- remplir tracking ne deplace plus aucune date de livraison.\n       maj_le = now()\n  FROM a_remplir a\n WHERE cmd.id = a.commande_id\nRETURNING cmd.id, cmd.numero_affiche, cmd.tracking;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        40,
+        140
+      ],
+      "id": "Tracking Colissimo",
+      "name": "Tracking Colissimo",
+      "credentials": {
+        "postgres": {
+          "id": "A-SELECTIONNER",
+          "name": "Postgres CRM — le credential existant"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT cmd.id\n  FROM commandes cmd\n -- 'completed' EST le statut d'expedition : c'est celui que prend la\n -- commande a la seconde ou le numero de suivi s'ecrit dans les notes\n -- (verifie sur une vraie commande, 19/08/2026).\n WHERE cmd.statut = 'completed'\n   AND cmd.date_commande >= 'DATE-DE-MISE-EN-SERVICE'\n   -- LA REGLE D'ORDRE, APPLIQUEE ICI. Voir l'encadre en tete de\n   -- document : une commande Colissimo ne doit JAMAIS voir ses notes\n   -- passees a la regex. Les numeros CB578727639FR et CM288071353FR\n   -- releves le 19/08/2026 ont exactement la forme du motif Chronopost.\n   -- Sans cette exclusion, ils entreraient dans `colis` comme des colis\n   -- Chronopost, seraient interroges en vain jusqu'a la fin des temps,\n   -- et leurs clients ne seraient jamais appeles.\n   -- C'est la meme cle que celle de la branche 1.1 : les deux branches\n   -- se partagent l'ensemble des commandes sans recouvrement possible.\n   AND NOT EXISTS (\n       SELECT 1 FROM evenements_woo e\n        WHERE e.commande_woo = cmd.id\n          AND jsonb_path_exists(\n                  e.payload,\n                  '$.meta_data[*] ? (@.key == \"lpc_outward_parcel_number\")')\n   )\n   -- Deja un colis connu pour cette commande : on ne redemande pas ses\n   -- notes a WooCommerce toutes les heures pour rien. C'est ce NOT\n   -- EXISTS qui fait que le balayage horaire coute presque rien en\n   -- regime etabli — seules les commandes expediees dans l'heure\n   -- ressortent.\n   AND NOT EXISTS (\n       SELECT 1 FROM colis c WHERE c.commande_id = cmd.id\n   )\n ORDER BY cmd.date_commande DESC\n -- Plafond de securite. En regime etabli il ne sert jamais (une\n -- poignee de commandes par heure). Il existe pour le jour ou quelque\n -- chose deraille — une borne mal substituee, un plugin qui n'ecrit\n -- plus ses notes : 50 appels API rates valent mieux que 2 000.\n LIMIT 50;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        40,
+        460
+      ],
+      "id": "Commandes sans colis",
+      "name": "Commandes sans colis",
+      "credentials": {
+        "postgres": {
+          "id": "A-SELECTIONNER",
+          "name": "Postgres CRM — le credential existant"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "url": "=URL-BOUTIQUE/wp-json/wc/v3/orders/{{ $json.id }}/notes?per_page=100",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "wooCommerceApi",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        260,
+        460
+      ],
+      "id": "Notes de commande",
+      "name": "Notes de commande",
+      "credentials": {
+        "wooCommerceApi": {
+          "id": "A-SELECTIONNER",
+          "name": "WooCommerce API — le credential existant"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Entree : les notes de commande, un item par note, chacune portant\n// l'id de la commande dans les donnees du noeud precedent.\n// Sortie  : un item par numero de suivi trouve. Zero item si rien.\n\n// ---------------------------------------------------------------------\n// LES DEUX MOTIFS. Corriges le 21/08/2026 apres deux pannes silencieuses\n// de la MEME famille : un motif ecrit sur un seul exemple.\n// ---------------------------------------------------------------------\n\n// CHRONOPOST — 2 lettres, 9 chiffres, 2 LETTRES.\n// MESURE (21/08/2026, vrais colis) :\n//     XS473683111FR   XN161113794JB   XN159951573JB\n// Le motif precedent finissait par `FR` en dur, parce qu'il avait ete\n// ecrit sur le seul XS473683111FR. Les deux numeros en `JB` ne\n// matchaient donc PAS : ces colis n'etaient jamais decouverts, jamais\n// polles, jamais transformes en tache. Tout etait vert et le client\n// n'etait jamais appele.\n//\n// CE QUI EST MESURE : la FORME — 13 caracteres, 2+9+2 — tenue sur trois\n// numeros, deux prefixes (XS, XN) et deux suffixes (FR, JB).\n// CE QUI EST SUPPOSE : que le suffixe est libre. On ne le sait pas.\n//   On generalise quand meme, et voici pourquoi c'est le bon choix :\n//   figer {FR|JB} REPRODUIRAIT EXACTEMENT LA PANNE qu'on repare, un\n//   suffixe plus tard. Ancrer sur le prefixe `X` la reproduirait au\n//   meme endroit, a l'autre bout du numero — deux prefixes observes ne\n//   sont pas une specification non plus.\n//   Ce qui est stable ici, c'est la forme, pas les lettres.\n//\n// CE QUE CETTE GENERALISATION COUTE : elle attrape aussi les numeros\n// COLISSIMO, qui ont exactement la meme forme (CB578727639FR,\n// CM288071353FR, CG036857767FR). Elle ne peut donc PAS servir a\n// identifier un transporteur — et elle ne le fait pas : Colissimo est\n// ecarte EN AMONT par la regle d'ordre LPC (encadre en tete du\n// document). Ce motif ne departage que Chronopost et GLS, sur des\n// commandes dont on sait deja qu'elles ne sont pas Colissimo.\nconst MOTIF_CHRONOPOST = /\\b[A-Z]{2}\\d{9}[A-Z]{2}\\b/g;\n\n// GLS — la reference du lien de suivi, SANS LONGUEUR FIGEE.\n// Le motif precedent capturait `{8}` exactement, d'apres le seul\n// ZWLNIVLI (puis ZWLNIVMS en production). Or la documentation GLS\n// (§ 0.4 de n8n-colis-polling.md) liste QUATRE types de reference\n// acceptes : numero de colis 11-12 chiffres, Track ID 8 caracteres,\n// carte de notification 6, version numerique 14.\n// Le jour ou le plugin ecrit un numero de colis a 11 chiffres, `{8}`\n// n'echoue pas : il CAPTURE LES 8 PREMIERS CARACTERES. Une reference\n// tronquee, que GLS ne reconnait pas, un colis 'en_cours' pour\n// toujours, et le meme silence que ci-dessus. Une troncature est pire\n// qu'un echec : elle produit une valeur qui a l'air bonne.\n// `+` capture le jeton entier et ne peut pas tronquer. La longueur est\n// verifiee plus bas — pour JOURNALISER, jamais pour jeter.\nconst MOTIF_GLS        = /match=([A-Za-z0-9]+)/gi;\n\n// Les longueurs documentees par GLS. Sert uniquement a signaler\n// l'inattendu dans les Executions : on insere quand meme, parce qu'une\n// reference inconnue de nous peut tres bien etre connue de GLS.\nconst LONGUEURS_GLS_CONNUES = [6, 8, 11, 12, 14];\n\nconst trouves = new Map();   // cle \"transporteur|numero\" -> item\n\nfor (const item of $input.all()) {\n    const note = item.json;\n\n    // L'id de la commande : n8n propage l'item source. On le retrouve\n    // par pairedItem plutot que de le deviner dans la note.\n    let commandeId = null;\n    try {\n        commandeId = $('Commandes sans colis').itemMatching(item.pairedItem.item).json.id;\n    } catch (e) {\n        continue;                  // pas d'origine sure : on n'invente pas\n    }\n    if (!commandeId) continue;\n\n    const texte = String(note.note ?? '');\n    if (!texte) continue;\n\n    // EXTRACTION SUR LE MOTIF DU NUMERO, jamais sur la phrase.\n    // La phrase change quand le plugin change de version ou de langue ;\n    // le format du numero, non.\n    for (const m of texte.matchAll(MOTIF_CHRONOPOST)) {\n        const numero = m[0];\n        trouves.set('chronopost|' + numero, {\n            json: { commande_id: String(commandeId),\n                    transporteur: 'chronopost',\n                    numero_suivi: numero },\n        });\n    }\n    for (const m of texte.matchAll(MOTIF_GLS)) {\n        // Les Track ID sont en majuscules ; le motif accepte les\n        // minuscules pour ne pas rater une URL formatee autrement, et on\n        // normalise ici plutot que d'esperer.\n        const numero = m[1].toUpperCase();\n        if (!LONGUEURS_GLS_CONNUES.includes(numero.length)) {\n            console.log('Reference GLS de longueur inattendue (' + numero.length\n                        + ') : ' + numero + ' — inseree quand meme.');\n        }\n        trouves.set('gls|' + numero, {\n            json: { commande_id: String(commandeId),\n                    transporteur: 'gls',\n                    numero_suivi: numero },\n        });\n    }\n}\n\nreturn [...trouves.values()];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        460
+      ],
+      "id": "Extraire les numeros",
+      "name": "Extraire les numeros"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO colis (commande_id, transporteur, numero_suivi)\nVALUES ($1, $2, $3)\n-- LA CIBLE PORTE TROIS COLONNES, commande_id COMPRISE. Elle doit\n-- correspondre exactement a la contrainte\n-- colis_commande_transporteur_numero_unique (migration 008) : PostgreSQL\n-- refuse un ON CONFLICT dont les colonnes ne designent aucun index, et le\n-- noeud echouerait a chaque execution.\n-- Ne PAS revenir a (transporteur, numero_suivi) : cette cle-la avalait en\n-- silence la deuxieme commande partageant un numero de suivi, qui\n-- n'obtenait alors jamais de ligne colis, jamais d'etat livre, et dont le\n-- client n'etait jamais appele. Voir le commentaire de la contrainte.\nON CONFLICT (commande_id, transporteur, numero_suivi) DO NOTHING\nRETURNING id, commande_id, transporteur, numero_suivi;",
+        "options": {
+          "queryReplacement": "={{ $json.commande_id }}, {{ $json.transporteur }}, {{ $json.numero_suivi }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        700,
+        460
+      ],
+      "id": "Inserer les colis",
+      "name": "Inserer les colis",
+      "credentials": {
+        "postgres": {
+          "id": "A-SELECTIONNER",
+          "name": "Postgres CRM — le credential existant"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    }
+  ],
+  "connections": {
+    "Toutes les heures": {
+      "main": [
+        [
+          {
+            "node": "Tracking Colissimo",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Commandes sans colis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Commandes sans colis": {
+      "main": [
+        [
+          {
+            "node": "Notes de commande",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notes de commande": {
+      "main": [
+        [
+          {
+            "node": "Extraire les numeros",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extraire les numeros": {
+      "main": [
+        [
+          {
+            "node": "Inserer les colis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Paris"
+  },
+  "pinData": {}
+}

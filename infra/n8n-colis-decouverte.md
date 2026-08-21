@@ -385,8 +385,58 @@ Noeud **Code**, mode **Run Once for All Items**. Coller tel quel :
 // l'id de la commande dans les donnees du noeud precedent.
 // Sortie  : un item par numero de suivi trouve. Zero item si rien.
 
-const MOTIF_CHRONOPOST = /\b[A-Z]{2}\d{9}FR\b/g;
-const MOTIF_GLS        = /match=([A-Z0-9]{8})/g;
+// ---------------------------------------------------------------------
+// LES DEUX MOTIFS. Corriges le 21/08/2026 apres deux pannes silencieuses
+// de la MEME famille : un motif ecrit sur un seul exemple.
+// ---------------------------------------------------------------------
+
+// CHRONOPOST — 2 lettres, 9 chiffres, 2 LETTRES.
+// MESURE (21/08/2026, vrais colis) :
+//     XS473683111FR   XN161113794JB   XN159951573JB
+// Le motif precedent finissait par `FR` en dur, parce qu'il avait ete
+// ecrit sur le seul XS473683111FR. Les deux numeros en `JB` ne
+// matchaient donc PAS : ces colis n'etaient jamais decouverts, jamais
+// polles, jamais transformes en tache. Tout etait vert et le client
+// n'etait jamais appele.
+//
+// CE QUI EST MESURE : la FORME — 13 caracteres, 2+9+2 — tenue sur trois
+// numeros, deux prefixes (XS, XN) et deux suffixes (FR, JB).
+// CE QUI EST SUPPOSE : que le suffixe est libre. On ne le sait pas.
+//   On generalise quand meme, et voici pourquoi c'est le bon choix :
+//   figer {FR|JB} REPRODUIRAIT EXACTEMENT LA PANNE qu'on repare, un
+//   suffixe plus tard. Ancrer sur le prefixe `X` la reproduirait au
+//   meme endroit, a l'autre bout du numero — deux prefixes observes ne
+//   sont pas une specification non plus.
+//   Ce qui est stable ici, c'est la forme, pas les lettres.
+//
+// CE QUE CETTE GENERALISATION COUTE : elle attrape aussi les numeros
+// COLISSIMO, qui ont exactement la meme forme (CB578727639FR,
+// CM288071353FR, CG036857767FR). Elle ne peut donc PAS servir a
+// identifier un transporteur — et elle ne le fait pas : Colissimo est
+// ecarte EN AMONT par la regle d'ordre LPC (encadre en tete du
+// document). Ce motif ne departage que Chronopost et GLS, sur des
+// commandes dont on sait deja qu'elles ne sont pas Colissimo.
+const MOTIF_CHRONOPOST = /\b[A-Z]{2}\d{9}[A-Z]{2}\b/g;
+
+// GLS — la reference du lien de suivi, SANS LONGUEUR FIGEE.
+// Le motif precedent capturait `{8}` exactement, d'apres le seul
+// ZWLNIVLI (puis ZWLNIVMS en production). Or la documentation GLS
+// (§ 0.4 de n8n-colis-polling.md) liste QUATRE types de reference
+// acceptes : numero de colis 11-12 chiffres, Track ID 8 caracteres,
+// carte de notification 6, version numerique 14.
+// Le jour ou le plugin ecrit un numero de colis a 11 chiffres, `{8}`
+// n'echoue pas : il CAPTURE LES 8 PREMIERS CARACTERES. Une reference
+// tronquee, que GLS ne reconnait pas, un colis 'en_cours' pour
+// toujours, et le meme silence que ci-dessus. Une troncature est pire
+// qu'un echec : elle produit une valeur qui a l'air bonne.
+// `+` capture le jeton entier et ne peut pas tronquer. La longueur est
+// verifiee plus bas — pour JOURNALISER, jamais pour jeter.
+const MOTIF_GLS        = /match=([A-Za-z0-9]+)/gi;
+
+// Les longueurs documentees par GLS. Sert uniquement a signaler
+// l'inattendu dans les Executions : on insere quand meme, parce qu'une
+// reference inconnue de nous peut tres bien etre connue de GLS.
+const LONGUEURS_GLS_CONNUES = [6, 8, 11, 12, 14];
 
 const trouves = new Map();   // cle "transporteur|numero" -> item
 
@@ -418,7 +468,14 @@ for (const item of $input.all()) {
         });
     }
     for (const m of texte.matchAll(MOTIF_GLS)) {
-        const numero = m[1];
+        // Les Track ID sont en majuscules ; le motif accepte les
+        // minuscules pour ne pas rater une URL formatee autrement, et on
+        // normalise ici plutot que d'esperer.
+        const numero = m[1].toUpperCase();
+        if (!LONGUEURS_GLS_CONNUES.includes(numero.length)) {
+            console.log('Reference GLS de longueur inattendue (' + numero.length
+                        + ') : ' + numero + ' — inseree quand meme.');
+        }
         trouves.set('gls|' + numero, {
             json: { commande_id: String(commandeId),
                     transporteur: 'gls',
