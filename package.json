@@ -13,7 +13,8 @@
     "dev": "vite",
     "build": "vite build",
     "start": "node server.js",
-    "verifier": "node --check server.js && node outils/verifier-chargement.mjs && vite build"
+    "verifier": "node --check server.js && node outils/verifier-chargement.mjs && vite build",
+    "workflows": "node outils/synchroniser-workflows.mjs"
   },
   "//dependencies": "Ce dont le PROCESSUS NODE a besoin pour tourner. Rien d'autre. C'est ce que l'etage d'execution du Dockerfile installe avec npm ci --omit=dev.",
   "dependencies": {
