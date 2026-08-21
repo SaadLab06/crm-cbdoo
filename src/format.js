@@ -264,6 +264,13 @@ export function typeTache(type) {
         // Qualifiable : c'est un appel, le panneau s'applique — et sans_suite
         // couvre le client injoignable.
         appeler_nouveau: { texte: 'Appel de bienvenue', ton: 'blue', qualifiable: true },
+        // Le rappel declenche par un avis note autrement que 5 (Lot Avis).
+        // NON QUALIFIABLE, et ce n'est pas un oubli : le panneau de
+        // qualification ecrit sur l'INTERACTION de l'appel d'origine, et un
+        // avis n'a pas d'appel d'origine. La case a cocher clot donc la tache
+        // directement, comme n'importe quel type libre. Si Jay appelle le
+        // client apres coup, sa note se prend sur la fiche, la ou elle vit.
+        avis: { texte: 'Avis à rappeler', ton: 'amber', qualifiable: false },
     }[type] ?? { texte: type, ton: 'ink', qualifiable: false };
 }
 
@@ -291,3 +298,49 @@ export const tons = {
     blue: { bg: C.blueBg, fg: C.blue, bd: '#C6D6EE' },
     ink: { bg: '#EDEFEA', fg: C.soft, bd: C.line },
 };
+
+
+/**
+ * Les trois sources d'avis. LIBELLES FRANCAIS, ICI ET NULLE PART AILLEURS —
+ * meme regle que PROBLEMES_APPEL : les valeurs stables vivent en base
+ * ('google' | 'trustpilot' | 'avis_garantis'), la liste blanche qui les
+ * accepte vit dans server.js (SOURCES_AVIS), et le francais vit ici.
+ *
+ * Une source inconnue s'affiche BRUTE en ton neutre plutot que de casser
+ * l'ecran — meme repli que statutCommande.
+ */
+export function sourceAvis(source) {
+    return {
+        google: { texte: 'Google', ton: 'ink' },
+        trustpilot: { texte: 'Trustpilot', ton: 'ink' },
+        avis_garantis: { texte: 'Avis Garantis', ton: 'ink' },
+    }[source] ?? { texte: source, ton: 'ink' };
+}
+
+/**
+ * Les etoiles d'un avis, forme reprise du prototype : pleines puis vides,
+ * sur cinq.
+ *
+ * `null` QUAND LA NOTE EST INCONNUE, et l'ecran affiche alors un badge au
+ * lieu d'etoiles. Rendre « ☆☆☆☆☆ » pour une note inconnue la ferait lire
+ * comme un zero — soit exactement le contraire de « on ne sait pas ».
+ * Le cas ne devrait plus se produire : la note est extraite de chaque mail,
+ * groupe ou non. S'il reapparait, c'est le signal que le gabarit des mails
+ * Google a change — d'ou un badge explicite plutot qu'un silence.
+ */
+export function etoilesAvis(note) {
+    if (!Number.isInteger(note)) return null;
+    return '\u2605'.repeat(note) + '\u2606'.repeat(5 - note);
+}
+
+/**
+ * La couleur des etoiles, seuils du prototype : vert a partir de 4, ambre a
+ * 3, rouge en dessous. Une note inconnue prend le gris du texte secondaire —
+ * elle n'est ni bonne ni mauvaise, elle est absente.
+ */
+export function couleurNoteAvis(note) {
+    if (!Number.isInteger(note)) return C.soft;
+    if (note >= 4) return C.forest;
+    if (note === 3) return C.amber;
+    return C.red;
+}

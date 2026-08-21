@@ -210,6 +210,43 @@ export const modifierRenvoi = (id, champs) =>
 export const supprimerRenvoi = (id) =>
     appelerApi(`/api/renvois/${id}`, { methode: 'DELETE' });
 
+// --- Avis ------------------------------------------------------------
+//
+// Trois sources, deux chemins d'entree, et AUCUN rattachement automatique.
+// Avis Garantis est collecte par le serveur toutes les 30 minutes ; Google
+// et Trustpilot arrivent par n8n, qui lit leurs mails de notification et
+// POSTe sur une route d'ingestion que le navigateur n'appelle jamais.
+// Ce que l'ecran fait, lui : lire, filtrer, et RATTACHER a la main.
+
+/**
+ * La liste. `filtre` ∈ tous | a_traiter | a_rattacher, liste blanche cote
+ * serveur ; `q` cherche sur l'auteur, le texte et le nom de la fiche.
+ * Plafonnee a 100 avis — la reponse porte `total` et `tronque`, ainsi que
+ * `releve`, l'etat de la derniere collecte.
+ */
+export const lireAvis = (filtre, q) =>
+    appelerApi(`/api/avis?filtre=${encodeURIComponent(filtre)}`
+        + `&q=${encodeURIComponent(q ?? '')}`);
+
+/**
+ * Les fiches a PROPOSER pour un avis : celles qui ont commande le jour de la
+ * commande a l'origine de l'avis, a un jour pres. Une suggestion, jamais une
+ * conclusion — la recherche libre reste disponible en dessous.
+ */
+export const lireCandidatsAvis = (id) => appelerApi(`/api/avis/${id}/candidats`);
+
+/** Rattacher (id de fiche) ou detacher (null). Seul champ modifiable. */
+export const rattacherAvis = (id, clientId) =>
+    appelerApi(`/api/avis/${id}`, { methode: 'PATCH', corps: { client_id: clientId } });
+
+/**
+ * Forcer une collecte Avis Garantis. La minuterie du serveur le fait toute
+ * seule ; ce bouton evite d'attendre trente minutes pour savoir si le canal
+ * fonctionne. Rend le releve, y compris quand la collecte a echoue.
+ */
+export const releverAvis = () =>
+    appelerApi('/api/avis/collecter', { methode: 'POST' });
+
 // --- Ecriture (etape 2) ----------------------------------------------
 //
 // Les trois seules ecritures de l'appli. crm_web n'a INSERT et UPDATE que sur

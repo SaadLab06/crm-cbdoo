@@ -39,7 +39,7 @@ import ChampSms from './ChampSms.jsx';
 import {
     telephoneLisible, motifTelephone, dateCourte, dateHeure,
     euros, statutCommande, prioriteTache, duree, typeInteraction, issueAppel, etatSms,
-    badgesQualification,
+    badgesQualification, sourceAvis, etoilesAvis, couleurNoteAvis,
 } from './format.js';
 
 // =====================================================================
@@ -783,6 +783,20 @@ function Timeline({ entrees }) {
                             </div>
                         )}
                         {e.contenu && <div style={styles.entreeTexte}>{e.contenu}</div>}
+                        {/* Un avis TRONQUE le dit et renvoie chez la source.
+                            On n'essaie jamais de reconstituer le texte
+                            manquant : les mails Google coupent l'avis et le
+                            passent par leur traduction automatique. */}
+                        {e.genre === 'avis' && (!e.texte_complet || e.url_avis) && (
+                            <div style={styles.avisSource}>
+                                {!e.texte_complet && 'Texte tronqué par la source. '}
+                                {e.url_avis && (
+                                    <a href={e.url_avis} target="_blank" rel="noreferrer" style={styles.avisLien}>
+                                        Voir l’avis
+                                    </a>
+                                )}
+                            </div>
+                        )}
                         {/* Le commentaire de qualification vit dans sa propre
                             colonne en base (qualif_commentaire, migration
                             005) : `contenu` garde le texte machine de n8n,
@@ -809,12 +823,36 @@ function EtiquetteEntree({ entree }) {
         const a = issueAppel(entree.sens, entree.issue);
         return <Badge ton={a.ton}>{a.texte}</Badge>;
     }
+    if (entree.genre === 'avis') {
+        // Les etoiles portent la note, la couleur porte le jugement — memes
+        // seuils que l'onglet Avis (vert a partir de 4, ambre a 3, rouge en
+        // dessous). Une note inconnue affiche le mot, jamais cinq etoiles
+        // vides qui se liraient comme un zero.
+        const source = sourceAvis(entree.source);
+        const etoiles = etoilesAvis(entree.note);
+        return (
+            <span style={styles.etiquetteAvis}>
+                <Badge ton="ink">Avis {source.texte}</Badge>
+                {etoiles
+                    ? <span style={{ ...styles.etoilesTimeline, color: couleurNoteAvis(entree.note) }}>
+                        {etoiles}
+                      </span>
+                    : <span style={styles.noteInconnue}>note inconnue</span>}
+            </span>
+        );
+    }
     const t = typeInteraction(entree.type);
     return <Badge ton={t.ton}>{t.texte}</Badge>;
 }
 
 const styles = {
     page: { maxWidth: 900, margin: '0 auto', padding: '20px 24px 48px' },
+    // --- Avis dans la timeline (Lot Avis) ---
+    etiquetteAvis: { display: 'inline-flex', alignItems: 'center', gap: 8 },
+    etoilesTimeline: { fontSize: 14, letterSpacing: 1.5 },
+    noteInconnue: { fontSize: 12.5, color: C.soft, fontStyle: 'italic' },
+    avisSource: { fontSize: 12.5, color: C.soft, marginTop: 4 },
+    avisLien: { color: C.forest, textUnderlineOffset: 3 },
     attente: { color: C.soft, padding: 40, textAlign: 'center' },
     alerte: { padding: '16px 18px', marginTop: 16, background: C.amberBg, borderColor: '#E8D3AE', color: C.amber },
     identite: { padding: '18px 20px', marginTop: 16 },

@@ -25,6 +25,7 @@ import Telephone from './Telephone.jsx';
 import Mails from './Mails.jsx';
 import Retours from './Retours.jsx';
 import Renvois from './Renvois.jsx';
+import Avis from './Avis.jsx';
 import Fiche from './Fiche.jsx';
 
 /**
@@ -63,7 +64,10 @@ const ONGLETS = [
     { id: 'retours', libelle: 'Retours', actif: true },
     { id: 'renvois', libelle: 'Renvois', actif: true },
     { id: 'chrono', libelle: 'Chronopost', actif: false }, // Lot 6
-    { id: 'avis', libelle: 'Avis', actif: false },         // Lot 7
+    // Ouvert par le Lot Avis (18/08/2026). Trois sources, rattachement a la
+    // main : la collecte est automatique, le rattachement ne l'est pas et ne
+    // peut pas l'etre — voir l'en-tete de Avis.jsx.
+    { id: 'avis', libelle: 'Avis', actif: false },
     { id: 'regles', libelle: 'Règles SAV', actif: false }, // Lot 6
 ];
 
@@ -204,6 +208,12 @@ export default function Accueil({
                         surErreurDonnees={surErreurDonnees}
                     />
                 )}
+                {ecran.nom === 'avis' && (
+                    <Avis
+                        surOuvrirFiche={ouvrirFiche}
+                        surErreurDonnees={surErreurDonnees}
+                    />
+                )}
                 {ecran.nom === 'fiche' && (
                     <Fiche
                         clientId={ecran.clientId}
@@ -215,6 +225,7 @@ export default function Accueil({
                             telephone: '← Retour au téléphone',
                             mails: '← Retour aux mails',
                             renvois: '← Retour aux renvois',
+                            avis: '← Retour aux avis',
                         }[ecran.origine] ?? '← Retour à la file'}
                         surErreurDonnees={surErreurDonnees}
                     />
