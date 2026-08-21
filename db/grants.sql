@@ -178,9 +178,16 @@ GRANT USAGE   ON SCHEMA   public     TO crm_web;
 
 
 -- ---------------------------------------------------------------------
--- 4. Lecture : les 11 tables.
+-- 4. Lecture : les 13 tables.
 --    Listees une par une, jamais ALL TABLES : la liste EST la specification.
 --    Une table nouvelle doit etre ajoutee ici sciemment, pas heritee.
+--    `avis` est la douzieme, ajoutee par la migration 007 (Lot Avis).
+--    `colis` est la treizieme, ajoutee par la migration 008 (suivi des
+--    livraisons). SELECT SEULEMENT, et c'est definitif : cette table est
+--    ecrite par n8n (via crm_app), jamais par l'appli — ni aujourd'hui,
+--    ni le jour ou l'onglet « Transporteur » s'ecrira, qui ne fera que
+--    lire vue_colis. Pas d'INSERT, pas d'UPDATE, donc pas non plus de
+--    USAGE sur colis_id_seq en section 8.
 -- ---------------------------------------------------------------------
 GRANT SELECT ON TABLE
     public.clients,
@@ -193,12 +200,14 @@ GRANT SELECT ON TABLE
     public.demandes_chronopost,
     public.evenements_woo,
     public.evenements_tasker,
-    public.sms_sortants
+    public.sms_sortants,
+    public.avis,
+    public.colis
 TO crm_web;
 
 
 -- ---------------------------------------------------------------------
--- 5. Lecture : les 3 vues.
+-- 5. Lecture : les 4 vues.
 --    Une vue s'execute avec les droits de son proprietaire (postgres), donc
 --    aucun droit n'est requis sur les tables sous-jacentes — mais elles sont
 --    de toute facon toutes accordees en SELECT ci-dessus.
@@ -206,22 +215,47 @@ TO crm_web;
 GRANT SELECT ON TABLE
     public.vue_appels_tasker,
     public.vue_appels_rattaches,
-    public.vue_crm
+    public.vue_crm,
+    -- vue_colis (migration 008) : tous les colis, tous les etats, les
+    -- trois transporteurs. Accordee des maintenant bien qu'AUCUNE route
+    -- de l'appli ne la lise encore — c'est le futur onglet
+    -- « Transporteur » qui la lira. Un GRANT de lecture sur une vue que
+    -- personne n'interroge ne coute rien ; l'oublier le jour ou l'ecran
+    -- s'ecrira coutera une heure a chercher un « permission denied ».
+    public.vue_colis
 TO crm_web;
 
 
 -- ---------------------------------------------------------------------
--- 6. Ecriture : trois tables seulement.
+-- 6. Ecriture : quatre tables seulement.
 --    clients      : note_sav, aime, evite, creation de fiche (etapes 1 et 2)
 --    taches       : file du jour, passage a 'fait' (etape 3)
 --    interactions : note apres appel, type 'note_vocale' (etape 2)
+--    avis         : collecte et rattachement manuel (Lot Avis)
 --    Rappel : maj_le n'existe que sur clients et commandes, et n'a aucun
 --    trigger. Toute ecriture sur clients pose maj_le = now() elle-meme.
+--    `avis` porte SA PROPRE colonne maj_le, posee par l'appli a chaque
+--    upsert de collecte — meme regle, autre table.
+--
+--    POURQUOI avis A BESOIN D'UPDATE, ET DE QUOI IL S'AGIT.
+--    Deux ecritures, deux natures :
+--      - la COLLECTE, en INSERT ... ON CONFLICT (source, source_avis_id)
+--        DO UPDATE : les trois sources repassent sur les memes avis, et un
+--        avis modifie chez la source (Trustpilot le fait) doit se mettre a
+--        jour, pas se dupliquer. Cet UPDATE ne touche JAMAIS client_id :
+--        le rattachement est le geste de Jay, une collecte ne l'efface pas.
+--      - le RATTACHEMENT, un UPDATE sur client_id et rien d'autre.
+--    AUCUN DELETE : un avis existe chez Google, Trustpilot ou Avis
+--    Garantis independamment du CRM. L'effacer ici ne l'effacerait nulle
+--    part et le ferait revenir a la collecte suivante. Ce n'est pas une
+--    ligne feuille tenue a la main comme retours et renvois — les deux
+--    seules exceptions nommees, qui ne s'etendent pas.
 -- ---------------------------------------------------------------------
 GRANT INSERT, UPDATE ON TABLE
     public.clients,
     public.taches,
-    public.interactions
+    public.interactions,
+    public.avis
 TO crm_web;
 
 
@@ -271,7 +305,7 @@ GRANT INSERT ON TABLE public.sms_sortants TO crm_web;
 
 
 -- ---------------------------------------------------------------------
--- 8. Sequences : USAGE sur les six tables ou l'appli insere.
+-- 8. Sequences : USAGE sur les sept tables ou l'appli insere.
 --    Sans USAGE, un INSERT sur une colonne id en DEFAULT nextval(...) echoue
 --    avec « permission denied for sequence », alors meme que l'INSERT sur la
 --    table est accorde. Piege classique, message peu parlant.
@@ -286,7 +320,8 @@ GRANT USAGE ON SEQUENCE
     public.interactions_id_seq,
     public.sms_sortants_id_seq,
     public.retours_id_seq,
-    public.renvois_id_seq
+    public.renvois_id_seq,
+    public.avis_id_seq
 TO crm_web;
 
 
