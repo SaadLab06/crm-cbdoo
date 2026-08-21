@@ -302,6 +302,14 @@ SELECT c.id, c.numero_suivi
 >
 > **`infra/n8n-colis-polling.workflow.json`** contient les onze noeuds,
 > leurs liaisons, le fuseau, la plage horaire et les reglages de retry.
+>
+> **LES DEUX BRANCHES Y SONT ACTIVES.** Elles l'ont ete tour a tour — GLS
+> le 20/08/2026, Chronopost le 21 — et le fichier decrit desormais ce qui
+> TOURNE, pas la procedure de mise en service. Celle-ci reste decrite
+> dans l'encadre de tete : elle vaut pour une remise en service a froid,
+> ou pour un troisieme transporteur. **Reimporter ce fichier tel quel
+> demarre les deux branches d'un coup** — c'est voulu aujourd'hui, ca ne
+> l'etait pas le 20.
 > L'import evite toute l'etape 2 et les etapes 3 et 4 — celles-ci
 > restent la **documentation** de ce que le JSON contient, a lire quand
 > il faut comprendre ou modifier un noeud.

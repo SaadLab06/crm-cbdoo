@@ -157,8 +157,7 @@
       "retryOnFail": true,
       "maxTries": 3,
       "waitBetweenTries": 2000,
-      "onError": "continueErrorOutput",
-      "disabled": true
+      "onError": "continueErrorOutput"
     },
     {
       "parameters": {
@@ -181,8 +180,7 @@
       "id": "Chronopost trackSkybillV2",
       "name": "Chronopost trackSkybillV2",
       "retryOnFail": false,
-      "onError": "continueErrorOutput",
-      "disabled": true
+      "onError": "continueErrorOutput"
     },
     {
       "parameters": {
@@ -197,8 +195,7 @@
         460
       ],
       "id": "XML vers JSON",
-      "name": "XML vers JSON",
-      "disabled": true
+      "name": "XML vers JSON"
     },
     {
       "parameters": {
@@ -212,8 +209,7 @@
         460
       ],
       "id": "Lire l'etat Chronopost",
-      "name": "Lire l'etat Chronopost",
-      "disabled": true
+      "name": "Lire l'etat Chronopost"
     },
     {
       "parameters": {
@@ -240,8 +236,7 @@
       "retryOnFail": true,
       "maxTries": 3,
       "waitBetweenTries": 2000,
-      "onError": "continueErrorOutput",
-      "disabled": true
+      "onError": "continueErrorOutput"
     }
   ],
   "connections": {
