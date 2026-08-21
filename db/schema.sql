@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict Qu4gTaVUCGMJ021ItMPfnmk120gvV12V7BaclZDditkJNlfAKTnXkCYc5W056Hg
+\restrict cBdjUDcg9hp2Z67qNSfBvffTOrhfIEuH19GtXuONS02vpWGg89gLPGzf6uQLfiu
 
 -- Dumped from database version 16.14 (Debian 16.14-1.pgdg13+1)
 -- Dumped by pg_dump version 16.14 (Debian 16.14-1.pgdg13+1)
@@ -73,6 +73,53 @@ SET default_tablespace = '';
 SET default_table_access_method = heap;
 
 --
+-- Name: avis; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.avis (
+    id integer NOT NULL,
+    source text NOT NULL,
+    source_avis_id text NOT NULL,
+    note smallint,
+    texte text,
+    texte_complet boolean DEFAULT true NOT NULL,
+    auteur_nom text,
+    date_avis timestamp with time zone NOT NULL,
+    date_commande date,
+    client_id integer,
+    url_avis text,
+    scope text,
+    lang text,
+    reponse_vendeur text,
+    reponse_le date,
+    brut jsonb,
+    cree_le timestamp with time zone DEFAULT now() NOT NULL,
+    maj_le timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT avis_note_check CHECK (((note IS NULL) OR ((note >= 1) AND (note <= 5))))
+);
+
+
+--
+-- Name: avis_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.avis_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: avis_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.avis_id_seq OWNED BY public.avis.id;
+
+
+--
 -- Name: clients; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -115,6 +162,84 @@ ALTER SEQUENCE public.clients_id_seq OWNED BY public.clients.id;
 
 
 --
+-- Name: colis; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.colis (
+    id integer NOT NULL,
+    commande_id text NOT NULL,
+    transporteur text NOT NULL,
+    numero_suivi text NOT NULL,
+    statut text DEFAULT 'en_cours'::text NOT NULL,
+    dernier_code text,
+    dernier_label text,
+    dernier_evenement_le timestamp with time zone,
+    livre_le timestamp with time zone,
+    cree_le timestamp with time zone DEFAULT now() NOT NULL,
+    maj_le timestamp with time zone DEFAULT now() NOT NULL,
+    dernier_check_le timestamp with time zone,
+    CONSTRAINT colis_livre_a_une_date CHECK (((statut <> 'livre'::text) OR (livre_le IS NOT NULL))),
+    CONSTRAINT colis_statut_check CHECK ((statut = ANY (ARRAY['en_cours'::text, 'livre'::text, 'anomalie'::text, 'clos'::text]))),
+    CONSTRAINT colis_transporteur_check CHECK ((transporteur = ANY (ARRAY['chronopost'::text, 'gls'::text])))
+);
+
+
+--
+-- Name: TABLE colis; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.colis IS 'Suivi des colis Chronopost et GLS. UNIQUEMENT ces deux transporteurs : Colissimo n''a pas d''API, son etat vit dans commandes.statut (lpc_*) et il n''a donc PAS de ligne ici. Ecrite par n8n (crm_app) seulement ; crm_web ne la lit meme pas directement, il lit vue_colis.';
+
+
+--
+-- Name: COLUMN colis.numero_suivi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.colis.numero_suivi IS 'Extrait des notes de commande WooCommerce par motif : Chronopost [A-Z]{2}\d{9}FR, GLS match=([A-Z0-9]{8}). ATTENTION : le format Chronopost N''IDENTIFIE PAS Chronopost — Colissimo emet les memes (CB578727639FR, releve du 19/08/2026). Le transporteur se decide AVANT toute regex, sur la presence de lpc_outward_parcel_number dans evenements_woo.payload ; le motif ne departage que Chronopost et GLS. Voir infra/n8n-colis-decouverte.md, encadre de tete.';
+
+
+--
+-- Name: COLUMN colis.statut; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.colis.statut IS 'Les quatre valeurs ne sont PAS peuplees par les deux transporteurs : Chronopost ne produit que en_cours et livre, tandis que anomalie (NOTDELIVERED) et clos (CANCELED / FINAL) ne viennent que de GLS. Un colis Chronopost perdu reste donc en_cours indefiniment — on cesse de l''interroger apres 21 jours sans le fermer, faute d''une conclusion donnee par le transporteur.';
+
+
+--
+-- Name: COLUMN colis.livre_le; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.colis.livre_le IS 'Date de livraison donnee par le transporteur. Chronopost : eventDate de l''evenement de code D UNIQUEMENT — le code AB (mise a disposition en point de retrait) N''EST PAS une livraison. GLS : statusDateTime des statuts DELIVERED / DELIVEREDPS. Obligatoire des que statut = livre (CHECK colis_livre_a_une_date).';
+
+
+--
+-- Name: COLUMN colis.dernier_check_le; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.colis.dernier_check_le IS 'Derniere interrogation du transporteur ayant rendu une reponse EXPLOITABLE — notre heure a nous, pas celle du transporteur (voir dernier_evenement_le). Volontairement NON pose quand la reponse est illisible ou en erreur : un dernier_check_le qui vieillit sur un colis en_cours est le signal que la branche de polling ne repond plus.';
+
+
+--
+-- Name: colis_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.colis_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: colis_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.colis_id_seq OWNED BY public.colis.id;
+
+
+--
 -- Name: commandes; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -134,8 +259,48 @@ CREATE TABLE public.commandes (
     port_cts integer DEFAULT 0,
     source text DEFAULT 'woocommerce'::text NOT NULL,
     cree_le timestamp with time zone DEFAULT now() NOT NULL,
-    maj_le timestamp with time zone DEFAULT now() NOT NULL
+    maj_le timestamp with time zone DEFAULT now() NOT NULL,
+    pays text,
+    livre_confirme_le timestamp with time zone,
+    livre_confirme_code text,
+    livre_confirme_verifie_le timestamp with time zone,
+    livre_confirme_erreur text
 );
+
+
+--
+-- Name: COLUMN commandes.pays; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.commandes.pays IS 'Pays de livraison, ISO-2 majuscules (FR, BE, PT...). Copie UNE FOIS depuis evenements_woo.payload par le workflow de decouverte, noeud « Pays de livraison » : COALESCE(shipping.country, billing.country) du webhook le PLUS RECENT qui en porte un. Immuable ensuite — le noeud ne reprend que les lignes a NULL. Ne PAS le deriver de clients.ville (non fiablement remplie, mesure du 21/08/2026) ni de clients.telephone (le pays du mobile n''est pas le pays de livraison). NULL = webhook purge avant le passage du noeud, ou commande anterieure a sa mise en service.';
+
+
+--
+-- Name: COLUMN commandes.livre_confirme_le; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.commandes.livre_confirme_le IS 'Date de livraison confirmee par l''API Colissimo timelineCompany, quand le plugin LPC n''a pas bascule la commande en lpc_delivered. Critere : step 5, STEP_STATUS_ACTIVE, AVEC une date — les steps 0 a 4 sont actifs aussi, et sans date. PIEGE : la date rendue par Colissimo N''A PAS DE FUSEAU, contrairement a Chronopost et GLS. L''ecrire en $x::timestamp AT TIME ZONE ''Europe/Paris'', JAMAIS en ::timestamptz — sinon deux heures d''ecart. STOCKEE, donc immunisee contre la purge d''evenements_woo a 30 jours.';
+
+
+--
+-- Name: COLUMN commandes.livre_confirme_code; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.commandes.livre_confirme_code IS 'Le code d''evenement rendu par Colissimo au moment de la confirmation (LIVRDT observe le 21/08/2026). POUR DEBOGUER, JAMAIS POUR DECIDER : il vient d''un seul colis et Colissimo a forcement plusieurs codes de remise. C''est le STEP 5 qui decide. Meme role que colis.dernier_code.';
+
+
+--
+-- Name: COLUMN commandes.livre_confirme_verifie_le; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.commandes.livre_confirme_verifie_le IS 'Derniere interrogation de l''API Colissimo pour cette commande, qu''elle ait rendu une livraison ou non. C''est le signal « le rattrapage tourne-t-il encore ? » : un lpc_transit ancien dont ce champ vieillit dit que le workflow est casse ou desactive. Meme role que colis.dernier_check_le, et pose selon la meme regle : seulement quand l''API a rendu une reponse EXPLOITABLE.';
+
+
+--
+-- Name: COLUMN commandes.livre_confirme_erreur; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.commandes.livre_confirme_erreur IS 'Code de retour Colissimo qui fait CESSER les interrogations de ce colis : 104 hors plage client, 105 inconnu, 107/108 trop ancien. Renseignee = le colis est exclu du balayage du workflow de rattrapage. La vider le remet dans le lot. N''Y METTRE JAMAIS 401 ni 403 : ce sont des pannes GLOBALES (credential, contrat), pas des proprietes du colis — les enregistrer ici exclurait definitivement tout un lot le jour d''une panne d''authentification, sans que rien ne le signale. Ces deux codes-la arretent l''execution entiere du workflow. Distincte de livre_confirme_code, qui ne decide rien et sert au debogage : deux colonnes a un sens valent mieux qu''une a deux sens.';
 
 
 --
@@ -261,6 +426,8 @@ CREATE TABLE public.interactions (
     gmail_message_id text,
     gmail_thread_id text,
     transfere_par text,
+    message_id_mime text,
+    repond_a_mime text,
     est_traite boolean,
     qualif_probleme text,
     qualif_issue text,
@@ -455,7 +622,8 @@ CREATE TABLE public.taches (
     fait_le timestamp with time zone,
     source_evenement_id bigint,
     interaction_id integer,
-    CONSTRAINT taches_check CHECK (((client_id IS NOT NULL) OR (numero_inconnu IS NOT NULL))),
+    avis_id integer,
+    CONSTRAINT taches_check CHECK (((client_id IS NOT NULL) OR (numero_inconnu IS NOT NULL) OR (avis_id IS NOT NULL))),
     CONSTRAINT taches_priorite_check CHECK ((priorite = ANY (ARRAY['haute'::text, 'moyenne'::text, 'basse'::text]))),
     CONSTRAINT taches_statut_check CHECK ((statut = ANY (ARRAY['a_faire'::text, 'fait'::text])))
 );
@@ -572,6 +740,65 @@ CREATE VIEW public.vue_appels_rattaches AS
 
 
 --
+-- Name: vue_colis; Type: VIEW; Schema: public; Owner: -
+--
+
+CREATE VIEW public.vue_colis AS
+ SELECT c.commande_id,
+    cmd.client_id,
+    cmd.numero_affiche,
+    c.transporteur,
+    c.numero_suivi,
+    c.statut AS etat,
+    c.dernier_code,
+    c.dernier_label,
+    c.dernier_evenement_le,
+    c.livre_le,
+    c.cree_le AS decouvert_le,
+    exp.expedie_le,
+    cmd.pays
+   FROM ((public.colis c
+     JOIN public.commandes cmd ON ((cmd.id = c.commande_id)))
+     LEFT JOIN LATERAL ( SELECT min(e.recu_le) AS expedie_le
+           FROM public.evenements_woo e
+          WHERE ((e.commande_woo = cmd.id) AND ((e.payload ->> 'status'::text) = 'completed'::text))) exp ON (true))
+UNION ALL
+ SELECT cmd.id AS commande_id,
+    cmd.client_id,
+    cmd.numero_affiche,
+    'colissimo'::text AS transporteur,
+    NULL::text AS numero_suivi,
+        CASE
+            WHEN ((cmd.statut = 'lpc_delivered'::text) OR (cmd.livre_confirme_le IS NOT NULL)) THEN 'livre'::text
+            ELSE 'en_cours'::text
+        END AS etat,
+    NULL::text AS dernier_code,
+    NULL::text AS dernier_label,
+    NULL::timestamp with time zone AS dernier_evenement_le,
+    COALESCE(cmd.livre_confirme_le, liv.livre_le) AS livre_le,
+    NULL::timestamp with time zone AS decouvert_le,
+    exp.expedie_le,
+    cmd.pays
+   FROM ((public.commandes cmd
+     LEFT JOIN LATERAL ( SELECT min(e.recu_le) AS livre_le
+           FROM public.evenements_woo e
+          WHERE ((e.commande_woo = cmd.id) AND ((e.payload ->> 'status'::text) = 'lpc_delivered'::text))) liv ON (true))
+     LEFT JOIN LATERAL ( SELECT min(e.recu_le) AS expedie_le
+           FROM public.evenements_woo e
+          WHERE ((e.commande_woo = cmd.id) AND ((e.payload ->> 'status'::text) = 'lpc_transit'::text))) exp ON (true))
+  WHERE ((cmd.statut = ANY (ARRAY['lpc_transit'::text, 'lpc_delivered'::text])) AND (NOT (EXISTS ( SELECT 1
+           FROM public.colis c2
+          WHERE (c2.commande_id = cmd.id)))));
+
+
+--
+-- Name: VIEW vue_colis; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON VIEW public.vue_colis IS 'Tous les colis, tous les etats, les trois transporteurs. Une ligne = un colis (une commande peut en avoir plusieurs : dedoublonner par commande_id avant d''inserer une tache). livre_le est exact cote Chronopost/GLS (non nul, garanti par CHECK) ; cote Colissimo c''est l''horodatage du premier webhook lpc_delivered. Ne jamais borner l''historique sur livre_le : borner sur commandes.date_commande. expedie_le (009) = premier webhook ou la commande prend son statut d''expedition : completed pour Chronopost/GLS, lpc_transit pour Colissimo. pays (010) = ISO-2, copie UNE FOIS dans commandes.pays, donc IMMUNISE contre la purge — contrairement a livre_le et expedie_le, RECALCULES depuis evenements_woo que backup_crm.sh purge a 30 jours et qui repassent a NULL au 31e jour. decouvert_le est l''heure ou le CRM a vu le numero, PAS l''heure d''expedition, et il N''EST PAS DESTINE A L''AFFICHAGE. transporteur vaut ici 3 valeurs, contre 2 dans la table colis.';
+
+
+--
 -- Name: vue_crm; Type: VIEW; Schema: public; Owner: -
 --
 
@@ -594,10 +821,24 @@ CREATE VIEW public.vue_crm AS
 
 
 --
+-- Name: avis id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.avis ALTER COLUMN id SET DEFAULT nextval('public.avis_id_seq'::regclass);
+
+
+--
 -- Name: clients id; Type: DEFAULT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.clients ALTER COLUMN id SET DEFAULT nextval('public.clients_id_seq'::regclass);
+
+
+--
+-- Name: colis id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.colis ALTER COLUMN id SET DEFAULT nextval('public.colis_id_seq'::regclass);
 
 
 --
@@ -664,6 +905,22 @@ ALTER TABLE ONLY public.taches ALTER COLUMN id SET DEFAULT nextval('public.tache
 
 
 --
+-- Name: avis avis_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.avis
+    ADD CONSTRAINT avis_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: avis avis_source_unique; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.avis
+    ADD CONSTRAINT avis_source_unique UNIQUE (source, source_avis_id);
+
+
+--
 -- Name: clients clients_email_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -677,6 +934,22 @@ ALTER TABLE ONLY public.clients
 
 ALTER TABLE ONLY public.clients
     ADD CONSTRAINT clients_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: colis colis_commande_transporteur_numero_unique; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.colis
+    ADD CONSTRAINT colis_commande_transporteur_numero_unique UNIQUE (commande_id, transporteur, numero_suivi);
+
+
+--
+-- Name: colis colis_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.colis
+    ADD CONSTRAINT colis_pkey PRIMARY KEY (id);
 
 
 --
@@ -773,6 +1046,34 @@ ALTER TABLE ONLY public.sms_sortants
 
 ALTER TABLE ONLY public.taches
     ADD CONSTRAINT taches_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: avis_client_id_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX avis_client_id_idx ON public.avis USING btree (client_id) WHERE (client_id IS NOT NULL);
+
+
+--
+-- Name: avis_date_avis_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX avis_date_avis_idx ON public.avis USING btree (date_avis DESC);
+
+
+--
+-- Name: avis_date_commande_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX avis_date_commande_idx ON public.avis USING btree (date_commande) WHERE (date_commande IS NOT NULL);
+
+
+--
+-- Name: colis_a_interroger_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX colis_a_interroger_idx ON public.colis USING btree (transporteur, cree_le) WHERE (statut = 'en_cours'::text);
 
 
 --
@@ -909,10 +1210,47 @@ CREATE UNIQUE INDEX uq_sms_numero_motif_jour ON public.sms_sortants USING btree 
 
 
 --
+-- Name: uq_taches_appeler_nouveau; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_taches_appeler_nouveau ON public.taches USING btree (commande_id) WHERE ((type = 'appeler_nouveau'::text) AND (commande_id IS NOT NULL));
+
+
+--
+-- Name: INDEX uq_taches_appeler_nouveau; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON INDEX public.uq_taches_appeler_nouveau IS 'Une seule tache de bienvenue par commande, pour toujours. Deux workflows n8n en creent (livraison + filet J+7) : cet index est ce qui garantit qu''ils ne feront jamais doublon, meme si leurs requetes divergent. Les deux INSERT sont en ON CONFLICT DO NOTHING.';
+
+
+--
+-- Name: uq_taches_avis; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_taches_avis ON public.taches USING btree (avis_id) WHERE (avis_id IS NOT NULL);
+
+
+--
 -- Name: uq_taches_source; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE UNIQUE INDEX uq_taches_source ON public.taches USING btree (source_evenement_id, COALESCE(client_id, 0)) WHERE (source_evenement_id IS NOT NULL);
+
+
+--
+-- Name: avis avis_client_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.avis
+    ADD CONSTRAINT avis_client_id_fkey FOREIGN KEY (client_id) REFERENCES public.clients(id) ON DELETE SET NULL;
+
+
+--
+-- Name: colis colis_commande_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.colis
+    ADD CONSTRAINT colis_commande_id_fkey FOREIGN KEY (commande_id) REFERENCES public.commandes(id) ON DELETE CASCADE;
 
 
 --
@@ -972,6 +1310,14 @@ ALTER TABLE ONLY public.retours
 
 
 --
+-- Name: taches taches_avis_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.taches
+    ADD CONSTRAINT taches_avis_id_fkey FOREIGN KEY (avis_id) REFERENCES public.avis(id) ON DELETE CASCADE;
+
+
+--
 -- Name: taches taches_client_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -999,5 +1345,5 @@ ALTER TABLE ONLY public.taches
 -- PostgreSQL database dump complete
 --
 
-\unrestrict Qu4gTaVUCGMJ021ItMPfnmk120gvV12V7BaclZDditkJNlfAKTnXkCYc5W056Hg
+\unrestrict cBdjUDcg9hp2Z67qNSfBvffTOrhfIEuH19GtXuONS02vpWGg89gLPGzf6uQLfiu
 
