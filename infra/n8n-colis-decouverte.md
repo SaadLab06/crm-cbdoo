@@ -201,7 +201,27 @@ WITH a_remplir AS (
      -- balayage horaire ne coute rien en regime etabli : une commande
      -- deja renseignee ne ressort plus jamais.
      WHERE cmd.tracking IS NULL
-       AND cmd.date_commande >= 'DATE-DE-MISE-EN-SERVICE'
+       -- FENETRE GLISSANTE, ET NON BORNE DE MISE EN SERVICE.
+       -- Correction du 21/08/2026. Ce noeud portait la borne du chantier,
+       -- copiee depuis la branche Chronopost/GLS sans que la question soit
+       -- reposee — et elle n'avait rien a faire ici.
+       -- La doctrine de la borne protege de DEUX choses : le volume
+       -- d'appels API, et le deversement dans la file de Jay. CE NOEUD NE
+       -- FAIT NI L'UN NI L'AUTRE : c'est un UPDATE local qui remplit une
+       -- colonne d'affichage. Il n'appelle rien, ne cree aucune tache, ne
+       -- touche pas a `colis`.
+       -- CE QUE LA BORNE A COUTE : mesure du 21/08/2026, CINQ des sept
+       -- commandes bloquees en lpc_transit n'avaient pas de numero de
+       -- suivi — anterieures au 20/08, jamais balayees. Elles etaient
+       -- donc invisibles pour l'API Colissimo, qui exige un parcelNumber.
+       -- Le trou du plugin et le trou de la borne se cumulaient.
+       -- 35 jours, et non « aucune borne » : evenements_woo est purge a
+       -- 30 jours, au-dela il n'y a plus rien a lire. Cette fenetre ne
+       -- protege de rien — elle evite de rebalayer chaque heure des
+       -- commandes qui n'auront jamais de numero. Les 5 jours de marge
+       -- absorbent un decalage de purge.
+       -- Meme forme et meme raison que le noeud « Pays de livraison ».
+       AND cmd.date_commande > now() - interval '35 days'
        AND lpc.numero IS NOT NULL
 )
 UPDATE commandes cmd
@@ -429,7 +449,9 @@ de noeud Code : tout est en base.
 
 - Type **Postgres**, operation **Execute a SQL query**.
 - Credential : **la meme que les noeuds Postgres existants**.
-- Coller le SQL de l'etape **1.1** — **avec la vraie date**.
+- Coller le SQL de l'etape **1.1**. **Aucune date a substituer** :
+  depuis le 21/08/2026 ce noeud porte une fenetre glissante de 35 jours,
+  pas la borne de mise en service.
 - Settings : **Retry On Fail** actif, **Max Tries** 3, **Wait** 2000,
   **On Error** *Continue (using error output)*.
 

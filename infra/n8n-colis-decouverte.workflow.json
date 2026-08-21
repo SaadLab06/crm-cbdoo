@@ -24,7 +24,7 @@
     {
       "parameters": {
         "operation": "executeQuery",
-        "query": "WITH a_remplir AS (\n    SELECT cmd.id AS commande_id,\n           lpc.numero\n      FROM commandes cmd\n      -- Le DERNIER webhook de cette commande qui porte la cle LPC avec\n      -- une valeur non vide. ORDER BY recu_le DESC + LIMIT 1 : si le\n      -- plugin a corrige le numero, c'est la derniere version qui vaut.\n      CROSS JOIN LATERAL (\n          SELECT nullif(trim(\n                     jsonb_path_query_first(\n                         e.payload,\n                         '$.meta_data[*] ? (@.key == \"lpc_outward_parcel_number\").value'\n                     ) #>> '{}'\n                 ), '') AS numero\n            FROM evenements_woo e\n           WHERE e.commande_woo = cmd.id\n             AND jsonb_path_exists(\n                     e.payload,\n                     '$.meta_data[*] ? (@.key == \"lpc_outward_parcel_number\")')\n           ORDER BY e.recu_le DESC\n           LIMIT 1\n      ) lpc\n     -- AUCUN FILTRE SUR LE STATUT, ET C'EST DELIBERE.\n     -- Le plugin LPC ecrit lpc_outward_parcel_number A L'EXPEDITION, pas\n     -- a la livraison : mesure du 20/08/2026, les commandes en\n     -- 'lpc_transit' ont DEJA leur numero. Restreindre cette branche aux\n     -- 'lpc_delivered' priverait donc Jay du numero de suivi pendant tout\n     -- le trajet du colis — c'est-a-dire exactement quand il en a besoin,\n     -- puisque c'est pendant le transit que le client appelle pour savoir\n     -- ou en est sa commande.\n     -- On ne filtre pas non plus sur 'lpc_%' : la presence de la cle EST\n     -- le critere, il n'y a rien a y ajouter.\n     --\n     -- On n'ecrase JAMAIS un tracking existant. Cette ligne fait que le\n     -- balayage horaire ne coute rien en regime etabli : une commande\n     -- deja renseignee ne ressort plus jamais.\n     WHERE cmd.tracking IS NULL\n       AND cmd.date_commande >= 'DATE-DE-MISE-EN-SERVICE'\n       AND lpc.numero IS NOT NULL\n)\nUPDATE commandes cmd\n   SET tracking = a.numero,\n       -- Pose a la main : aucun trigger sur ce schema.\n       -- Ce maj_le qui bouge etait un probleme tant que vue_colis lisait\n       -- la date de livraison Colissimo dedans. Depuis la migration 008\n       -- elle la lit dans evenements_woo.recu_le, qui est immuable :\n       -- remplir tracking ne deplace plus aucune date de livraison.\n       maj_le = now()\n  FROM a_remplir a\n WHERE cmd.id = a.commande_id\nRETURNING cmd.id, cmd.numero_affiche, cmd.tracking;",
+        "query": "WITH a_remplir AS (\n    SELECT cmd.id AS commande_id,\n           lpc.numero\n      FROM commandes cmd\n      -- Le DERNIER webhook de cette commande qui porte la cle LPC avec\n      -- une valeur non vide. ORDER BY recu_le DESC + LIMIT 1 : si le\n      -- plugin a corrige le numero, c'est la derniere version qui vaut.\n      CROSS JOIN LATERAL (\n          SELECT nullif(trim(\n                     jsonb_path_query_first(\n                         e.payload,\n                         '$.meta_data[*] ? (@.key == \"lpc_outward_parcel_number\").value'\n                     ) #>> '{}'\n                 ), '') AS numero\n            FROM evenements_woo e\n           WHERE e.commande_woo = cmd.id\n             AND jsonb_path_exists(\n                     e.payload,\n                     '$.meta_data[*] ? (@.key == \"lpc_outward_parcel_number\")')\n           ORDER BY e.recu_le DESC\n           LIMIT 1\n      ) lpc\n     -- AUCUN FILTRE SUR LE STATUT, ET C'EST DELIBERE.\n     -- Le plugin LPC ecrit lpc_outward_parcel_number A L'EXPEDITION, pas\n     -- a la livraison : mesure du 20/08/2026, les commandes en\n     -- 'lpc_transit' ont DEJA leur numero. Restreindre cette branche aux\n     -- 'lpc_delivered' priverait donc Jay du numero de suivi pendant tout\n     -- le trajet du colis — c'est-a-dire exactement quand il en a besoin,\n     -- puisque c'est pendant le transit que le client appelle pour savoir\n     -- ou en est sa commande.\n     -- On ne filtre pas non plus sur 'lpc_%' : la presence de la cle EST\n     -- le critere, il n'y a rien a y ajouter.\n     --\n     -- On n'ecrase JAMAIS un tracking existant. Cette ligne fait que le\n     -- balayage horaire ne coute rien en regime etabli : une commande\n     -- deja renseignee ne ressort plus jamais.\n     WHERE cmd.tracking IS NULL\n       -- FENETRE GLISSANTE, ET NON BORNE DE MISE EN SERVICE.\n       -- Correction du 21/08/2026. Ce noeud portait la borne du chantier,\n       -- copiee depuis la branche Chronopost/GLS sans que la question soit\n       -- reposee — et elle n'avait rien a faire ici.\n       -- La doctrine de la borne protege de DEUX choses : le volume\n       -- d'appels API, et le deversement dans la file de Jay. CE NOEUD NE\n       -- FAIT NI L'UN NI L'AUTRE : c'est un UPDATE local qui remplit une\n       -- colonne d'affichage. Il n'appelle rien, ne cree aucune tache, ne\n       -- touche pas a `colis`.\n       -- CE QUE LA BORNE A COUTE : mesure du 21/08/2026, CINQ des sept\n       -- commandes bloquees en lpc_transit n'avaient pas de numero de\n       -- suivi — anterieures au 20/08, jamais balayees. Elles etaient\n       -- donc invisibles pour l'API Colissimo, qui exige un parcelNumber.\n       -- Le trou du plugin et le trou de la borne se cumulaient.\n       -- 35 jours, et non « aucune borne » : evenements_woo est purge a\n       -- 30 jours, au-dela il n'y a plus rien a lire. Cette fenetre ne\n       -- protege de rien — elle evite de rebalayer chaque heure des\n       -- commandes qui n'auront jamais de numero. Les 5 jours de marge\n       -- absorbent un decalage de purge.\n       -- Meme forme et meme raison que le noeud « Pays de livraison ».\n       AND cmd.date_commande > now() - interval '35 days'\n       AND lpc.numero IS NOT NULL\n)\nUPDATE commandes cmd\n   SET tracking = a.numero,\n       -- Pose a la main : aucun trigger sur ce schema.\n       -- Ce maj_le qui bouge etait un probleme tant que vue_colis lisait\n       -- la date de livraison Colissimo dedans. Depuis la migration 008\n       -- elle la lit dans evenements_woo.recu_le, qui est immuable :\n       -- remplir tracking ne deplace plus aucune date de livraison.\n       maj_le = now()\n  FROM a_remplir a\n WHERE cmd.id = a.commande_id\nRETURNING cmd.id, cmd.numero_affiche, cmd.tracking;",
         "options": {}
       },
       "type": "n8n-nodes-base.postgres",
@@ -35,31 +35,6 @@
       ],
       "id": "Tracking Colissimo",
       "name": "Tracking Colissimo",
-      "credentials": {
-        "postgres": {
-          "id": "A-SELECTIONNER",
-          "name": "Postgres CRM — le credential existant"
-        }
-      },
-      "retryOnFail": true,
-      "maxTries": 3,
-      "waitBetweenTries": 2000,
-      "onError": "continueErrorOutput"
-    },
-    {
-      "parameters": {
-        "operation": "executeQuery",
-        "query": "WITH a_remplir AS (\n    SELECT cmd.id AS commande_id, p.pays\n      FROM commandes cmd\n      -- LE WEBHOOK LE PLUS RECENT QUI PORTE UN PAYS.\n      -- Mesure du 21/08/2026 : la commande 451862 a CINQ webhooks. Prendre\n      -- le premier venu donnerait un resultat dependant de l'ordre de\n      -- lecture ; prendre le plus recent est le meme choix que la branche\n      -- Colissimo fait deja pour le tracking.\n      -- Le sous-SELECT calcule le pays AVANT de filtrer dessus : ecrire le\n      -- COALESCE deux fois (une fois dans le SELECT, une fois dans le\n      -- WHERE) laisserait deux expressions a garder identiques.\n      CROSS JOIN LATERAL (\n          SELECT q.pays\n            FROM (SELECT upper(COALESCE(\n                             NULLIF(trim(e.payload->'shipping'->>'country'), ''),\n                             NULLIF(trim(e.payload->'billing'->>'country'), '')\n                         )) AS pays,\n                         e.recu_le\n                    FROM evenements_woo e\n                   WHERE e.commande_woo = cmd.id) q\n           WHERE q.pays IS NOT NULL\n           ORDER BY q.recu_le DESC\n           LIMIT 1\n      ) p\n     -- On n'ecrase JAMAIS un pays deja pose. C'est aussi ce qui fait que\n     -- le balayage horaire ne coute rien en regime etabli.\n     WHERE cmd.pays IS NULL\n       -- Au-dela de 35 jours, evenements_woo est purge (30 jours) : ces\n       -- commandes n'auront jamais de pays, inutile de les relire chaque\n       -- heure. La marge de 5 jours absorbe un decalage de purge.\n       AND cmd.date_commande > now() - interval '35 days'\n)\nUPDATE commandes cmd\n   SET pays = a.pays,\n       -- Pose a la main : aucun trigger sur ce schema. Sans danger pour\n       -- les dates de la vue : livre_le et expedie_le viennent\n       -- d'evenements_woo, pas de maj_le (migrations 008 et 009).\n       maj_le = now()\n  FROM a_remplir a\n WHERE cmd.id = a.commande_id\nRETURNING cmd.id, cmd.numero_affiche, cmd.pays;",
-        "options": {}
-      },
-      "type": "n8n-nodes-base.postgres",
-      "typeVersion": 2.4,
-      "position": [
-        40,
-        300
-      ],
-      "id": "Pays de livraison",
-      "name": "Pays de livraison",
       "credentials": {
         "postgres": {
           "id": "A-SELECTIONNER",
@@ -170,11 +145,6 @@
         [
           {
             "node": "Tracking Colissimo",
-            "type": "main",
-            "index": 0
-          },
-          {
-            "node": "Pays de livraison",
             "type": "main",
             "index": 0
           },
