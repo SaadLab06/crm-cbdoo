@@ -1,0 +1,68 @@
+{
+  "name": "CRM CBDOO - Colis - Tache d'appel a la livraison",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9-17 * * *"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "id": "Toutes les heures 9h-17h",
+      "name": "Toutes les heures 9h-17h"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO taches (client_id, commande_id, type, detail, priorite, statut)\nSELECT DISTINCT ON (v.commande_id)\n    cmd.client_id,\n    cmd.id,\n    'appeler_nouveau',\n    'Appeler le nouveau client — colis livré '\n        -- livre_le est NULLABLE cote Colissimo (migration 008 : c'est\n        -- l'horodatage du premier webhook 'lpc_delivered', absent sur\n        -- l'historique anterieur a l'ingestion). Sans ce CASE, une seule\n        -- date manquante rendrait TOUT le detail NULL — en SQL, une\n        -- concatenation avec NULL vaut NULL — et Jay verrait une tache\n        -- muette dans sa file. Cote Chronopost/GLS le CHECK en base\n        -- garantit la date ; c'est bien Colissimo qui impose ce CASE.\n        || CASE WHEN v.livre_le IS NOT NULL\n                THEN 'le ' || to_char(v.livre_le AT TIME ZONE 'Europe/Paris',\n                                      'DD/MM à HH24h')\n                ELSE '(date inconnue)'\n           END\n        || ' (' || v.transporteur || ')'\n        || ' — commande ' || COALESCE(cmd.numero_affiche, cmd.id),\n    'moyenne',\n    'a_faire'\nFROM vue_colis v\nJOIN commandes cmd ON cmd.id = v.commande_id\n-- LA VUE, ET ELLE SEULE. Ce noeud ne connait ni la table colis, ni les\n-- statuts 'lpc_*', ni Chronopost, ni GLS. Le jour ou un quatrieme\n-- transporteur arrive, on ajoute une branche a vue_colis et cette\n-- requete ne bouge pas d'un caractere.\nWHERE v.etat = 'livre'\n  -- Primo-client uniquement : c'est TOUT l'objet de ce chantier. Une\n  -- livraison a un client fidele ne declenche rien.\n  AND cmd.primo\n  -- taches_check exige un interlocuteur ; une commande orpheline\n  -- (client_id remis a NULL) ne peut pas porter de tache. Meme ligne\n  -- que dans le noeud J+2.\n  AND cmd.client_id IS NOT NULL\n  -- Meme exclusion que le J+2 : on ne souhaite pas la bienvenue sur une\n  -- commande morte. En pratique une commande livree n'est ni failed ni\n  -- cancelled, mais la ligne coute zero et garde les deux noeuds\n  -- alignes — c'est cet alignement qui garantit qu'ils ne divergeront\n  -- pas un jour.\n  -- 'wait-transfert' = EN ATTENTE DE VIREMENT BANCAIRE (sens confirme le\n  -- 19/08/2026). Le client n'a pas paye, donc n'a rien recu : il ne doit\n  -- JAMAIS declencher d'appel de bienvenue. En theorie il ne peut pas\n  -- etre livre — mais 'en theorie' n'est pas un garde-fou, et cette ligne\n  -- coute zero.\n  AND cmd.statut NOT IN ('failed', 'cancelled', 'wait-transfert')\n  -- LA BORNE. Sur v.livre_le, ET NON sur cmd.date_commande.\n  -- CORRECTION DU 21/08/2026, qui renverse ce que ce document disait.\n  --\n  -- L'evenement qui declenche l'appel n'est pas la commande, c'est LA\n  -- LIVRAISON : la borne doit porter sur ce qui declenche. Une commande\n  -- du 18 livree aujourd'hui merite un appel ; la meme livree le 19 ne\n  -- le merite plus. Une borne sur date_commande ne sait pas distinguer\n  -- ces deux cas — elle les traite pareil, donc elle se trompe sur l'un\n  -- des deux a coup sur.\n  -- Pire, elle NEUTRALISE la fonctionnalite plusieurs jours : toutes les\n  -- commandes deja en transit au moment de l'activation lui sont\n  -- anterieures, donc exclues. Jay ne verrait sa premiere tache qu'une\n  -- semaine plus tard.\n  --\n  -- POURQUOI C'ETAIT INTERDIT AVANT, ET POURQUOI CA NE L'EST PLUS.\n  -- La regle « ne jamais borner sur livre_le » datait du temps ou la\n  -- branche Colissimo de vue_colis lisait commandes.maj_le — une valeur\n  -- MUTABLE, que le remplissage de commandes.tracking deplacait. Depuis\n  -- que la vue la lit dans evenements_woo.recu_le, elle est IMMUABLE :\n  -- la ligne d'evenement est ecrite une fois et jamais retouchee. La\n  -- raison d'etre de l'interdiction a disparu avec elle.\n  --\n  -- CE QUI RESTE VRAI : livre_le est NULLABLE cote Colissimo (purge\n  -- d'evenements_woo a 30 jours). Ce >= exclut donc les NULL en silence.\n  -- ICI c'est le comportement VOULU — une livraison dont on a perdu la\n  -- trace ne doit pas declencher d'appel. Mais pour toute requete qui\n  -- devrait etre COMPLETE (futur onglet Transporteur, futurs\n  -- indicateurs), l'avertissement tient toujours : borner sur livre_le\n  -- pour SELECTIONNER UN EVENEMENT RECENT, jamais pour INVENTORIER UN\n  -- HISTORIQUE.\n  AND v.livre_le >= 'DATE-DE-MISE-EN-SERVICE'\n  -- LE GARDE-FOU DE FRAICHEUR. Il ne remplace pas la borne, il la\n  -- DOUBLE : deux protections independantes contre le meme deversement.\n  -- Ce qu'il attrape et que la borne laisse passer :\n  --   - la REACTIVATION D'UNE BRANCHE apres une pause. Un colis reste\n  --     'en_cours' jusqu'a 21 jours ; reactiver Chronopost dans deux\n  --     semaines fait poller d'un coup des colis dont le livre_le peut\n  --     avoir 20 jours. Ils sont POSTERIEURS a la borne, donc elle ne\n  --     les arrete pas. Seul ce garde-fou les arrete.\n  --   - un rollback de polling (des colis repasses 'en_cours' puis\n  --     redevenus 'livre' avec une date ancienne) ;\n  --   - un UPDATE manuel malheureux.\n  -- MARGE : en regime normal, livre_le a moins d'une heure quand ce\n  -- noeud le voit (polling horaire, webhook Colissimo temps reel). Sept\n  -- jours absorbent un week-end prolonge, une panne, une semaine de\n  -- noeud desactive — sans jamais mordre sur un cas legitime.\n  AND v.livre_le > now() - interval '7 days'\n  -- L'IDEMPOTENCE — a la virgule pres celle du noeud J+2\n  -- (infra/n8n-appel-nouveau-client.md). Les deux noeuds creent le meme\n  -- type de tache et se lisent l'un l'autre a travers ce NOT EXISTS :\n  -- le premier qui passe cree, le second ne voit plus rien a faire.\n  -- Ne PAS filtrer sur t.statut : une tache close ne ressuscite jamais.\n  AND NOT EXISTS (\n      SELECT 1 FROM taches t\n       WHERE t.type = 'appeler_nouveau'\n         AND t.commande_id = cmd.id\n  )\n-- LE DEDOUBLONNAGE INTERNE AU LOT. Une commande expediee en deux colis\n-- rend DEUX lignes dans vue_colis (c'est le contrat de la vue : une\n-- ligne = un colis). Sans ce DISTINCT ON, l'INSERT creerait deux taches\n-- pour la meme commande dans la MEME execution — le NOT EXISTS ne voit\n-- pas les lignes de son propre lot, il lit la table telle qu'elle etait\n-- avant la requete.\n-- ORDER BY livre_le : sur deux colis, on retient la PREMIERE livraison.\nORDER BY v.commande_id, v.livre_le\n-- LE FILET DE SECURITE EN BASE. L'index unique uq_taches_appeler_nouveau\n-- (migration 008) interdit deux taches de bienvenue sur une meme\n-- commande. Sans ON CONFLICT, une collision leverait une erreur et\n-- FERAIT ECHOUER LE LOT ENTIER : les autres taches du meme passage\n-- seraient perdues. Avec, la ligne en trop est silencieusement ignoree\n-- et les autres passent.\n-- Sans cible (pas de `(commande_id) WHERE ...`) : la forme courte\n-- attrape n'importe quel conflit, il n'y a rien d'autre a attraper sur\n-- cette table, et elle ne se desynchronise pas du predicat de l'index le\n-- jour ou celui-ci evolue.\n-- Le RETURNING reste honnete : il ne rend QUE les lignes reellement\n-- inserees, pas celles absorbees par le ON CONFLICT.\nON CONFLICT DO NOTHING\nRETURNING id, client_id, commande_id, detail;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        260,
+        300
+      ],
+      "id": "Creer les taches de livraison",
+      "name": "Creer les taches de livraison",
+      "credentials": {
+        "postgres": {
+          "id": "A-SELECTIONNER",
+          "name": "Postgres CRM — le credential existant"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    }
+  ],
+  "connections": {
+    "Toutes les heures 9h-17h": {
+      "main": [
+        [
+          {
+            "node": "Creer les taches de livraison",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Paris"
+  },
+  "pinData": {}
+}

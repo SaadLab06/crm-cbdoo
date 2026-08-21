@@ -1,0 +1,358 @@
+{
+  "name": "CRM CBDOO - Colis - Polling des statuts",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9-19 * * *"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -220,
+        300
+      ],
+      "id": "Toutes les heures 9h-19h",
+      "name": "Toutes les heures 9h-19h"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT c.id, c.numero_suivi\n  FROM colis c\n  JOIN commandes cmd ON cmd.id = c.commande_id\n WHERE c.transporteur = 'gls'\n   AND c.statut = 'en_cours'\n   -- La fenetre de poursuite. Un colis toujours 'en_cours' apres trois\n   -- semaines ne bougera plus : il est perdu, ou le transporteur a\n   -- cesse d'en parler. On arrete de l'interroger sans le fermer — il\n   -- reste 'en_cours' en base, visible, plutot que classe a tort.\n   AND c.cree_le > now() - interval '21 days'\n   -- La borne de mise en service, sur la commande et non sur le colis :\n   -- date_commande est NOT NULL et IMMUABLE, cree_le du colis dit\n   -- seulement quand le CRM l'a decouvert.\n   AND cmd.date_commande >= 'DATE-DE-MISE-EN-SERVICE'\n -- Les colis jamais interroges passent en premier. Cet ordre n'a d'effet\n -- que si le plafond ci-dessous mord : il garantit alors que personne\n -- n'est oublie, chacun passant a son tour.\n ORDER BY c.dernier_check_le NULLS FIRST\n -- *** LE PLAFOND QUI REND LE QUOTA GLS INATTEIGNABLE. NE PAS RETIRER. ***\n -- 100 colis = 10 appels par passage = 110 par jour, sur 500 (voir\n -- l'encadre du quota en tete de document). Ce n'est PAS un reglage de\n -- performance : c'est la seule chose qui empeche une accumulation de\n -- colis bloques de bruler le quota de la journee — et d'arreter alors\n -- le suivi de TOUS les colis, y compris ceux qui avancent.\n LIMIT 100;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        40,
+        140
+      ],
+      "id": "Colis gls a interroger",
+      "name": "Colis gls a interroger",
+      "credentials": {
+        "postgres": {
+          "id": "A-SELECTIONNER",
+          "name": "Postgres CRM — le credential existant"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Entree : un item par colis. Sortie : un item par paquet de 10.\nconst TAILLE = 10;                       // plafond impose par l'API GLS\n\nconst colis = $input.all().map((i) => i.json);\nconst paquets = [];\n\nfor (let i = 0; i < colis.length; i += TAILLE) {\n    const tranche = colis.slice(i, i + TAILLE);\n    paquets.push({\n        json: {\n            references: tranche.map((c) => c.numero_suivi).join(','),\n            // On emporte la correspondance numero -> id de colis : la\n            // reponse GLS ne connait que le numero, et on ne veut pas\n            // re-interroger la base pour retrouver l'id.\n            table: Object.fromEntries(\n                tranche.map((c) => [String(c.numero_suivi), c.id]),\n            ),\n        },\n    });\n}\n\nreturn paquets;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        140
+      ],
+      "id": "Grouper par 10",
+      "name": "Grouper par 10"
+    },
+    {
+      "parameters": {
+        "url": "=https://api.gls-group.net/track-and-trace-v1/tracking/simple/references/{{ $('Grouper par 10').item.json.references }}?showEvents=false",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept-Language",
+              "value": "FR"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        140
+      ],
+      "id": "GLS tracking simple",
+      "name": "GLS tracking simple",
+      "credentials": {
+        "oAuth2Api": {
+          "id": "A-SELECTIONNER",
+          "name": "GLS - OAuth2"
+        }
+      },
+      "retryOnFail": false,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Entree : un item par paquet de 10. Sortie : un item par colis connu.\n\nfunction texte(v) {\n    if (v === null || v === undefined) return null;\n    const s = String(v).trim();\n    return s === '' ? null : s;\n}\n\n// La cle du tableau de resultats n'est pas garantie : on prend le\n// premier tableau d'objets qu'on trouve dans la reponse.\nfunction trouverResultats(objet) {\n    if (Array.isArray(objet)) return objet;\n    if (!objet || typeof objet !== 'object') return [];\n    for (const cle of ['parcels', 'references', 'results', 'items', 'data']) {\n        if (Array.isArray(objet[cle])) return objet[cle];\n    }\n    for (const valeur of Object.values(objet)) {\n        if (Array.isArray(valeur) && valeur.every((v) => v && typeof v === 'object')) {\n            return valeur;\n        }\n    }\n    return [];\n}\n\n// La correspondance statut GLS -> statut colis. Liste FERMEE : un\n// statut inconnu laisse le colis 'en_cours' et se voit dans\n// dernier_code. Il continuera d'etre interroge, ce qui est le bon\n// comportement par defaut — on ne ferme jamais un dossier sur un mot\n// qu'on ne comprend pas.\nconst CORRESPONDANCE = {\n    DELIVERED:    'livre',\n    DELIVEREDPS:  'livre',     // remis en point de service : GLS considere\n                               // la remise faite, contrairement au 'AB' de\n                               // Chronopost qui n'est qu'une mise a\n                               // disposition. C'est LEUR semantique, on la\n                               // suit.\n    NOTDELIVERED: 'anomalie',  // le colis n'a pas pu etre remis\n    CANCELED:     'clos',      // dossier ferme chez GLS\n    FINAL:        'clos',\n};\n\nconst sortie = [];\n\nfor (const item of $input.all()) {\n    let paquet;\n    try {\n        paquet = $('Grouper par 10').itemMatching(item.pairedItem.item).json;\n    } catch (e) {\n        continue;\n    }\n    const table = paquet.table ?? {};\n\n    for (const resultat of trouverResultats(item.json)) {\n        // « requested » est le numero TEL QU'ON L'A DEMANDE. C'est la\n        // seule correspondance sure : GLS peut rendre les resultats\n        // dans un autre ordre que la demande, et en omettre.\n        const demande = texte(resultat.requested);\n        if (!demande) continue;\n\n        const colisId = table[demande];\n        if (!colisId) continue;          // pas a nous : on ne touche a rien\n\n        const brut = texte(resultat.status);\n        const statut = CORRESPONDANCE[String(brut ?? '').toUpperCase()] ?? 'en_cours';\n        const date = texte(resultat.statusDateTime);\n\n        // Meme regle que Chronopost : un 'livre' sans date ferait\n        // echouer le CHECK en base. Mieux vaut le laisser 'en_cours' et\n        // le revoir a l'heure suivante que de perdre la date.\n        if (statut === 'livre' && !date) {\n            console.log('GLS DELIVERED sans statusDateTime pour ' + demande\n                        + ' : laisse en_cours, sera repris au tour suivant.');\n            continue;\n        }\n\n        sortie.push({\n            json: {\n                colis_id:     colisId,\n                statut:       statut,\n                livre_le:     statut === 'livre' ? date : null,\n                code:         brut,\n                label:        texte(resultat.statusText) ?? texte(resultat.statusInfo) ?? brut,\n                evenement_le: date,\n            },\n        });\n    }\n}\n\nreturn sortie;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        140
+      ],
+      "id": "Lire l'etat GLS",
+      "name": "Lire l'etat GLS"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE colis\n   SET statut               = $2,\n       livre_le             = COALESCE($3::timestamptz, livre_le),\n       dernier_code         = $4,\n       dernier_label        = $5,\n       dernier_evenement_le = $6::timestamptz,\n       dernier_check_le     = now(),\n       -- Pose a la main : il n'y a AUCUN trigger sur ce schema.\n       -- Un UPDATE qui l'oublie laisse une ligne qui ment sur sa\n       -- fraicheur, et c'est invisible.\n       maj_le               = now()\n WHERE id = $1\n   -- LE GARDE-FOU. Un colis deja 'livre' n'est plus jamais modifie.\n   -- Sans lui, une reponse degradee du transporteur — un errorCode\n   -- avale, un tableau d'evenements vide sur un colis pourtant livre —\n   -- ferait REVENIR le colis a 'en_cours', et le noeud de taches\n   -- recreerait une tache pour un client deja appele.\n   -- Cette ligne est la raison pour laquelle ce workflow est sans\n   -- danger a rejouer autant de fois qu'on veut.\n   AND statut <> 'livre'\nRETURNING id, statut, livre_le, dernier_code;",
+        "options": {
+          "queryReplacement": "={{ $json.colis_id }}, {{ $json.statut }}, {{ $json.livre_le }}, {{ $json.code }}, {{ $json.label }}, {{ $json.evenement_le }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        920,
+        140
+      ],
+      "id": "Ecrire l'etat gls",
+      "name": "Ecrire l'etat gls",
+      "credentials": {
+        "postgres": {
+          "id": "A-SELECTIONNER",
+          "name": "Postgres CRM — le credential existant"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT c.id, c.numero_suivi\n  FROM colis c\n  JOIN commandes cmd ON cmd.id = c.commande_id\n WHERE c.transporteur = 'chronopost'\n   AND c.statut = 'en_cours'\n   AND c.cree_le > now() - interval '21 days'\n   AND cmd.date_commande >= 'DATE-DE-MISE-EN-SERVICE'\n ORDER BY c.dernier_check_le NULLS FIRST\n LIMIT 100;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        40,
+        460
+      ],
+      "id": "Colis chronopost a interroger",
+      "name": "Colis chronopost a interroger",
+      "credentials": {
+        "postgres": {
+          "id": "A-SELECTIONNER",
+          "name": "Postgres CRM — le credential existant"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "url": "=https://ws.chronopost.fr/tracking-cxf/TrackingServiceWS/trackSkybillV2?language=fr_FR&skybillNumber={{ $json.numero_suivi }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text",
+              "outputPropertyName": "data"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        260,
+        460
+      ],
+      "id": "Chronopost trackSkybillV2",
+      "name": "Chronopost trackSkybillV2",
+      "retryOnFail": false,
+      "onError": "continueErrorOutput",
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "mode": "xmlToJson",
+        "dataPropertyName": "data",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.xml",
+      "typeVersion": 1,
+      "position": [
+        480,
+        460
+      ],
+      "id": "XML vers JSON",
+      "name": "XML vers JSON",
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Entree : la reponse SOAP convertie en JSON, un item par colis.\n// Sortie : un item par colis dont on sait quelque chose de neuf.\n//          Zero item pour un colis dont on ne sait rien de sur.\n\n// La reponse est enveloppee dans du SOAP, dont la profondeur et les\n// prefixes de namespace varient. Plutot que d'ecrire un chemin en dur\n// qui cassera, on DESCEND jusqu'a trouver un objet portant errorCode.\nfunction trouverRetour(noeud, profondeur = 0) {\n    if (!noeud || typeof noeud !== 'object' || profondeur > 12) return null;\n    if ('errorCode' in noeud) return noeud;\n    for (const valeur of Object.values(noeud)) {\n        const trouve = trouverRetour(valeur, profondeur + 1);\n        if (trouve) return trouve;\n    }\n    return null;\n}\n\n// Un champ XML converti est tantot une valeur, tantot { _: valeur },\n// tantot un tableau d'un element. On normalise.\nfunction texte(v) {\n    if (v === null || v === undefined) return null;\n    if (Array.isArray(v)) return texte(v[0]);\n    if (typeof v === 'object') return texte(v._ ?? v['#text'] ?? null);\n    const s = String(v).trim();\n    return s === '' ? null : s;\n}\n\nfunction enTableau(v) {\n    if (v === null || v === undefined) return [];\n    return Array.isArray(v) ? v : [v];\n}\n\nconst sortie = [];\n\nfor (const item of $input.all()) {\n    // L'identite du colis vient de NOTRE base, pas de la reponse.\n    let colis;\n    try {\n        colis = $('Colis chronopost a interroger').itemMatching(item.pairedItem.item).json;\n    } catch (e) {\n        continue;                       // origine incertaine : on n'invente pas\n    }\n\n    const retour = trouverRetour(item.json);\n    if (!retour) continue;              // reponse illisible : on ne touche a rien\n\n    // errorCode 0 = reponse valable. Tout le reste : on JOURNALISE et on\n    // ne modifie RIEN en base. Un numero refuse par Chronopost ne doit\n    // jamais faire passer un colis a 'livre' ni le fermer.\n    const codeErreur = texte(retour.errorCode);\n    if (codeErreur !== '0') {\n        console.log('Chronopost errorCode=' + codeErreur\n                    + ' pour ' + colis.numero_suivi\n                    + ' : ' + (texte(retour.errorMessage) ?? 'sans message'));\n        continue;\n    }\n\n    const evenements = enTableau(retour.events);\n    if (evenements.length === 0) continue;   // expedie, pas encore scanne\n\n    // LE PIEGE. Seul le code 'D' est une livraison.\n    // 'AB' = « mis a disposition au point de retrait » : le client n'a\n    // RIEN recu, il doit encore se deplacer. Appeler pour lui souhaiter\n    // la bienvenue « maintenant que vous avez recu votre colis » alors\n    // qu'il est toujours au relais, c'est le genre d'erreur qui se voit.\n    const livraison = evenements.find((e) => texte(e.code) === 'D');\n\n    // Le dernier evenement connu, livraison ou non : c'est ce qu'on\n    // affiche pour deboguer un colis qui traine.\n    const dernier = evenements[evenements.length - 1];\n\n    // Le nom du champ portant le libelle n'est pas garanti : on essaie\n    // les trois formes plausibles plutot que de parier sur une seule.\n    const libelle = (e) => texte(e?.eventLabel) ?? texte(e?.eventLibelle)\n                        ?? texte(e?.libelle)    ?? texte(e?.label);\n\n    sortie.push({\n        json: {\n            colis_id:   colis.id,\n            statut:     livraison ? 'livre' : 'en_cours',\n            // Le CHECK colis_livre_a_une_date refuse un 'livre' sans\n            // date : si eventDate manquait, l'UPDATE echouerait\n            // bruyamment dans Executions plutot que de perdre la\n            // livraison en silence. C'est voulu.\n            livre_le:   livraison ? texte(livraison.eventDate) : null,\n            code:       texte(dernier.code),\n            label:      libelle(dernier),\n            evenement_le: texte(dernier.eventDate),\n        },\n    });\n}\n\nreturn sortie;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        460
+      ],
+      "id": "Lire l'etat Chronopost",
+      "name": "Lire l'etat Chronopost",
+      "disabled": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE colis\n   SET statut               = $2,\n       livre_le             = COALESCE($3::timestamptz, livre_le),\n       dernier_code         = $4,\n       dernier_label        = $5,\n       dernier_evenement_le = $6::timestamptz,\n       dernier_check_le     = now(),\n       -- Pose a la main : il n'y a AUCUN trigger sur ce schema.\n       -- Un UPDATE qui l'oublie laisse une ligne qui ment sur sa\n       -- fraicheur, et c'est invisible.\n       maj_le               = now()\n WHERE id = $1\n   -- LE GARDE-FOU. Un colis deja 'livre' n'est plus jamais modifie.\n   -- Sans lui, une reponse degradee du transporteur — un errorCode\n   -- avale, un tableau d'evenements vide sur un colis pourtant livre —\n   -- ferait REVENIR le colis a 'en_cours', et le noeud de taches\n   -- recreerait une tache pour un client deja appele.\n   -- Cette ligne est la raison pour laquelle ce workflow est sans\n   -- danger a rejouer autant de fois qu'on veut.\n   AND statut <> 'livre'\nRETURNING id, statut, livre_le, dernier_code;",
+        "options": {
+          "queryReplacement": "={{ $json.colis_id }}, {{ $json.statut }}, {{ $json.livre_le }}, {{ $json.code }}, {{ $json.label }}, {{ $json.evenement_le }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        920,
+        460
+      ],
+      "id": "Ecrire l'etat chronopost",
+      "name": "Ecrire l'etat chronopost",
+      "credentials": {
+        "postgres": {
+          "id": "A-SELECTIONNER",
+          "name": "Postgres CRM — le credential existant"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "disabled": true
+    }
+  ],
+  "connections": {
+    "Toutes les heures 9h-19h": {
+      "main": [
+        [
+          {
+            "node": "Colis gls a interroger",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Colis chronopost a interroger",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Colis gls a interroger": {
+      "main": [
+        [
+          {
+            "node": "Grouper par 10",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Grouper par 10": {
+      "main": [
+        [
+          {
+            "node": "GLS tracking simple",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GLS tracking simple": {
+      "main": [
+        [
+          {
+            "node": "Lire l'etat GLS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lire l'etat GLS": {
+      "main": [
+        [
+          {
+            "node": "Ecrire l'etat gls",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Colis chronopost a interroger": {
+      "main": [
+        [
+          {
+            "node": "Chronopost trackSkybillV2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chronopost trackSkybillV2": {
+      "main": [
+        [
+          {
+            "node": "XML vers JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "XML vers JSON": {
+      "main": [
+        [
+          {
+            "node": "Lire l'etat Chronopost",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lire l'etat Chronopost": {
+      "main": [
+        [
+          {
+            "node": "Ecrire l'etat chronopost",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Paris"
+  },
+  "pinData": {}
+}
