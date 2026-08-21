@@ -76,6 +76,9 @@ export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
                 Les colis expédiés qui ne sont pas encore arrivés. Un colis
                 disparaît de cette liste dès que le transporteur le déclare
                 livré. Triés du plus ancien départ au plus récent.
+                {' '}Colissimo ne remonte que l’état de la commande, sans le
+                détail des scans : ses lignes affichent « En acheminement »
+                jusqu’à la livraison.
             </p>
 
             {echec && (
@@ -181,10 +184,11 @@ function Ligne({ colis, surOuvrirFiche }) {
 
             <Td>
                 {sansSuiviDetaille
-                    ? <span style={styles.absent}>
-                        Colissimo — suivi non détaillé, seul le statut de la
-                        commande remonte
-                      </span>
+                    /* « En acheminement » et non « suivi non detaille » :
+                       Jay lit un ETAT, pas une limite technique du plugin.
+                       L'explication reste dans la phrase d'introduction, ou
+                       elle se lit une fois au lieu d'une fois par ligne. */
+                    ? <span style={styles.absent}>En acheminement</span>
                     : evenement
                         ? <>
                             <div>{evenement}</div>
