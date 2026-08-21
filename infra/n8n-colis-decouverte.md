@@ -278,6 +278,35 @@ SELECT cmd.id
                   e.payload,
                   '$.meta_data[*] ? (@.key == "lpc_outward_parcel_number")')
    )
+   -- LA SECONDE MOITIE DE LA REGLE D'ORDRE LPC. Ajoutee le 21/08/2026.
+   --
+   -- Le NOT EXISTS ci-dessus S'ERODE : il interroge evenements_woo, que
+   -- backup_crm.sh purge a 30 jours. Passe ce delai, une commande
+   -- Colissimo n'a plus de webhook a exhiber, le NOT EXISTS devient vrai,
+   -- et ses notes sont soumises au motif — qui attrape les numeros
+   -- Colissimo, ils ont exactement la meme forme que les Chronopost
+   -- (CB578727639FR). L'elargissement du motif au suffixe libre, le meme
+   -- jour, agrandit encore ce trou.
+   --
+   -- `commandes.tracking` est une COLONNE, pas un calcul : une fois
+   -- estampillee par la branche Colissimo (etape 1.1), elle ne s'efface
+   -- jamais et ne depend plus de la retention d'evenements_woo.
+   --
+   -- LES DEUX PROTECTIONS SE RELAIENT DANS LE TEMPS, elles ne font pas
+   -- doublon :
+   --   NOT EXISTS ci-dessus  -> les commandes FRAICHES, dont le webhook
+   --                            est encore en base (y compris au tout
+   --                            premier passage, avant que la branche
+   --                            1.1 n'ait rien estampille) ;
+   --   tracking IS NULL      -> les commandes ANCIENNES, dont le webhook
+   --                            a disparu mais dont le numero est reste.
+   -- Retirer l'une des deux rouvre exactement la moitie du trou qu'elle
+   -- couvrait.
+   --
+   -- Effet de bord nul sur Chronopost et GLS : rien ne remplit
+   -- `tracking` pour eux, la colonne reste NULL et la ligne les laisse
+   -- passer.
+   AND cmd.tracking IS NULL
    -- Deja un colis connu pour cette commande : on ne redemande pas ses
    -- notes a WooCommerce toutes les heures pour rien. C'est ce NOT
    -- EXISTS qui fait que le balayage horaire coute presque rien en
