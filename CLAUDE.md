@@ -323,6 +323,56 @@ ni lue ni écrite, elle garde son défaut. `sheet_ligne_id` (UNIQUE, format
 `commande_date`) reste NULL sur les lignes créées par le CRM — l'identité
 Sheet se décidera avec les webhooks.
 
+**`avis` : trois sources, rattachement manuel** (migration 007). Une ligne
+= un avis. `source` ∈ `google` | `trustpilot` | `avis_garantis`, **sans
+`CHECK` en base** — liste blanche côté serveur, comme la qualification : ce
+serveur est le seul écrivain de la table, n8n ne parle pas à PostgreSQL pour
+les avis, il POSTe sur `/api/avis/ingerer`. La **clé de déduplication
+`(source, source_avis_id)` est obligatoire** : les trois collectes repassent
+sur les mêmes avis, et un avis modifié chez la source garde son identifiant
+— Trustpilot envoie un second mail, c'est un `UPDATE`, jamais un doublon.
+L'identifiant existe **dans les trois sources**, y compris Google, dont le
+mail porte le lien `business.google.com/n/<compte>/reviews/<ID>` : aucune
+clé fabriquée par hachage n'a été nécessaire.
+`note` est **nullable**, mais c'est un **repli, pas le cas courant** : la
+note de chaque avis Google se lit dans le **nom de fichier de son image
+d'étoiles** (`gmb-4-star-filled-transparent-…`), y compris dans un mail
+groupant plusieurs avis — vérifié le 18/08/2026 sur de vrais mails. La
+version **texte** du mail ne porte que l'agrégat : le workflow n8n lit donc
+le **HTML**. Ce chemin tient au nom d'un fichier chez Google, donc il
+cassera un jour : ce jour-là l'avis entre sans note et crée quand même sa
+tâche (`IS DISTINCT FROM 5`), et les étoiles manquantes à l'écran rendent la
+panne visible.
+`lang` est stocké et **lu nulle part** : le relevé du 18/08/2026 contient
+des avis en italien étiquetés `fr`. `brut` (jsonb) garde le payload entier,
+`s`, `tags` et `m` compris — **aucune logique ne s'appuie dessus**.
+`date_commande` (l'`odate` d'Avis Garantis, présent sur 100 % des avis
+relevés) ne rattache rien : il **propose** les fiches ayant commandé ce
+jour-là. Le rattachement reste un geste de Jay — aucune source ne donne
+l'e-mail ni le numéro de commande, et le nom qu'elles donnent est un **nom
+d'affichage** (« Jean.louis M. » chez Avis Garantis, un pseudo aussi souvent
+qu'un vrai nom chez Trustpilot, le nom du compte Google chez Google) : il ne
+désigne personne de façon sûre.
+**Aucun `DELETE` sur `avis`** : un avis existe chez sa source
+indépendamment du CRM, l'effacer ici le ferait revenir à la collecte
+suivante. Ce n'est pas une ligne feuille tenue à la main comme `retours` et
+`renvois` — les deux seules exceptions nommées, qui ne s'étendent pas.
+
+**`taches.avis_id` et l'élargissement de `taches_check`** (migration 007).
+La contrainte exigeait `client_id IS NOT NULL OR numero_inconnu IS NOT NULL`
+— vrai tant que toute tâche naissait d'un appel. Une tâche sur un avis non
+rattaché n'a **ni l'un ni l'autre** : elle était refusée, et refusée au
+moment où elle vaut le plus (un 1 étoile dont on ignore l'auteur). La
+contrainte accepte donc une troisième branche, `avis_id`. **Ne détourne
+jamais `numero_inconnu`** pour y ranger un pseudo-identifiant d'avis : cette
+colonne est lue comme un téléphone partout. L'idempotence tient à l'index
+unique partiel `uq_taches_avis (avis_id) WHERE avis_id IS NOT NULL` :
+repasser sur le même avis ne crée jamais une seconde tâche, même si Jay a
+fermé la première. **Tout avis dont la note diffère de 5 crée une tâche, 4
+compris, note inconnue comprise** (`IS DISTINCT FROM`, pas `<>`), **mais
+seulement à partir de `CRM_AVIS_TACHES_DEPUIS`** — sans cette date, la
+première collecte créerait 196 tâches d'un coup.
+
 **Index d'idempotence.** `uq_interactions_source (source_evenement_id, COALESCE(client_id,0))`
 et son jumeau sur `taches`. Toute réaffectation de `client_id` sur ces tables entre en
 collision avec eux. Sujet reporté, pas d'écran de fusion dans ce lot.
@@ -582,6 +632,38 @@ cette table, l'id départage). Sens unique CRM → Sheet, voir section 4.
 - `DELETE /api/renvois/:id` — la deuxième exception nommée (voir section 4),
   même confirmation en deux temps que les retours.
 
+**Avis** — cartes, trois sources, rattachement à la main. La collecte Avis
+Garantis est faite **par le serveur du CRM** (minuterie de 30 min, clé
+publique dans `CRM_AVIS_GARANTIS_CLE`, scope `site` paramétrable) ; Google
+et Trustpilot arrivent par n8n, spec `infra/n8n-avis-mails.md`.
+- `GET /api/avis?filtre=tous|a_traiter|a_rattacher&q=` — liste plafonnée à
+  100, filtre en liste blanche, `q` sur l'auteur, le texte et le nom de la
+  fiche. La réponse porte `total`, `tronque` et `releve` (le dernier état de
+  collecte).
+- `GET /api/avis/:id/candidats` — les fiches à **proposer** : celles ayant
+  commandé le jour de `date_commande`, à un jour près. Lecture seule, rien
+  n'est présélectionné.
+- `PATCH /api/avis/:id` — `{ client_id }` seul, rattache ou détache. **La
+  tâche suit l'avis dans la même transaction**, sinon elle resterait aveugle
+  sur une fiche qui vient d'être rattachée.
+- `POST /api/avis/collecter` — le bouton « Relever maintenant ». Rend le
+  relevé même quand la collecte a échoué (`ok: false` est une réponse, pas
+  une erreur HTTP).
+- `POST /api/avis/ingerer` — **la seule route de l'appli sans session**.
+  n8n s'authentifie par `x-crm-secret` (`CRM_SECRET_INGESTION_AVIS`,
+  **distinct** de celui des mails : sortant contre entrant), comparaison en
+  temps constant. Accepte un avis ou un lot de 50, et **tolère les lignes
+  fautives** : un avis invalide n'annule pas les autres.
+
+**L'API publique d'Avis Garantis ne rend pas tout l'historique.** Mesure du
+18/08/2026 : elle annonce 1 975 avis et n'en rend que 1 588, quel que soit
+le découpage de pagination essayé (`?page=N` par 500 ; `?limit=1000` en rend
+autant, mais **pas le même ensemble**). **L'écran le dit** au lieu de se
+faire passer pour un inventaire complet. Ne repropose pas d'empiler les deux
+découpages pour gratter la différence : deux fois plus d'appels pour un
+ensemble toujours incomplet. Si l'historique complet devient nécessaire,
+c'est l'API privée qu'il faut, avec ses clés.
+
 **Actualisation** — `GET /api/pouls` : compteurs et dates **uniquement**, aucune
 donnée métier, regroupés par écran. Les écrans ne se rafraîchissent pas seuls :
 ils comparent et affichent un bandeau « du neuf · Actualiser ». Répond **503**
@@ -699,20 +781,29 @@ constante de module passée en props, pas un état — le flux de données de ch
 Son modèle de données diffère de la base : commandes imbriquées dans le client,
 téléphones au format national. **La base fait foi.**
 
-Dix onglets. **Sept sont actifs** : File du jour, Clients, Commandes, Téléphone,
+Dix onglets. **Huit sont actifs** : File du jour, Clients, Commandes, Téléphone,
 **Mails** — sorti du Lot 5 le 07/08/2026, l'ordre des lots ayant été réordonné
 hors dépôt ; ingestion Gmail en production, vue conversation, réponse et état
 « traité » en place —, **Retours** — tableau saisi entièrement à la main,
 sans API transporteur ni n8n — et **Renvois** (17/08/2026) — le CRM écrit,
 n8n répercute vers le Google Sheet (webhooks branchés le 18/08/2026), le
-Sheet ne remonte jamais.
+Sheet ne remonte jamais —, et **Avis** (18/08/2026) — trois sources,
+collecte automatique, **rattachement à la main**. Le badge du prototype,
+« Vérification auto des nouveaux avis → rattachement fiche », promettait un
+rattachement automatique qui ne peut pas exister : il est reformulé en
+« Collecte automatique des nouveaux avis · rattachement à la fiche à la
+main ». Et le badge ambre « Client non identifié — à rattacher » devient un
+**bouton** qui ouvre la liste déroulante de clients, extraite pour
+l'occasion dans `src/SelecteurClient.jsx`. **Retours et Renvois n'ont pas
+été touchés** : leur copie en ligne accepte un nom libre dont les avis n'ont
+pas l'usage, les fusionner sera un geste à part.
 Le brouillon IA que le prototype montre sur l'onglet Mails reste hors
 périmètre (Lot 6), le `SourceTag` « statuts suivis via API transporteurs »
 de son onglet Retours n'est **pas** repris, et le « Alimenté automatiquement
 depuis le Google Sheet » de son onglet Renvois non plus — il dit l'**inverse**
 du sens retenu. Fausses promesses dans les deux cas.
 
-Les trois autres — Règles SAV, Chronopost, Avis — appartiennent aux lots
+Les deux autres — Règles SAV et Chronopost — appartiennent aux lots
 suivants. **On les masque** derrière `actif: false` dans `Accueil.jsx`,
 sans supprimer le code. Ni visibles-mais-vides (Jay cliquerait dans le vide et
 perdrait confiance), ni livrés (rien ne remplit ces tables, et certaines
