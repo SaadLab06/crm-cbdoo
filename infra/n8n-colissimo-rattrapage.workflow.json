@@ -1,0 +1,170 @@
+{
+  "name": "CRM CBDOO - Colis - Rattrapage Colissimo",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 10,16 * * *"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "id": "Deux fois par jour 10h et 16h",
+      "name": "Deux fois par jour 10h et 16h"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT cmd.id AS commande_id, cmd.tracking AS numero_suivi\n  FROM vue_colis v\n  JOIN commandes cmd ON cmd.id = v.commande_id\n WHERE v.transporteur = 'colissimo'\n   -- Les colis que WooCommerce croit encore en transit. Ceux que le\n   -- plugin a correctement bascules ne nous interessent pas : le webhook\n   -- a fait son travail, gratuitement et instantanement.\n   AND v.etat = 'en_cours'\n   -- L'API EXIGE UN parcelNumber. Sans numero, le colis lui est\n   -- invisible — inutile de bruler un appel pour un 105 certain.\n   AND cmd.tracking IS NOT NULL\n   -- DEJA CONFIRME : on ne redemande jamais. Redondant avec\n   -- v.etat = 'en_cours' (la 011 fait basculer la vue des que cette\n   -- colonne est posee), et garde quand meme — c'est la ligne qui\n   -- protegerait si la vue changeait un jour.\n   AND cmd.livre_confirme_le IS NULL\n   -- *** CE QUI EVITE LA BOUCLE SUR LES COLIS EN ERREUR. ***\n   -- Colissimo a repondu 104, 105, 107 ou 108 : ce colis-la ne repondra\n   -- jamais. Sans cette ligne il serait redemande DEUX FOIS PAR JOUR\n   -- jusqu'a sortir de la fenetre, pour la meme reponse. Voir la\n   -- migration 012.\n   AND cmd.livre_confirme_erreur IS NULL\n   -- ON N'INTERROGE PAS UN COLIS FRAIS. En dessous du delai de transit\n   -- normal, l'absence de livraison n'apprend rien et le webhook fera le\n   -- travail tout seul. Mesurer la valeur avec la requete de l'etape 5\n   -- et substituer ici : 5 jours est un point de depart raisonnable, pas\n   -- une mesure.\n   AND COALESCE(v.expedie_le, cmd.date_commande) < now() - interval '5 days'\n   -- Au-dela, Colissimo ne sait plus (codes 107/108) et evenements_woo\n   -- est purge depuis longtemps.\n   AND COALESCE(v.expedie_le, cmd.date_commande) > now() - interval '60 days'\n -- Le colis jamais interroge passe en premier, puis le plus anciennement\n -- verifie. Si le plafond mord un jour, personne n'est oublie.\n ORDER BY cmd.livre_confirme_verifie_le NULLS FIRST\n -- *** LE PLAFOND DUR. *** Recherche UNITAIRE : une ligne = un appel.\n -- Colissimo ne documente aucun quota — raison de plus pour en poser un\n -- nous-memes plutot que de decouvrir le leur un mardi. 40 x 2 passages\n -- = 80 appels par jour au maximum absolu, quoi qu'il arrive en amont.\n LIMIT 40;",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        240,
+        300
+      ],
+      "id": "Colis colissimo a verifier",
+      "name": "Colis colissimo a verifier",
+      "credentials": {
+        "postgres": {
+          "id": "A-SELECTIONNER",
+          "name": "Postgres CRM — le credential existant"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://ws.colissimo.fr/tracking-timeline-ws/rest/tracking/timelineCompany",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpCustomAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ parcelNumber: $json.numero_suivi, lang: \"fr_FR\" }) }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        300
+      ],
+      "id": "Colissimo timelineCompany",
+      "name": "Colissimo timelineCompany",
+      "credentials": {
+        "httpCustomAuth": {
+          "id": "A-SELECTIONNER",
+          "name": "Colissimo - suivi"
+        }
+      },
+      "retryOnFail": false,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Entree : une reponse timelineCompany par colis.\n// Sortie : un item par colis dont on a appris quelque chose de SUR.\n//          Zero item pour un colis qu'on ne comprend pas — il restera\n//          'en_cours' et repassera au tour suivant.\n\nfunction texte(v) {\n    if (v === null || v === undefined) return null;\n    const s = String(v).trim();\n    return s === '' ? null : s;\n}\n\n// LES QUATRE CODES QUI FONT CESSER LES INTERROGATIONS DE CE COLIS.\n// Ils disent quelque chose du COLIS, pas de notre acces.\nconst TERMINAUX = {\n    '104': 'hors plage client',\n    '105': 'colis inconnu',\n    '107': 'trop ancien (moins d un an)',\n    '108': 'trop ancien (plus d un an)',\n};\n\n// LES DEUX CODES QUI ARRETENT TOUT, ET N'ECRIVENT RIEN.\n// 401/403 ne disent rien du colis : ils disent que NOTRE ACCES est\n// casse — mot de passe change, contrat suspendu, credential mal recopie.\n// Les enregistrer colis par colis marquerait definitivement comme\n// inexploitables tous les colis du lot, et le jour ou l'acces serait\n// repare ils resteraient exclus pour toujours, en silence.\n// Un echec bruyant qu'on repare vaut mieux qu'un classement muet.\nconst GLOBAUX = ['401', '403'];\n\n// Le numero du step : le nom du champ n'est pas garanti (voir 0.4). On\n// essaie les formes plausibles, puis on retombe sur la POSITION dans le\n// tableau — le releve du 21/08/2026 montre six steps, 0 a 5, dans\n// l'ordre.\nfunction numeroDeStep(step, position) {\n    for (const cle of ['no', 'id', 'step', 'stepNumber', 'numero']) {\n        const n = Number(texte(step?.[cle]));\n        if (Number.isInteger(n)) return n;\n    }\n    return position;\n}\n\nfunction dateDeStep(step) {\n    return texte(step?.date) ?? texte(step?.stepDate) ?? texte(step?.dateTime);\n}\n\nconst sortie = [];\n\nfor (const item of $input.all()) {\n    let colis;\n    try {\n        colis = $('Colis colissimo a verifier').itemMatching(item.pairedItem.item).json;\n    } catch (e) {\n        continue;                       // origine incertaine : on n'invente pas\n    }\n\n    const reponse = item.json ?? {};\n    const code = texte(reponse?.status?.code) ?? texte(reponse?.errorCode);\n\n    if (code !== null && GLOBAUX.includes(code)) {\n        // Volontairement une exception : elle arrete l'execution entiere.\n        throw new Error(\n            'Colissimo repond ' + code + ' — acces refuse. Rien n a ete '\n            + 'ecrit. Verifier le credential « Colissimo - suivi » et le '\n            + 'contrat avant de relancer.'\n        );\n    }\n\n    if (code !== null && TERMINAUX[code]) {\n        console.log('Colissimo ' + code + ' (' + TERMINAUX[code] + ') pour '\n                    + colis.numero_suivi + ' — ce colis ne sera plus interroge.');\n        sortie.push({ json: {\n            commande_id: colis.commande_id,\n            livre_le: null, code: null, erreur: code,\n        }});\n        continue;\n    }\n\n    if (code !== '0') {\n        // Code inconnu : ni livraison, ni erreur terminale. On ne classe\n        // pas ce qu'on ne comprend pas — le colis repassera.\n        console.log('Colissimo code inattendu (' + code + ') pour '\n                    + colis.numero_suivi + ' — laisse en_cours.');\n        continue;\n    }\n\n    // --- code 0 : reponse exploitable ---------------------------------\n    const steps = Array.isArray(reponse.timeline) ? reponse.timeline\n                : Array.isArray(reponse.steps)    ? reponse.steps\n                : Array.isArray(reponse.step)     ? reponse.step\n                : [];\n\n    // LE CRITERE, ET SES TROIS CONDITIONS. Aucune n'est facultative.\n    //   1. le step numero 5 PRECISEMENT. « Le dernier step actif » ne\n    //      veut rien dire ici : le releve du 21/08/2026 montre les steps\n    //      0 a 5 TOUS en STEP_STATUS_ACTIVE.\n    //   2. STEP_STATUS_ACTIVE.\n    //   3. UNE DATE NON VIDE — les steps 0, 2, 3 et 4 sont actifs SANS\n    //      date. Et sans date il n'y aurait rien a enregistrer de toute\n    //      facon : le critere et la donnee sont le meme champ.\n    const cinq = steps.find((s, i) => numeroDeStep(s, i) === 5);\n    const actif = texte(cinq?.status) === 'STEP_STATUS_ACTIVE';\n    const date = dateDeStep(cinq);\n\n    if (!cinq || !actif || !date) {\n        // Pas encore livre. On note quand meme le passage : c'est\n        // dernier_check_le qui dit « le rattrapage tourne ».\n        sortie.push({ json: {\n            commande_id: colis.commande_id,\n            livre_le: null, code: null, erreur: null,\n        }});\n        continue;\n    }\n\n    // Le code d'evenement, POUR DEBOGUER, JAMAIS POUR DECIDER. Il vient\n    // d'un seul colis (LIVRDT) et Colissimo a forcement plusieurs codes\n    // de remise. C'est le step 5 qui a decide, dix lignes plus haut.\n    const evenement = texte(cinq?.event?.code)\n                   ?? texte(reponse?.event?.code)\n                   ?? texte(cinq?.code);\n\n    sortie.push({ json: {\n        commande_id: colis.commande_id,\n        // La date part en TEXTE BRUT. La conversion de fuseau se fait en\n        // SQL, dans le noeud suivant, et surtout PAS ici : JavaScript\n        // interpreterait « 2026-08-18T15:03:09.994 » selon le fuseau du\n        // conteneur n8n, ce qui est exactement le piege qu'on evite.\n        livre_le: date,\n        code: evenement,\n        erreur: null,\n    }});\n}\n\nreturn sortie;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        300
+      ],
+      "id": "Lire la timeline Colissimo",
+      "name": "Lire la timeline Colissimo"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE commandes\n   SET livre_confirme_le = CASE\n           WHEN $2::text IS NOT NULL\n           -- *** LE POINT LE PLUS FRAGILE DE TOUT LE CHANTIER. ***\n           -- La date rendue par Colissimo N'A PAS DE FUSEAU\n           -- (« 2026-08-18T15:03:09.994 »), contrairement a Chronopost et\n           -- GLS. `::timestamp` la prend nue, `AT TIME ZONE 'Europe/Paris'`\n           -- la DECLARE parisienne.\n           -- NE JAMAIS ECRIRE `$2::timestamptz` : PostgreSQL completerait\n           -- avec le fuseau de la SESSION — UTC dans un conteneur — et on\n           -- enregistrerait deux heures de trop en ete. Demontre le\n           -- 21/08/2026 : le controle 5 de la migration 011 rend\n           -- 00:00:00 depuis une session Europe/Paris et 02:00:00 depuis\n           -- une session UTC. La session de n8n n'est PAS celle de\n           -- DBeaver.\n           THEN $2::timestamp AT TIME ZONE 'Europe/Paris'\n           ELSE livre_confirme_le\n       END,\n       livre_confirme_code   = COALESCE($3::text, livre_confirme_code),\n       livre_confirme_erreur = $4::text,\n       -- Pose a CHAQUE reponse exploitable, livraison ou non : c'est le\n       -- signal « le rattrapage tourne encore ». Meme role et meme regle\n       -- que colis.dernier_check_le.\n       livre_confirme_verifie_le = now(),\n       -- maj_le ne bouge QUE si une donnee metier change. Une\n       -- interrogation qui ne trouve rien n'a rien modifie.\n       maj_le = CASE WHEN $2::text IS NOT NULL THEN now() ELSE maj_le END\n WHERE id = $1\n   -- LE GARDE-FOU, meme esprit que le `AND statut <> 'livre'` du polling :\n   -- une confirmation n'est jamais reecrite. Sans lui, une reponse\n   -- degradee pourrait effacer une livraison deja etablie, le colis\n   -- reviendrait 'en_cours', et le noeud de taches recreerait une tache\n   -- pour un client deja appele.\n   AND livre_confirme_le IS NULL\nRETURNING id, livre_confirme_le, livre_confirme_code, livre_confirme_erreur;",
+        "options": {
+          "queryReplacement": "={{ $json.commande_id }}, {{ $json.livre_le }}, {{ $json.code }}, {{ $json.erreur }}"
+        }
+      },
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        960,
+        300
+      ],
+      "id": "Ecrire la confirmation",
+      "name": "Ecrire la confirmation",
+      "credentials": {
+        "postgres": {
+          "id": "A-SELECTIONNER",
+          "name": "Postgres CRM — le credential existant"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    }
+  ],
+  "connections": {
+    "Deux fois par jour 10h et 16h": {
+      "main": [
+        [
+          {
+            "node": "Colis colissimo a verifier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Colis colissimo a verifier": {
+      "main": [
+        [
+          {
+            "node": "Colissimo timelineCompany",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Colissimo timelineCompany": {
+      "main": [
+        [
+          {
+            "node": "Lire la timeline Colissimo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lire la timeline Colissimo": {
+      "main": [
+        [
+          {
+            "node": "Ecrire la confirmation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Paris"
+  },
+  "pinData": {}
+}

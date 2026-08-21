@@ -1,0 +1,517 @@
+# Pas-a-pas — rattrapage des livraisons Colissimo, dans n8n
+
+**Chantier livraison, dernier morceau.** Ce workflow demande a Colissimo
+si un colis que WooCommerce croit encore en transit n'est pas, en fait,
+deja livre.
+
+Constat de production, 21/08/2026 : le plugin LPC **ne bascule pas
+toujours** la commande en `lpc_delivered`. Le colis `6C21166344180`
+(commande 451238) est livre depuis le **18/08 a 15h03** selon Colissimo,
+et WooCommerce le laisse en `lpc_transit` quatre jours plus tard.
+Sans rattrapage, ce colis ne quitte jamais l'onglet Transporteur et le
+noeud de creation des taches ne le voit jamais.
+
+**UN WORKFLOW NEUF, ET NON UNE BRANCHE AJOUTEE.** Sa planification lui
+est propre — deux passages par jour, contre l'horaire 24/24 de la
+decouverte et le 9h-19h du polling. Un workflow a deux declencheurs fait
+de « lequel a tire ? » une question a resoudre en pleine panne. Il porte
+en plus son propre credential, et doit pouvoir etre coupe seul sans
+arreter le suivi Chronopost et GLS.
+
+---
+
+## Etape 0 — les verifications AVANT de commencer
+
+**0.1 — Les migrations 011 et 012 sont jouees.** Leurs blocs de controle
+rendent `true` partout. Sans la 011 il n'y a nulle part ou ecrire la
+confirmation ; sans la 012, un colis en erreur serait redemande deux fois
+par jour pour toujours.
+
+**0.2 — Le lot de depart n'est pas vide, et tous ont un `tracking`.**
+C'est le controle 2 de la 012. **L'API exige un `parcelNumber`** : un
+colis sans numero de suivi lui est invisible, quoi qu'on construise.
+C'est ce trou qu'a comble la correction de la borne du noeud « Tracking
+Colissimo » le 21/08/2026 — cinq des sept colis bloques n'avaient pas de
+numero.
+
+**0.3 — LE CREDENTIAL, ET LE PIEGE QU'IL FAUT REGARDER EN FACE.**
+
+Colissimo n'authentifie **ni par en-tete, ni par jeton** : le `login` et
+le `password` voyagent **dans le corps JSON** de la requete. Or les
+credentials n8n injectent normalement dans les en-tetes, la query ou
+l'authentification HTTP — pas dans le corps.
+
+> **VOIE RECOMMANDEE — le credential « Custom Auth ».**
+> **Credentials → New → Custom Auth**, et y coller :
+>
+> ```json
+> { "body": { "login": "846814", "password": "LE-MOT-DE-PASSE" } }
+> ```
+>
+> Le nommer **« Colissimo - suivi »**. Le noeud HTTP le selectionne en
+> *Generic Credential Type → Custom Auth*, et n8n fusionne ces champs
+> dans le corps envoye. Les valeurs sont chiffrees au repos, n'
+> apparaissent dans aucune sortie de noeud, et **ne sont jamais dans le
+> depot** — le JSON versionne ne porte qu'un marqueur.
+>
+> **A VERIFIER AU PREMIER APPEL** : je n'ai pas pu tester que le
+> fusionnement dans le `body` fonctionne sur ta version de n8n. Si la
+> reponse revient en **401**, c'est probablement que les champs ne sont
+> pas partis. Regarde la requete envoyee dans l'onglet Executions avant
+> de conclure a un probleme de mot de passe.
+>
+> **VOIE DE REPLI, si Custom Auth ne fusionne pas le corps** :
+> les deux valeurs en variables d'environnement n8n (`$env`). **Elle
+> coute un redemarrage du conteneur n8n**, donc la perte des webhooks
+> WooCommerce en vol (regle 6 de `CLAUDE.md`) : a faire sciemment, a
+> heure creuse. C'est la seule etape de tout le chantier qui pourrait
+> l'exiger.
+>
+> **Ce qu'il ne faut PAS faire** : ecrire le mot de passe dans le champ
+> Body du noeud. Il partirait dans le JSON exporte, donc dans le depot.
+
+**0.4 — CE QUE JE N'AI PAS PU VERIFIER.** La reponse a ete lue une fois,
+sur un colis. Les **noms de champs** ci-dessous sont deduits de ce
+relevé, pas d'une documentation :
+
+- le champ portant le **numero du step** (`no` ? `id` ? position dans le
+  tableau ?) ;
+- le champ portant la **date** du step (`date` observe) ;
+- l'endroit exact du **code d'evenement** (`event.code`, dans le step ou
+  a la racine).
+
+Le noeud Code est ecrit **defensif** : il essaie plusieurs noms, retombe
+sur la position dans le tableau, et **abandonne proprement** plutot que
+d'inventer. Un colis qu'il ne comprend pas reste `en_cours` et repasse au
+tour suivant. Rien de tout cela ne peut produire une fausse livraison.
+
+---
+
+## Etape 1 — le SQL de selection
+
+**Aucune date a substituer.** Ce workflow n'a pas de borne de mise en
+service : il n'ecrit aucune tache, et son plafond est le `LIMIT`.
+
+```sql
+SELECT cmd.id AS commande_id, cmd.tracking AS numero_suivi
+  FROM vue_colis v
+  JOIN commandes cmd ON cmd.id = v.commande_id
+ WHERE v.transporteur = 'colissimo'
+   -- Les colis que WooCommerce croit encore en transit. Ceux que le
+   -- plugin a correctement bascules ne nous interessent pas : le webhook
+   -- a fait son travail, gratuitement et instantanement.
+   AND v.etat = 'en_cours'
+   -- L'API EXIGE UN parcelNumber. Sans numero, le colis lui est
+   -- invisible — inutile de bruler un appel pour un 105 certain.
+   AND cmd.tracking IS NOT NULL
+   -- DEJA CONFIRME : on ne redemande jamais. Redondant avec
+   -- v.etat = 'en_cours' (la 011 fait basculer la vue des que cette
+   -- colonne est posee), et garde quand meme — c'est la ligne qui
+   -- protegerait si la vue changeait un jour.
+   AND cmd.livre_confirme_le IS NULL
+   -- *** CE QUI EVITE LA BOUCLE SUR LES COLIS EN ERREUR. ***
+   -- Colissimo a repondu 104, 105, 107 ou 108 : ce colis-la ne repondra
+   -- jamais. Sans cette ligne il serait redemande DEUX FOIS PAR JOUR
+   -- jusqu'a sortir de la fenetre, pour la meme reponse. Voir la
+   -- migration 012.
+   AND cmd.livre_confirme_erreur IS NULL
+   -- ON N'INTERROGE PAS UN COLIS FRAIS. En dessous du delai de transit
+   -- normal, l'absence de livraison n'apprend rien et le webhook fera le
+   -- travail tout seul. Mesurer la valeur avec la requete de l'etape 5
+   -- et substituer ici : 5 jours est un point de depart raisonnable, pas
+   -- une mesure.
+   AND COALESCE(v.expedie_le, cmd.date_commande) < now() - interval '5 days'
+   -- Au-dela, Colissimo ne sait plus (codes 107/108) et evenements_woo
+   -- est purge depuis longtemps.
+   AND COALESCE(v.expedie_le, cmd.date_commande) > now() - interval '60 days'
+ -- Le colis jamais interroge passe en premier, puis le plus anciennement
+ -- verifie. Si le plafond mord un jour, personne n'est oublie.
+ ORDER BY cmd.livre_confirme_verifie_le NULLS FIRST
+ -- *** LE PLAFOND DUR. *** Recherche UNITAIRE : une ligne = un appel.
+ -- Colissimo ne documente aucun quota — raison de plus pour en poser un
+ -- nous-memes plutot que de decouvrir le leur un mardi. 40 x 2 passages
+ -- = 80 appels par jour au maximum absolu, quoi qu'il arrive en amont.
+ LIMIT 40;
+```
+
+---
+
+## Etape 2 — construire le workflow
+
+Nouveau workflow, **« CRM CBDOO - Colis - Rattrapage Colissimo »**.
+
+### 2.0 — Le fuseau
+
+Menu **⋯** → **Settings** → **Timezone** → **Europe/Paris**. Avant tout
+noeud, comme les trois autres workflows.
+
+### 2.1 — Schedule Trigger
+
+- Trigger Rules : **Custom (Cron)**, expression `0 10,16 * * *`.
+- **Deux passages, a 10h et a 16h.**
+
+**Pourquoi ces heures-la et pas d'autres** : elles tombent toutes deux
+**a l'interieur de la plage 9h-17h du noeud de taches**. Une livraison
+confirmee a 10h produit sa tache a 11h, une confirmee a 16h la produit a
+17h — le meme jour dans les deux cas. Deplacer ces heures hors de la
+plage retarderait chaque rattrapage au lendemain matin.
+
+**Pourquoi pas un polling horaire** : un colis bloque depuis huit jours
+ne change pas d'etat dans l'heure. Onze passages, ce serait onze fois la
+meme reponse, pour un service dont on ne connait aucun quota.
+
+### 2.2 — Postgres : « Colis colissimo a verifier »
+
+- **Execute a SQL query**, credential des autres noeuds Postgres.
+- Le SQL de l'etape 1.
+- Settings : **Retry On Fail** actif, **Max Tries** 3, **Wait** 2000,
+  **On Error** *Continue (using error output)*.
+
+### 2.3 — HTTP Request : « Colissimo timelineCompany »
+
+- Method **POST**, URL :
+  `https://ws.colissimo.fr/tracking-timeline-ws/rest/tracking/timelineCompany`
+- Authentication : **Generic Credential Type** → **Custom Auth** →
+  **« Colissimo - suivi »** (etape 0.3).
+- **Send Body** : actif, **JSON**, en Expression :
+
+```
+{{ JSON.stringify({ parcelNumber: $json.numero_suivi, lang: "fr_FR" }) }}
+```
+
+  Le `login` et le `password` viennent du credential et sont fusionnes
+  par n8n. **Ils n'apparaissent nulle part dans le noeud.**
+
+- Settings :
+  - **Retry On Fail : DESACTIVE.** Recherche unitaire, aucun quota
+    documente : trois essais sur quarante colis feraient cent vingt
+    appels en une execution. **La boucle de rattrapage EST la reprise** —
+    un colis qui echoue reste `en_cours` et repasse au passage suivant.
+  - **On Error** : *Continue (using error output)*.
+
+### 2.4 — Code : « Lire la timeline Colissimo »
+
+Noeud **Code**, mode **Run Once for All Items**. Coller tel quel :
+
+```javascript
+// Entree : une reponse timelineCompany par colis.
+// Sortie : un item par colis dont on a appris quelque chose de SUR.
+//          Zero item pour un colis qu'on ne comprend pas — il restera
+//          'en_cours' et repassera au tour suivant.
+
+function texte(v) {
+    if (v === null || v === undefined) return null;
+    const s = String(v).trim();
+    return s === '' ? null : s;
+}
+
+// LES QUATRE CODES QUI FONT CESSER LES INTERROGATIONS DE CE COLIS.
+// Ils disent quelque chose du COLIS, pas de notre acces.
+const TERMINAUX = {
+    '104': 'hors plage client',
+    '105': 'colis inconnu',
+    '107': 'trop ancien (moins d un an)',
+    '108': 'trop ancien (plus d un an)',
+};
+
+// LES DEUX CODES QUI ARRETENT TOUT, ET N'ECRIVENT RIEN.
+// 401/403 ne disent rien du colis : ils disent que NOTRE ACCES est
+// casse — mot de passe change, contrat suspendu, credential mal recopie.
+// Les enregistrer colis par colis marquerait definitivement comme
+// inexploitables tous les colis du lot, et le jour ou l'acces serait
+// repare ils resteraient exclus pour toujours, en silence.
+// Un echec bruyant qu'on repare vaut mieux qu'un classement muet.
+const GLOBAUX = ['401', '403'];
+
+// Le numero du step : le nom du champ n'est pas garanti (voir 0.4). On
+// essaie les formes plausibles, puis on retombe sur la POSITION dans le
+// tableau — le releve du 21/08/2026 montre six steps, 0 a 5, dans
+// l'ordre.
+function numeroDeStep(step, position) {
+    for (const cle of ['no', 'id', 'step', 'stepNumber', 'numero']) {
+        const n = Number(texte(step?.[cle]));
+        if (Number.isInteger(n)) return n;
+    }
+    return position;
+}
+
+function dateDeStep(step) {
+    return texte(step?.date) ?? texte(step?.stepDate) ?? texte(step?.dateTime);
+}
+
+const sortie = [];
+
+for (const item of $input.all()) {
+    let colis;
+    try {
+        colis = $('Colis colissimo a verifier').itemMatching(item.pairedItem.item).json;
+    } catch (e) {
+        continue;                       // origine incertaine : on n'invente pas
+    }
+
+    const reponse = item.json ?? {};
+    const code = texte(reponse?.status?.code) ?? texte(reponse?.errorCode);
+
+    if (code !== null && GLOBAUX.includes(code)) {
+        // Volontairement une exception : elle arrete l'execution entiere.
+        throw new Error(
+            'Colissimo repond ' + code + ' — acces refuse. Rien n a ete '
+            + 'ecrit. Verifier le credential « Colissimo - suivi » et le '
+            + 'contrat avant de relancer.'
+        );
+    }
+
+    if (code !== null && TERMINAUX[code]) {
+        console.log('Colissimo ' + code + ' (' + TERMINAUX[code] + ') pour '
+                    + colis.numero_suivi + ' — ce colis ne sera plus interroge.');
+        sortie.push({ json: {
+            commande_id: colis.commande_id,
+            livre_le: null, code: null, erreur: code,
+        }});
+        continue;
+    }
+
+    if (code !== '0') {
+        // Code inconnu : ni livraison, ni erreur terminale. On ne classe
+        // pas ce qu'on ne comprend pas — le colis repassera.
+        console.log('Colissimo code inattendu (' + code + ') pour '
+                    + colis.numero_suivi + ' — laisse en_cours.');
+        continue;
+    }
+
+    // --- code 0 : reponse exploitable ---------------------------------
+    const steps = Array.isArray(reponse.timeline) ? reponse.timeline
+                : Array.isArray(reponse.steps)    ? reponse.steps
+                : Array.isArray(reponse.step)     ? reponse.step
+                : [];
+
+    // LE CRITERE, ET SES TROIS CONDITIONS. Aucune n'est facultative.
+    //   1. le step numero 5 PRECISEMENT. « Le dernier step actif » ne
+    //      veut rien dire ici : le releve du 21/08/2026 montre les steps
+    //      0 a 5 TOUS en STEP_STATUS_ACTIVE.
+    //   2. STEP_STATUS_ACTIVE.
+    //   3. UNE DATE NON VIDE — les steps 0, 2, 3 et 4 sont actifs SANS
+    //      date. Et sans date il n'y aurait rien a enregistrer de toute
+    //      facon : le critere et la donnee sont le meme champ.
+    const cinq = steps.find((s, i) => numeroDeStep(s, i) === 5);
+    const actif = texte(cinq?.status) === 'STEP_STATUS_ACTIVE';
+    const date = dateDeStep(cinq);
+
+    if (!cinq || !actif || !date) {
+        // Pas encore livre. On note quand meme le passage : c'est
+        // dernier_check_le qui dit « le rattrapage tourne ».
+        sortie.push({ json: {
+            commande_id: colis.commande_id,
+            livre_le: null, code: null, erreur: null,
+        }});
+        continue;
+    }
+
+    // Le code d'evenement, POUR DEBOGUER, JAMAIS POUR DECIDER. Il vient
+    // d'un seul colis (LIVRDT) et Colissimo a forcement plusieurs codes
+    // de remise. C'est le step 5 qui a decide, dix lignes plus haut.
+    const evenement = texte(cinq?.event?.code)
+                   ?? texte(reponse?.event?.code)
+                   ?? texte(cinq?.code);
+
+    sortie.push({ json: {
+        commande_id: colis.commande_id,
+        // La date part en TEXTE BRUT. La conversion de fuseau se fait en
+        // SQL, dans le noeud suivant, et surtout PAS ici : JavaScript
+        // interpreterait « 2026-08-18T15:03:09.994 » selon le fuseau du
+        // conteneur n8n, ce qui est exactement le piege qu'on evite.
+        livre_le: date,
+        code: evenement,
+        erreur: null,
+    }});
+}
+
+return sortie;
+```
+
+### 2.5 — Postgres : « Ecrire la confirmation »
+
+- **Execute a SQL query**, meme credential Postgres.
+- **Query Parameters**, en Expression :
+
+```
+{{ $json.commande_id }}, {{ $json.livre_le }}, {{ $json.code }}, {{ $json.erreur }}
+```
+
+- Requete :
+
+```sql
+UPDATE commandes
+   SET livre_confirme_le = CASE
+           WHEN $2::text IS NOT NULL
+           -- *** LE POINT LE PLUS FRAGILE DE TOUT LE CHANTIER. ***
+           -- La date rendue par Colissimo N'A PAS DE FUSEAU
+           -- (« 2026-08-18T15:03:09.994 »), contrairement a Chronopost et
+           -- GLS. `::timestamp` la prend nue, `AT TIME ZONE 'Europe/Paris'`
+           -- la DECLARE parisienne.
+           -- NE JAMAIS ECRIRE `$2::timestamptz` : PostgreSQL completerait
+           -- avec le fuseau de la SESSION — UTC dans un conteneur — et on
+           -- enregistrerait deux heures de trop en ete. Demontre le
+           -- 21/08/2026 : le controle 5 de la migration 011 rend
+           -- 00:00:00 depuis une session Europe/Paris et 02:00:00 depuis
+           -- une session UTC. La session de n8n n'est PAS celle de
+           -- DBeaver.
+           THEN $2::timestamp AT TIME ZONE 'Europe/Paris'
+           ELSE livre_confirme_le
+       END,
+       livre_confirme_code   = COALESCE($3::text, livre_confirme_code),
+       livre_confirme_erreur = $4::text,
+       -- Pose a CHAQUE reponse exploitable, livraison ou non : c'est le
+       -- signal « le rattrapage tourne encore ». Meme role et meme regle
+       -- que colis.dernier_check_le.
+       livre_confirme_verifie_le = now(),
+       -- maj_le ne bouge QUE si une donnee metier change. Une
+       -- interrogation qui ne trouve rien n'a rien modifie.
+       maj_le = CASE WHEN $2::text IS NOT NULL THEN now() ELSE maj_le END
+ WHERE id = $1
+   -- LE GARDE-FOU, meme esprit que le `AND statut <> 'livre'` du polling :
+   -- une confirmation n'est jamais reecrite. Sans lui, une reponse
+   -- degradee pourrait effacer une livraison deja etablie, le colis
+   -- reviendrait 'en_cours', et le noeud de taches recreerait une tache
+   -- pour un client deja appele.
+   AND livre_confirme_le IS NULL
+RETURNING id, livre_confirme_le, livre_confirme_code, livre_confirme_erreur;
+```
+
+- Settings : **Retry On Fail** actif, **Max Tries** 3, **Wait** 2000,
+  **On Error** *Continue (using error output)*.
+  Ce noeud parle a PostgreSQL, en local, **sans quota** : un hoquet de
+  connexion merite d'etre retente. Une requete Colissimo refusee, non.
+
+**Enregistrer (Save), NE PAS activer.**
+
+---
+
+## Etape 3 — verifier, dans cet ordre
+
+**3.1 — Le lot, a blanc.** Jouer le SELECT de l'etape 1 dans DBeaver.
+**Ce qui doit t'arreter** : plus de quarante lignes le premier jour — le
+plafond mordrait des le depart, ce qui voudrait dire que le delai de
+5 jours est mal choisi.
+
+**3.2 — UN SEUL COLIS, a la main.** Avant toute execution : le `curl` du
+21/08/2026 sur un colis du lot. **Un appel consomme.** C'est le seul
+moyen de voir la forme reelle de la reponse avant de demander a n8n de la
+comprendre — et de confirmer les noms de champs laisses ouverts en 0.4.
+
+**3.3 — Execute Workflow.** Compter : colis selectionnes → appels →
+items compris → lignes ecrites. Le troisieme nombre peut etre inferieur
+au deuxieme : un colis incomprehensible ne produit rien, et c'est voulu.
+
+**3.4 — En base :**
+
+```sql
+SELECT cmd.id, cmd.numero_affiche, cmd.tracking,
+       cmd.livre_confirme_le, cmd.livre_confirme_code,
+       cmd.livre_confirme_erreur, cmd.livre_confirme_verifie_le,
+       cmd.statut
+  FROM commandes cmd
+ WHERE cmd.livre_confirme_verifie_le IS NOT NULL
+ ORDER BY cmd.livre_confirme_verifie_le DESC;
+```
+
+**Regarder l'HEURE de `livre_confirme_le`**, pas seulement la date. Sur
+le colis 451238, elle doit valoir **15h03**, pas 17h03. Une heure decalee
+de deux, c'est le `AT TIME ZONE` qui n'a pas ete pris.
+
+**3.5 — LE CONTROLE QUI COMPTE : la vue a-t-elle bascule ?**
+
+```sql
+SELECT transporteur, etat, count(*) FROM vue_colis GROUP BY 1,2 ORDER BY 1,2;
+```
+
+Les colis confirmes doivent avoir quitte `colissimo / en_cours` pour
+`colissimo / livre` — **sans que `commandes.statut` ait change**, il vaut
+toujours `lpc_transit`. C'est tout l'objet de la migration 011.
+
+**3.6 — L'idempotence.** Relancer **Execute Workflow** immediatement.
+Les colis confirmes ne doivent **plus** ressortir du SELECT de l'etape 1,
+et les colis en erreur non plus. **Le lot doit avoir diminue d'autant.**
+S'il est identique, ni `livre_confirme_le` ni `livre_confirme_erreur`
+n'ont ete ecrits, et le workflow tournerait en boucle : ne pas activer.
+
+**3.7 — Activer.** Puis verifier le lendemain que les executions tombent
+bien a **10h et 16h heure de Paris**.
+
+---
+
+## Etape 4 — surveiller
+
+```sql
+SELECT count(*) FILTER (WHERE livre_confirme_le IS NOT NULL)     AS rattrapes,
+       count(*) FILTER (WHERE livre_confirme_erreur IS NOT NULL) AS abandonnes,
+       max(livre_confirme_verifie_le)                            AS dernier_passage
+  FROM commandes;
+```
+
+- `dernier_passage` a plus de douze heures un jour ouvre → le workflow
+  est casse ou desactive.
+- `abandonnes` qui monte vite → regarder les codes : un 104 massif
+  voudrait dire que les colis ne sont pas affranchis sous le contrat
+  846814, et tout ce workflow serait sans objet.
+- `rattrapes` qui monte regulierement → **c'est la mesure du defaut du
+  plugin LPC**. Si elle devient importante, le vrai sujet n'est plus le
+  rattrapage : c'est le plugin.
+
+---
+
+## Etape 5 — mesurer le delai de transit, pour regler l'etape 1
+
+Le `interval '5 days'` de la selection est un point de depart, **pas une
+mesure**. A remplacer par le delai reel une fois qu'il y aura de quoi le
+calculer :
+
+```sql
+SELECT count(*)                                                          AS mesures,
+       percentile_disc(0.5) WITHIN GROUP (ORDER BY livre_le - expedie_le) AS mediane,
+       percentile_disc(0.9) WITHIN GROUP (ORDER BY livre_le - expedie_le) AS p90
+  FROM vue_colis
+ WHERE transporteur = 'colissimo' AND etat = 'livre'
+   AND expedie_le IS NOT NULL AND livre_le IS NOT NULL;
+```
+
+Regler le seuil **au-dessus du p90** : en dessous, on interrogerait des
+colis qui arrivent normalement, et on paierait des appels pour apprendre
+qu'il faut attendre.
+
+---
+
+## Retour arriere
+
+**Desactiver** : bascule **Active** → off. Les confirmations deja ecrites
+restent, les colis concernes restent `livre`. Aucune perte.
+
+**Annuler des confirmations faites par erreur** — par exemple si les noms
+de champs se revelaient faux. **Workflow desactive**, dans DBeaver :
+
+```sql
+-- 1. REGARDER d'abord.
+SELECT id, numero_affiche, livre_confirme_le, livre_confirme_code
+  FROM commandes
+ WHERE livre_confirme_le IS NOT NULL
+   AND livre_confirme_verifie_le > 'AAAA-MM-JJ HH:MM';
+
+-- 2. Puis, seulement si la liste est bien celle qu'on veut defaire :
+UPDATE commandes
+   SET livre_confirme_le = NULL, livre_confirme_code = NULL
+ WHERE livre_confirme_le IS NOT NULL
+   AND livre_confirme_verifie_le > 'AAAA-MM-JJ HH:MM';
+```
+
+> **Les taches deja creees ne se defont pas par cette requete.** Si le
+> noeud de taches a tourne entre-temps, elles existent — et remettre les
+> colis en `en_cours` les ferait recreer au prochain rattrapage. Les
+> taches se traitent EN PREMIER, les colis ensuite. Meme regle que dans
+> `n8n-colis-polling.md`.
+
+**Remettre dans le lot un colis abandonne a tort** (un 105 qui se
+revelerait transitoire) :
+
+```sql
+UPDATE commandes SET livre_confirme_erreur = NULL WHERE id = 'ID-COMMANDE';
+```
