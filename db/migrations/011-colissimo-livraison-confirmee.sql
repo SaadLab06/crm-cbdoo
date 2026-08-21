@@ -100,9 +100,21 @@
 --
 -- Castee en `timestamptz` telle quelle, PostgreSQL l'interprete dans le
 -- fuseau de la session — UTC dans un conteneur — et on enregistre une
--- livraison DEUX HEURES trop tard en ete. Assez pour faire basculer un
--- colis livre a 16h30 de l'autre cote de la limite de 17h du noeud de
--- taches, et decaler l'appel d'une journee.
+-- livraison DEUX HEURES trop tard en ete.
+--
+-- CE QUE CA COUTE REELLEMENT (rectifie le 21/08/2026 — une premiere
+-- version de ce commentaire pretendait que l'ecart faisait basculer un
+-- colis de l'autre cote de la limite de 17h du noeud de taches. C'est
+-- FAUX : cette limite est celle du CRON, elle ne se compare jamais a
+-- livre_le. Mieux vaut trois consequences vraies qu'une quatrieme
+-- impressionnante et inventee) :
+--   - Jay lit « livre a 17h03 » pour une remise de 15h03 ;
+--   - pour toute livraison entre 22h et minuit, C'EST LA DATE QUI CHANGE
+--     DE JOUR ;
+--   - l'invariant « jamais livre avant d'etre parti » (controle 3 de la
+--     009) peut se declencher a tort sur une livraison le jour meme ;
+--   - la frontiere du garde-fou de fraicheur du noeud de taches
+--     (livre_le > now() - 7 jours) se decale de deux heures.
 --
 -- LA SEULE ECRITURE CORRECTE, dans le noeud de rattrapage :
 --     $2::timestamp AT TIME ZONE 'Europe/Paris'
@@ -330,14 +342,47 @@ SELECT cmd.id, cmd.numero_affiche, cmd.tracking, cmd.pays,
 
 
 -- 5) *** LE PIEGE DU FUSEAU, MONTRE PLUTOT QU'EXPLIQUE. ***
---    Les deux colonnes doivent differer de DEUX HEURES en ete.
---    `correct` est ce que le noeud de rattrapage devra ecrire.
---    `piege` est ce qu'on obtiendrait avec un ::timestamptz naif — et
---    c'est deux heures de livraison inventees.
-SELECT '2026-08-18T15:03:09.994'::timestamp AT TIME ZONE 'Europe/Paris'
+--
+--    PREMIERE VERSION DE CE CONTROLE : ELLE ETAIT FAUSSE, et la facon
+--    dont elle l'etait merite d'etre gardee. Elle comparait simplement
+--    ::timestamptz a ::timestamp AT TIME ZONE 'Europe/Paris' et attendait
+--    deux heures d'ecart. Joue le 21/08/2026 depuis une session DBeaver
+--    dont le TimeZone valait deja 'Europe/Paris', elle a rendu 00:00:00 —
+--    et laissait donc conclure QUE LE PIEGE N'EXISTAIT PAS.
+--    Un controle qui mesure un piege avec l'instrument qui en est la
+--    cause ne prouve rien, et rassure a tort. C'est le pire genre.
+--
+--    LE MECANISME : `'...'::timestamptz` sur un litteral SANS decalage
+--    est, par definition, equivalent a
+--        `'...'::timestamp AT TIME ZONE <TimeZone de la session>`.
+--    PostgreSQL complete l'information manquante avec le fuseau de la
+--    session. Quand celui-ci vaut deja 'Europe/Paris', les deux formes
+--    coincident et l'ecart disparait — le piege est la, simplement
+--    invisible depuis cette session-la.
+--
+--    CETTE VERSION SIMULE TROIS SESSIONS EN UNE REQUETE, sans rien
+--    modifier et sans dependre du fuseau de qui la joue.
+--    ATTENDU : 00:00:00 sur la ligne Europe/Paris — la mesure du
+--    21/08/2026, reproduite, qui valide la requete — et 02:00:00 sur
+--    UTC, qui est le fuseau probable du conteneur ou tourne n8n.
+--    C'est la SECONDE ligne qui demontre.
+SELECT z
+           AS fuseau_de_session_simule,
+       '2026-08-18T15:03:09.994'::timestamp AT TIME ZONE 'Europe/Paris'
            AS correct,
-       '2026-08-18T15:03:09.994'::timestamptz
-           AS piege,
-       ('2026-08-18T15:03:09.994'::timestamptz
-        - ('2026-08-18T15:03:09.994'::timestamp AT TIME ZONE 'Europe/Paris'))
-           AS ecart;
+       '2026-08-18T15:03:09.994'::timestamp AT TIME ZONE z
+           AS ce_que_donnerait_un_cast_timestamptz,
+       '2026-08-18T15:03:09.994'::timestamp AT TIME ZONE z
+         - '2026-08-18T15:03:09.994'::timestamp AT TIME ZONE 'Europe/Paris'
+           AS ecart
+  FROM unnest(ARRAY['Europe/Paris', 'UTC', 'America/New_York']) AS z;
+
+
+-- 5 bis) LE FUSEAU DE LA SESSION QUI JOUE CE FICHIER.
+--    Sans attendu : c'est ce qui explique la ligne a 00:00:00 ci-dessus.
+--    ET CE N'EST PAS CELUI DE n8n : sa session Postgres herite du defaut
+--    du serveur, de PGTZ, ou d'un ALTER ROLE — pas de DBeaver. C'est
+--    precisement pour cela que le noeud de rattrapage doit porter
+--    `AT TIME ZONE 'Europe/Paris'` EXPLICITEMENT, meme si cette session
+--    rend l'ecart invisible.
+SELECT current_setting('TimeZone') AS fuseau_de_ma_session, now();
