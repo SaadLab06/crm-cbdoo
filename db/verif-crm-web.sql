@@ -67,20 +67,33 @@ ORDER BY c.relname;
 -- ---------------------------------------------------------------------
 WITH attendu (objet, priv) AS (
     VALUES
-    -- SELECT : les 11 tables
+    -- SELECT : les 13 tables
         ('clients','SELECT'), ('commandes','SELECT'), ('lignes_commande','SELECT'),
         ('interactions','SELECT'), ('taches','SELECT'), ('renvois','SELECT'),
         ('retours','SELECT'), ('demandes_chronopost','SELECT'),
         ('evenements_woo','SELECT'), ('evenements_tasker','SELECT'),
-        ('sms_sortants','SELECT'),
-    -- SELECT : les 3 vues
+        ('sms_sortants','SELECT'), ('avis','SELECT'),
+    -- colis (migration 008) : SELECT seulement. Ecrite par n8n via
+    -- crm_app, jamais par l'appli. Un INSERT ou un UPDATE qui
+    -- apparaitrait ici serait un « EN TROP » a revoquer.
+        ('colis','SELECT'),
+    -- SELECT : les 4 vues
         ('vue_appels_tasker','SELECT'), ('vue_appels_rattaches','SELECT'),
-        ('vue_crm','SELECT'),
+        ('vue_crm','SELECT'), ('vue_colis','SELECT'),
     -- Ecriture
         ('clients','INSERT'), ('clients','UPDATE'),
         ('taches','INSERT'), ('taches','UPDATE'),
         ('interactions','INSERT'), ('interactions','UPDATE'),
-        ('sms_sortants','INSERT')
+        ('sms_sortants','INSERT'),
+    -- Ecriture : avis — collecte (INSERT ... ON CONFLICT DO UPDATE) et
+    -- rattachement manuel (UPDATE de client_id). Aucun DELETE : un avis
+    -- existe chez la source independamment du CRM.
+        ('avis','INSERT'), ('avis','UPDATE'),
+    -- Les DEUX exceptions DELETE, nommees et justifiees ligne a ligne dans
+    -- db/grants.sql, sections 6 bis et 6 ter. Elles etaient absentes de
+    -- cette liste, qui les signalait donc en « EN TROP » a chaque controle.
+        ('retours','INSERT'), ('retours','UPDATE'), ('retours','DELETE'),
+        ('renvois','INSERT'), ('renvois','UPDATE'), ('renvois','DELETE')
 ),
 reel (objet, priv) AS (
     SELECT c.relname::text, p.priv
@@ -108,7 +121,9 @@ ORDER BY ecart, objet, privilege;
 -- ---------------------------------------------------------------------
 WITH attendu (seq, priv) AS (
     VALUES ('clients_id_seq','USAGE'), ('taches_id_seq','USAGE'),
-           ('interactions_id_seq','USAGE'), ('sms_sortants_id_seq','USAGE')
+           ('interactions_id_seq','USAGE'), ('sms_sortants_id_seq','USAGE'),
+           ('retours_id_seq','USAGE'), ('renvois_id_seq','USAGE'),
+           ('avis_id_seq','USAGE')
 ),
 reel (seq, priv) AS (
     SELECT c.relname::text, p.priv
