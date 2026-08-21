@@ -304,3 +304,16 @@ export const qualifierTache = (id, { probleme, issue, commentaire }) =>
     appelerApi(`/api/taches/${id}/qualifier`, {
         methode: 'POST', corps: { probleme, issue, commentaire },
     });
+
+// ---------------------------------------------------------------------
+// Onglet Transporteur
+// ---------------------------------------------------------------------
+
+/**
+ * Les colis NON LIVRES, tous transporteurs confondus.
+ *
+ * Pas de parametre de recherche, et ce n'est pas un oubli : la liste est
+ * courte par nature — un colis en sort des qu'il est livre. Un champ de
+ * recherche sur dix lignes serait du mobilier.
+ */
+export const lireColis = () => appelerApi('/api/colis');

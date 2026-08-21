@@ -344,3 +344,42 @@ export function couleurNoteAvis(note) {
     if (note === 3) return C.amber;
     return C.red;
 }
+
+/**
+ * vue_colis.transporteur — TROIS valeurs, contre deux dans la table colis :
+ * 'chronopost', 'gls', et 'colissimo' que la vue fabrique depuis
+ * commandes.statut (le plugin LPC n'a pas d'API, il n'a donc pas de ligne
+ * dans colis). Voir db/migrations/008.
+ *
+ * Meme repli que statutCommande : une valeur inconnue s'affiche BRUTE
+ * plutot que de laisser un vide. Un mot inattendu est strictement plus
+ * informatif qu'une case blanche.
+ */
+export function libelleTransporteur(transporteur) {
+    const noms = { chronopost: 'Chronopost', gls: 'GLS', colissimo: 'Colissimo' };
+    return noms[transporteur] ?? (transporteur || '—');
+}
+
+/**
+ * L'age d'une expedition, en clair.
+ *
+ * AUCUN SEUIL, AUCUNE COULEUR, ET C'EST LE POINT. Cette fonction ne dit
+ * jamais si un delai est anormal — elle rend un texte a lire. Un point
+ * relais et une livraison a domicile n'ont pas le meme rythme, un envoi
+ * du vendredi soir n'a pas le meme sens qu'un envoi du mardi matin :
+ * c'est Jay qui juge, avec le transporteur et le dernier evenement sous
+ * les yeux. Coder un seuil ici, ce serait decider a sa place, et se
+ * tromper la moitie du temps.
+ *
+ * Rend null si la date manque — evenements_woo est purge a 30 jours, un
+ * colis parti il y a plus d'un mois n'a plus de date d'expedition.
+ */
+export function ageDepuis(iso) {
+    if (!iso) return null;
+    const ms = Date.now() - new Date(iso).getTime();
+    if (!Number.isFinite(ms) || ms < 0) return null;
+    const heures = Math.floor(ms / 3_600_000);
+    if (heures < 24) return `${heures} h`;
+    const jours = Math.floor(heures / 24);
+    return jours === 1 ? '1 jour' : `${jours} jours`;
+}

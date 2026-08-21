@@ -433,6 +433,70 @@ app.post('/api/logout', (req, res) => {
  * n'entre ici. La regle des requetes parametrees n'a rien a mordre, et c'est
  * volontaire — cette route ne prend aucune entree.
  */
+// ---------------------------------------------------------------------
+// ONGLET TRANSPORTEUR — les colis NON LIVRES, tous transporteurs.
+//
+// Lecture seule, une seule route. Aucune ecriture n'est possible depuis cet
+// ecran : les statuts viennent des transporteurs par les workflows n8n
+// (infra/n8n-colis-polling.md), jamais de Jay. Un bouton « marquer livre »
+// serait une fausse promesse — il mentirait a la prochaine interrogation.
+//
+// LA REQUETE EST ECRITE ICI, DANS LE GESTIONNAIRE, et pas dans un fragment
+// SQL de niveau module. C'est deliberé : un `const SQL_... = \`... ${X} ...\``
+// est evalue AU CHARGEMENT du fichier, et si X est declare plus bas, le
+// module leve ReferenceError, le conteneur reste en Restarting et l'appli est
+// HORS SERVICE — pas degradee. C'est arrive le 07/08/2026 au deploiement de
+// l'onglet Telephone. Voir CLAUDE.md, « Regle d'ordre de declaration ».
+// Ici il n'y a aucun fragment de module, donc aucune facon de tomber dedans.
+// ---------------------------------------------------------------------
+const LIMITE_COLIS = 200;
+
+app.get('/api/colis', exigerSession, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            // vue_colis porte TOUT ce qui concerne le colis : les deux
+            // jointures ne servent qu'a l'affichage — le nom du client, et
+            // le numero de suivi Colissimo.
+            //
+            // COALESCE(v.numero_suivi, cmd.tracking) : la vue rend NULL en
+            // numero_suivi cote Colissimo (le plugin LPC n'a pas de ligne
+            // dans `colis`), mais le numero EXISTE — le workflow de
+            // decouverte le copie dans commandes.tracking depuis le payload
+            // du webhook. L'afficher, c'est rendre a Jay une information
+            // qu'on a deja ; l'omettre serait une case vide gratuite.
+            //
+            // etat <> 'livre' : l'onglet ne montre QUE les colis en cours,
+            // en anomalie ou clos. Un colis livre n'a plus rien a dire ici.
+            // 'clos' (GLS CANCELED / FINAL) est inclus : le dossier est
+            // ferme chez le transporteur, donc le colis n'arrivera pas, donc
+            // c'est exactement ce que Jay doit voir.
+            //
+            // ORDER BY expedie_le ASC : les plus vieilles expeditions en
+            // tete. Ce n'est PAS un seuil — c'est un ordre de lecture, et
+            // Jay descend la liste tant qu'il juge que ca vaut la peine.
+            // NULLS LAST : une date manquante (webhook purge a 30 jours) ne
+            // doit pas se faire passer pour la plus ancienne.
+            `SELECT v.commande_id, v.client_id, cl.nom AS client_nom,
+                    v.numero_affiche, v.transporteur, v.etat,
+                    COALESCE(v.numero_suivi, cmd.tracking) AS numero_suivi,
+                    v.expedie_le, v.dernier_evenement_le,
+                    v.dernier_code, v.dernier_label
+               FROM vue_colis v
+               JOIN commandes cmd ON cmd.id = v.commande_id
+               LEFT JOIN clients cl ON cl.id = v.client_id
+              WHERE v.etat <> 'livre'
+              ORDER BY v.expedie_le ASC NULLS LAST, v.commande_id
+              LIMIT $1`,
+            [LIMITE_COLIS]
+        );
+        res.json({ colis: rows, tronque: rows.length >= LIMITE_COLIS });
+    } catch (err) {
+        console.error('[colis] liste impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+
 app.get('/api/sante', exigerSession, async (req, res) => {
     const reponse = {
         horodatage: new Date().toISOString(),

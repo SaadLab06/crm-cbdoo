@@ -26,6 +26,7 @@ import Mails from './Mails.jsx';
 import Retours from './Retours.jsx';
 import Renvois from './Renvois.jsx';
 import Avis from './Avis.jsx';
+import Transporteur from './Transporteur.jsx';
 import Fiche from './Fiche.jsx';
 
 /**
@@ -63,7 +64,12 @@ const ONGLETS = [
     { id: 'mails', libelle: 'Mails', actif: true },
     { id: 'retours', libelle: 'Retours', actif: true },
     { id: 'renvois', libelle: 'Renvois', actif: true },
-    { id: 'chrono', libelle: 'Chronopost', actif: false }, // Lot 6
+    // « Transporteur » et non « Chronopost » : l'onglet du prototype ne
+    // montrait qu'un transporteur, or Jay veut ses colis non livres TOUS
+    // transporteurs confondus — et Colissimo en represente le plus gros
+    // volume. Un onglet par transporteur l'obligerait a regarder a trois
+    // endroits pour se faire une idee.
+    { id: 'transporteur', libelle: 'Transporteur', actif: true },
     // Ouvert par le Lot Avis (18/08/2026). Trois sources, rattachement a la
     // main : la collecte est automatique, le rattachement ne l'est pas et ne
     // peut pas l'etre — voir l'en-tete de Avis.jsx.
@@ -118,7 +124,8 @@ export default function Accueil({
         setEcran((precedent) => ({
             nom: 'fiche',
             clientId,
-            origine: ['clients', 'commandes', 'telephone', 'mails', 'renvois'].includes(precedent.nom)
+            origine: ['clients', 'commandes', 'telephone', 'mails', 'renvois',
+                      'transporteur'].includes(precedent.nom)
                 ? precedent.nom : 'file',
         }));
     }, []);
@@ -204,6 +211,12 @@ export default function Accueil({
                 )}
                 {ecran.nom === 'renvois' && (
                     <Renvois
+                        surOuvrirFiche={ouvrirFiche}
+                        surErreurDonnees={surErreurDonnees}
+                    />
+                )}
+                {ecran.nom === 'transporteur' && (
+                    <Transporteur
                         surOuvrirFiche={ouvrirFiche}
                         surErreurDonnees={surErreurDonnees}
                     />

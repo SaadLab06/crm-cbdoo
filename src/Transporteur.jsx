@@ -1,0 +1,225 @@
+// Onglet Transporteur — les colis NON LIVRES, tous transporteurs confondus.
+//
+// =====================================================================
+// CE QUE CET ECRAN NE FAIT PAS, ET NE DOIT JAMAIS FAIRE.
+//
+// 1. AUCUN SEUIL DE RETARD, AUCUNE COULEUR D'ALERTE.
+//    Pas de « en retard » en rouge au-dela de N jours. Un point relais et
+//    une livraison a domicile n'ont pas le meme rythme ; un envoi du
+//    vendredi soir n'a pas le meme sens qu'un envoi du mardi matin. Coder
+//    un seuil, ce serait decider a la place de Jay — et se tromper la
+//    moitie du temps, dans les deux sens : crier au loup sur un relais
+//    normal, et rester muet sur un domicile qui traine.
+//    L'ecran donne les faits — transporteur, age, dernier evenement — et
+//    les range du plus ancien au plus recent. Jay descend la liste tant
+//    qu'il juge que ca vaut la peine. C'est tout.
+//
+// 2. AUCUNE ECRITURE. Pas de bouton « marquer livre », pas de statut
+//    modifiable. Les etats viennent des transporteurs par les workflows
+//    n8n, et une modification a la main serait ecrasee a l'interrogation
+//    suivante — une fausse promesse a l'ecran.
+//
+// 3. AUCUNE MENTION D'UNE AUTOMATISATION QUI N'EXISTE PAS. L'onglet
+//    « Chronopost » du prototype promettait une gestion des litiges : elle
+//    n'est pas reprise. Ici, on regarde des colis, on ne reclame rien.
+// =====================================================================
+//
+// COLISSIMO N'A PAS LE MEME SUIVI, ET L'ECRAN LE DIT.
+// Le plugin LPC n'a pas d'API : son etat vit dans commandes.statut
+// ('lpc_transit'), il n'a donc ni code, ni libelle, ni horodatage
+// d'evenement. Plutot que trois cases vides — que Jay lirait comme une
+// panne du CRM —, la ligne porte une phrase qui dit pourquoi.
+// Son numero de suivi, lui, EXISTE : le workflow de decouverte le copie
+// dans commandes.tracking depuis le payload du webhook, et le serveur le
+// remonte en COALESCE. Voir infra/n8n-colis-decouverte.md.
+
+import { useCallback, useEffect, useState } from 'react';
+import { C, font, mono } from './palette.js';
+import { lireColis } from './api.js';
+import { Badge, Carte, TitreSection, Th, Td, Vide } from './composants.jsx';
+import { dateHeure, ageDepuis, libelleTransporteur } from './format.js';
+
+export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
+    const [donnees, setDonnees] = useState(null);
+    const [echec, setEchec] = useState(false);
+
+    const charger = useCallback(async () => {
+        try {
+            const d = await lireColis();
+            setDonnees(d);
+            setEchec(false);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setEchec(true);
+        }
+    }, [surErreurDonnees]);
+
+    useEffect(() => { charger(); }, [charger]);
+
+    const colis = donnees?.colis ?? [];
+
+    return (
+        <Carte>
+            <TitreSection
+                titre="Colis en cours"
+                droite={
+                    <span style={styles.compte}>
+                        {donnees ? `${colis.length} colis non livré${colis.length > 1 ? 's' : ''}` : null}
+                    </span>
+                }
+            />
+
+            {/* Ce que l'ecran montre, dit une fois, en haut. Sans cette
+                phrase, un colis livre ce matin et absent de la liste se lit
+                comme une donnee perdue. */}
+            <p style={styles.chapeau}>
+                Les colis expédiés qui ne sont pas encore arrivés. Un colis
+                disparaît de cette liste dès que le transporteur le déclare
+                livré. Triés du plus ancien départ au plus récent.
+            </p>
+
+            {echec && (
+                <Vide>Les colis n’ont pas pu être chargés — réessayez.</Vide>
+            )}
+
+            {!echec && donnees === null && <Vide>Chargement…</Vide>}
+
+            {!echec && donnees !== null && colis.length === 0 && (
+                <Vide>Aucun colis en attente de livraison.</Vide>
+            )}
+
+            {!echec && colis.length > 0 && (
+                <div style={styles.debordement}>
+                    <table style={styles.tableau}>
+                        <thead>
+                            <tr>
+                                <Th>Client</Th>
+                                <Th>Commande</Th>
+                                <Th>Transporteur</Th>
+                                <Th>N° suivi</Th>
+                                <Th>Expédié le</Th>
+                                <Th>Depuis</Th>
+                                <Th>Dernier événement</Th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {colis.map((c) => (
+                                <Ligne
+                                    key={`${c.commande_id}-${c.transporteur}-${c.numero_suivi ?? ''}`}
+                                    colis={c}
+                                    surOuvrirFiche={surOuvrirFiche}
+                                />
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            )}
+
+            {donnees?.tronque && (
+                <p style={styles.tronque}>
+                    Liste tronquée : seuls les {colis.length} premiers colis
+                    sont affichés.
+                </p>
+            )}
+        </Carte>
+    );
+}
+
+function Ligne({ colis, surOuvrirFiche }) {
+    const sansSuiviDetaille = colis.transporteur === 'colissimo';
+    // dernier_label est le libelle rendu par le transporteur ; dernier_code
+    // est son code brut. On prefere le libelle, et on retombe sur le code
+    // plutot que sur rien — un code inconnu reste plus informatif qu'un vide,
+    // meme regle que statutCommande.
+    const evenement = colis.dernier_label ?? colis.dernier_code;
+    const age = ageDepuis(colis.expedie_le);
+
+    return (
+        <tr>
+            <Td>
+                {colis.client_id
+                    ? <button
+                        type="button"
+                        style={styles.lien}
+                        onClick={() => surOuvrirFiche(colis.client_id)}
+                      >
+                        {colis.client_nom}
+                      </button>
+                    /* Une commande peut avoir perdu son client (FK en
+                       ON DELETE SET NULL). Le colis reste a suivre. */
+                    : <span style={styles.absent}>Sans fiche</span>}
+            </Td>
+
+            <Td style={styles.mono}>{colis.numero_affiche ?? colis.commande_id}</Td>
+
+            <Td>
+                <Badge>{libelleTransporteur(colis.transporteur)}</Badge>
+                {/* L'etat n'est pas colore, et c'est voulu : 'anomalie' est un
+                    FAIT rapporte par le transporteur, pas notre jugement sur
+                    un delai. Le mettre en rouge reviendrait a alerter a la
+                    place de Jay, ce que cet ecran ne fait jamais. */}
+                {colis.etat !== 'en_cours' && (
+                    <span style={styles.etat}>{colis.etat}</span>
+                )}
+            </Td>
+
+            <Td style={styles.mono}>
+                {colis.numero_suivi ?? <span style={styles.absent}>—</span>}
+            </Td>
+
+            <Td>
+                {colis.expedie_le
+                    ? dateHeure(colis.expedie_le)
+                    /* evenements_woo est purge a 30 jours : la date de depart
+                       d'un colis parti il y a plus d'un mois n'existe plus.
+                       On le dit, plutot que d'afficher une case vide ou une
+                       date approchee presentee comme exacte. */
+                    : <span style={styles.absent}>date perdue (plus de 30 jours)</span>}
+            </Td>
+
+            <Td style={styles.age}>{age ?? '—'}</Td>
+
+            <Td>
+                {sansSuiviDetaille
+                    ? <span style={styles.absent}>
+                        Colissimo — suivi non détaillé, seul le statut de la
+                        commande remonte
+                      </span>
+                    : evenement
+                        ? <>
+                            <div>{evenement}</div>
+                            {colis.dernier_evenement_le && (
+                                <div style={styles.quand}>
+                                    {dateHeure(colis.dernier_evenement_le)}
+                                </div>
+                            )}
+                          </>
+                        : <span style={styles.absent}>
+                            Aucun scan du transporteur pour l’instant
+                          </span>}
+            </Td>
+        </tr>
+    );
+}
+
+const styles = {
+    compte: { font: `600 13px ${font}`, color: C.soft },
+    chapeau: {
+        margin: '0 0 18px', font: `400 14px ${font}`, color: C.soft,
+        maxWidth: 720, lineHeight: 1.5,
+    },
+    debordement: { overflowX: 'auto' },
+    tableau: { width: '100%', borderCollapse: 'collapse' },
+    mono: { font: `500 13px ${mono}` },
+    // L'age est la colonne que Jay balaie du regard : un peu plus lisible
+    // que le reste, sans etre une alerte.
+    age: { font: `600 14px ${font}`, whiteSpace: 'nowrap' },
+    quand: { font: `400 12px ${font}`, color: C.soft, marginTop: 2 },
+    etat: { font: `600 12px ${font}`, color: C.soft, marginLeft: 8 },
+    absent: { font: `400 13px ${font}`, color: C.soft, fontStyle: 'italic' },
+    lien: {
+        background: 'none', border: 0, padding: 0, cursor: 'pointer',
+        font: `600 14px ${font}`, color: C.forest, textAlign: 'left',
+    },
+    tronque: { margin: '14px 0 0', font: `400 13px ${font}`, color: C.soft },
+};
