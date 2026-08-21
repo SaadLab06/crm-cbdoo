@@ -19,6 +19,11 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cookieSession from 'cookie-session';
 import { verify as verifierArgon2 } from '@node-rs/argon2';
+// Comparaison en temps constant du secret d'ingestion des avis. Une egalite
+// ordinaire s'arrete au premier caractere different : la duree de la reponse
+// renseigne alors sur le prefixe juste, et la seule route sans session de
+// l'appli se devine caractere par caractere.
+import { timingSafeEqual } from 'node:crypto';
 import pg from 'pg';
 import { analyser } from './sms-segments.js';
 
@@ -57,6 +62,28 @@ const SECRET_WEBHOOK_MAIL = process.env.CRM_SECRET_WEBHOOK_MAIL;
 const URL_WEBHOOK_RENVOI_CREER = process.env.CRM_WEBHOOK_RENVOI_CREER;
 const URL_WEBHOOK_RENVOI_MODIFIER = process.env.CRM_WEBHOOK_RENVOI_MODIFIER;
 const URL_WEBHOOK_RENVOI_SUPPRIMER = process.env.CRM_WEBHOOK_RENVOI_SUPPRIMER;
+// --- ONGLET AVIS -----------------------------------------------------
+// La cle publique d'Avis Garantis. Elle N'EST PAS SECRETE : l'API publique
+// n'a aucune authentification et sa documentation invite a l'appeler en ajax
+// depuis le site. Elle est quand meme ici, et pas en dur dans le JSX, pour
+// une raison de chemin : le jour ou l'on passera a l'API PRIVEE, la cle sera
+// sensible et il n'y aura rien a deplacer.
+// L'APPEL SE FAIT COTE SERVEUR, jamais depuis le navigateur de Jay.
+const CLE_AVIS_GARANTIS = process.env.CRM_AVIS_GARANTIS_CLE;
+// 'site' aujourd'hui, et rien d'autre : les scopes produits sont abandonnes
+// pour l'instant. La variable existe pour qu'on puisse en ajouter un plus
+// tard sans retoucher le code — mais RIEN ICI NE LES ATTEND.
+const SCOPE_AVIS_GARANTIS = process.env.CRM_AVIS_GARANTIS_SCOPE || 'site';
+// Le secret que n8n presente en en-tete x-crm-secret sur /api/avis/ingerer.
+// DISTINCT de CRM_SECRET_WEBHOOK_MAIL, et c'est deliberé : celui-la protege
+// des appels SORTANTS du CRM vers n8n, celui-ci une porte ENTRANTE, la seule
+// route de l'appli qui ne demande pas de session. Deux directions, deux
+// secrets — une fuite de l'un ne doit pas ouvrir l'autre.
+const SECRET_INGESTION_AVIS = process.env.CRM_SECRET_INGESTION_AVIS;
+// La DATE DE MISE EN SERVICE des taches d'avis, AAAA-MM-JJ. Obligatoire.
+// Voir le commentaire de creerTachesAvis() : sans elle, la premiere collecte
+// creerait une tache pour chacun des 196 avis historiques non-5.
+const AVIS_TACHES_DEPUIS = process.env.CRM_AVIS_TACHES_DEPUIS;
 
 const LONGUEUR_SECRET_MINIMALE = 32;
 
@@ -152,6 +179,47 @@ for (const [nom, url] of [
             "         Le secret, lui, est le meme que les mails : CRM_SECRET_WEBHOOK_MAIL."
         );
     }
+}
+
+// L'onglet Avis, meme politique que tout le reste de cette section : plutot
+// un conteneur qui refuse de demarrer, visible dans le journal, qu'une
+// collecte qui ne part jamais ou une file qui se remplit d'un coup.
+if (!CLE_AVIS_GARANTIS) {
+    refuser(
+        "CRM_AVIS_GARANTIS_CLE est absente ou vide.\n" +
+        "         C'est la cle publique du compte Avis Garantis, celle qui figure\n" +
+        "         dans l'URL de l'API publique. Ajouter la variable dans /root/.env\n" +
+        "         sur le VPS, puis la ligne correspondante au bloc environment: du\n" +
+        "         service crm dans /root/docker-compose.yml."
+    );
+}
+
+if (!SECRET_INGESTION_AVIS || SECRET_INGESTION_AVIS.length < LONGUEUR_SECRET_MINIMALE) {
+    refuser(
+        `CRM_SECRET_INGESTION_AVIS est absente, vide, ou fait moins de ${LONGUEUR_SECRET_MINIMALE} caracteres.\n` +
+        "         C'est le secret que n8n presente en en-tete x-crm-secret pour\n" +
+        "         deposer les avis Google et Trustpilot sur POST /api/avis/ingerer.\n" +
+        "         C'est la SEULE route de l'appli qui ne demande pas de session :\n" +
+        "         son secret doit etre aleatoire, jamais choisi a la main.\n" +
+        "             openssl rand -hex 32\n" +
+        "         Sa valeur ne doit etre affichee nulle part."
+    );
+}
+
+// AAAA-MM-JJ, et une vraie date : '2026-13-45' passerait un test de forme
+// naif et ferait ensuite echouer chaque collecte, en silence.
+if (!/^\d{4}-\d{2}-\d{2}$/.test(AVIS_TACHES_DEPUIS ?? '')
+    || Number.isNaN(Date.parse(`${AVIS_TACHES_DEPUIS}T00:00:00Z`))) {
+    refuser(
+        "CRM_AVIS_TACHES_DEPUIS est absente, vide, ou n'est pas une date AAAA-MM-JJ.\n" +
+        "         C'est la DATE DE MISE EN SERVICE des taches d'avis : seuls les avis\n" +
+        "         posterieurs a cette date creent une tache de rappel. Tous les avis\n" +
+        "         sont importes pour l'affichage, ce reglage ne concerne QUE les taches.\n" +
+        "         Sans elle, la premiere collecte creerait une tache pour chacun des\n" +
+        "         196 avis historiques notes autrement que 5 (releve du 18/08/2026),\n" +
+        "         et la file du jour serait inutilisable.\n" +
+        "         Mettre la date du jour de la mise en service, ex. 2026-08-18."
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -1001,6 +1069,27 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
             )
             : { rows: [] };
 
+        // --- Les AVIS rattaches a cette fiche -------------------------
+        //
+        // Un avis n'est pas un echange avec le SAV, mais c'est bien un mot du
+        // client, date, et souvent celui qui explique tout le reste : voir un
+        // 2 etoiles de la semaine derniere pendant qu'on l'a au telephone
+        // change la conversation. Il a donc sa place dans la timeline.
+        //
+        // Seuls les avis RATTACHES a la main remontent ici — client_id = $1.
+        // Aucune des trois sources ne permet un rattachement automatique, et
+        // les avis orphelins vivent dans l'onglet Avis, pas sur une fiche au
+        // hasard.
+        const avis = await pool.query(
+            `SELECT id, source, note, texte, texte_complet, auteur_nom,
+                    date_avis, url_avis, reponse_vendeur
+               FROM avis
+              WHERE client_id = $1
+              ORDER BY date_avis DESC
+              LIMIT $2`,
+            [id, LIMITE_TIMELINE]
+        );
+
         // --- Deduplication -------------------------------------------
         //
         // n8n inscrit dans interactions.source_evenement_id le PREMIER
@@ -1054,6 +1143,21 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
                 etat: m.etat,
                 envoye_le: m.envoye_le,
                 cle: `s-${m.id}`,
+            })),
+            ...avis.rows.map((a) => ({
+                genre: 'avis',
+                date: a.date_avis,
+                source: a.source,
+                note: a.note,
+                // `contenu` plutot qu'un champ a part : la timeline sait deja
+                // afficher ce nom-la, et le texte d'un avis se lit comme le
+                // texte d'une note.
+                contenu: a.texte,
+                texte_complet: a.texte_complet,
+                auteur_nom: a.auteur_nom,
+                url_avis: a.url_avis,
+                reponse_vendeur: a.reponse_vendeur,
+                cle: `av-${a.id}`,
             })),
             ...commandes.rows.map((o) => ({
                 genre: 'commande',
@@ -2395,6 +2499,743 @@ app.delete('/api/renvois/:id', exigerSession, async (req, res) => {
     }
 });
 
+// ---------------------------------------------------------------------
+// 4 septies. ONGLET AVIS — trois sources, rattachement manuel, taches.
+//
+// CE QUE CE BLOC FAIT, ET CE QU'IL NE FAIT PAS.
+//
+// Trois sources, deux chemins d'entree :
+//   - AVIS GARANTIS : le serveur appelle l'API publique lui-meme, toutes
+//     les 30 minutes. Pas de workflow n8n, pas de cle dans le navigateur.
+//   - GOOGLE et TRUSTPILOT : ils n'ont pas d'API accessible ici, seulement
+//     des mails de notification. n8n les lit et POSTe sur /api/avis/ingerer.
+//     Le CRM ne lit aucune boite mail pour les avis.
+//
+// LE RATTACHEMENT A UNE FICHE N'EST JAMAIS AUTOMATIQUE. Aucune des trois
+// sources ne donne le nom complet, l'e-mail ni le numero de commande — la
+// documentation d'Avis Garantis le dit explicitement pour son API publique,
+// et les mails Google et Trustpilot ne portent qu'un prenom suivi d'une
+// initiale, casse et ponctuation sales (« Jean.louis M. »). Rapprocher
+// « Thierry B. » d'une fiche serait une DEVINETTE, et une devinette fausse
+// accrocherait un avis a 1 etoile au dossier du mauvais client.
+// Ce que le serveur fait a la place : il PROPOSE. Voir /api/avis/:id/candidats.
+// ---------------------------------------------------------------------
+
+const LIMITE_AVIS = 100;
+const LIMITE_TEXTE_AVIS = 10_000;
+const LIMITE_CANDIDATS = 30;
+
+// La liste blanche des sources. Elle vit ICI et nulle part ailleurs cote
+// serveur : la base n'a volontairement aucun CHECK sur `avis.source` (voir
+// db/migrations/007-avis.sql), parce que ce serveur est le SEUL ecrivain de
+// la table — n8n ne parle pas a PostgreSQL pour les avis, il POSTe ici.
+// Cette constante est donc le seul passage. Les libelles francais, eux,
+// vivent cote appli dans src/format.js.
+const SOURCES_AVIS = ['google', 'trustpilot', 'avis_garantis'];
+
+// Filtre de l'ecran, cote serveur, liste blanche — meme forme que les mails.
+const FILTRES_AVIS = ['tous', 'a_traiter', 'a_rattacher'];
+
+// LA NOTE QUI NE DECLENCHE RIEN. Tout le reste — 4 compris, c'est voulu, et
+// meme une note INCONNUE — cree une tache de rappel.
+const NOTE_SANS_TACHE = 5;
+
+// La collecte Avis Garantis. 30 minutes : un avis n'est pas un appel, il
+// n'attend pas a l'autre bout du fil. 48 appels par jour sur une API
+// publique gratuite, c'est negligeable des deux cotes.
+const INTERVALLE_COLLECTE_AVIS = 30 * 60 * 1000;
+// Le premier tour ne part pas au demarrage : un redeploiement ne doit pas
+// declencher une collecte pendant que le conteneur finit de s'installer, et
+// `npm run verifier` charge ce fichier sur le Mac — il n'a rien a appeler.
+const DELAI_PREMIERE_COLLECTE = 60_000;
+const AVIS_GARANTIS_DELAI = 25_000;
+// Garde-fou de boucle : 500 avis par page, 8 pages = 4 000, tres au-dessus
+// des 1 588 rapatriables mesures. On s'arrete de toute facon sur une page
+// vide ; ce plafond n'existe que pour qu'une API qui repondrait toujours la
+// meme page ne fasse pas tourner la boucle indefiniment.
+const AVIS_GARANTIS_PAGES_MAX = 8;
+
+/**
+ * Le dernier releve de la collecte Avis Garantis. EN MEMOIRE, volontairement
+ * pas en base : c'est un indicateur d'exploitation, pas une donnee metier, et
+ * un redemarrage a le droit de l'oublier — le prochain tour le repose.
+ *
+ * `annonces` est le `ratings.total` de l'API. Il compte 1 975 avis quand la
+ * pagination n'en rend que 1 588 : l'ecran affiche les deux, sans arrondir
+ * l'ecart. Voir GET /api/avis.
+ */
+let dernierReleveAvis = null;
+
+/**
+ * Un avis, tel que la base l'attend. Rend { erreur } ou { avis }.
+ *
+ * C'est la porte d'entree COMMUNE aux deux chemins : la collecte Avis
+ * Garantis passe par ici comme les mails relayes par n8n. Une seule
+ * validation, donc une seule chose a relire le jour ou quelque chose entre
+ * de travers.
+ *
+ * `zone` accompagne `date_avis` et n'est PAS un detail : Avis Garantis rend
+ * « 2026-08-17 12:09 », sans fuseau, en heure de Paris ; n8n rend l'horodatage
+ * Gmail en ISO UTC. Les deux sont poses en base par la meme expression SQL
+ *     $n::timestamp AT TIME ZONE $zone
+ * qui convertit sans jamais passer par l'arithmetique de dates de JavaScript.
+ */
+function normaliserAvisRecu(c, { zone }) {
+    const avis = {};
+
+    if (!SOURCES_AVIS.includes(c.source)) {
+        return { erreur: 'source inconnue' };
+    }
+    avis.source = c.source;
+
+    const identifiant = typeof c.source_avis_id === 'string' ? c.source_avis_id.trim() : '';
+    if (identifiant.length === 0 || identifiant.length > 300) {
+        return { erreur: 'identifiant d’avis manquant ou invalide' };
+    }
+    avis.source_avis_id = identifiant;
+
+    // NULL est une valeur legitime, mais c'est un REPLI, pas le cas normal.
+    // La note de chaque avis Google se lit dans le nom de fichier de son
+    // image d'etoiles (verifie le 18/08/2026, y compris dans un mail
+    // groupant plusieurs avis) ; le jour ou Google renomme cet asset, n8n
+    // enverra null plutot que d'inventer. La regle de tache degrade alors
+    // du bon cote — inconnu != 5, donc tache creee.
+    if (c.note === null || c.note === undefined) {
+        avis.note = null;
+    } else if (!Number.isInteger(c.note) || c.note < 1 || c.note > 5) {
+        return { erreur: 'note invalide' };
+    } else {
+        avis.note = c.note;
+    }
+
+    const texte = typeof c.texte === 'string' ? c.texte.trim() : '';
+    if (texte.length > LIMITE_TEXTE_AVIS) return { erreur: 'texte trop long' };
+    avis.texte = texte.length > 0 ? texte : null;
+
+    // DEFAUT A `false`, ET C'EST VOULU. Prétendre qu'un texte est complet
+    // quand il ne l'est pas fait croire a Jay qu'il a lu tout l'avis. Le
+    // contraire ne coute qu'un lien affiche en trop. Seul un appelant qui
+    // SAIT que le texte est entier — la collecte Avis Garantis — envoie true.
+    avis.texte_complet = c.texte_complet === true;
+
+    const auteur = typeof c.auteur_nom === 'string' ? c.auteur_nom.trim() : '';
+    if (auteur.length > 200) return { erreur: 'nom d’auteur trop long' };
+    avis.auteur_nom = auteur.length > 0 ? auteur : null;
+
+    if (typeof c.date_avis !== 'string' || c.date_avis.trim().length === 0) {
+        return { erreur: 'date de l’avis manquante' };
+    }
+    // La forme est verifiee ici, la conversion est faite par PostgreSQL.
+    // En UTC, on EXIGE le Z final : sans lui, « 2026-08-11T13:01:04+02:00 »
+    // serait tronque a sa partie naive et relu comme de l'UTC — deux heures
+    // d'erreur, invisibles a l'oeil.
+    if (zone === 'UTC' && !/Z$/.test(c.date_avis.trim())) {
+        return { erreur: 'date_avis doit etre en ISO UTC, terminee par Z' };
+    }
+    avis.date_avis = c.date_avis.trim();
+    avis.zone = zone;
+
+    // La date de la commande associee — l'`odate` d'Avis Garantis. Elle ne
+    // rattache rien : elle ORDONNE les suggestions de fiches.
+    if (c.date_commande === null || c.date_commande === undefined || c.date_commande === '') {
+        avis.date_commande = null;
+    } else if (!dateValide(c.date_commande)) {
+        return { erreur: 'date de commande invalide' };
+    } else {
+        avis.date_commande = c.date_commande;
+    }
+
+    for (const nom of ['url_avis', 'scope', 'lang', 'reponse_vendeur']) {
+        const valeur = typeof c[nom] === 'string' ? c[nom].trim() : '';
+        if (valeur.length > LIMITE_TEXTE_AVIS) return { erreur: 'texte trop long' };
+        avis[nom] = valeur.length > 0 ? valeur : null;
+    }
+
+    if (c.reponse_le === null || c.reponse_le === undefined || c.reponse_le === '') {
+        avis.reponse_le = null;
+    } else if (!dateValide(c.reponse_le)) {
+        return { erreur: 'date de reponse invalide' };
+    } else {
+        avis.reponse_le = c.reponse_le;
+    }
+
+    // Le payload d'origine, entier — `s`, `tags`, `m` et tout ce que la
+    // documentation ne decrit pas. On le garde, on ne construit RIEN dessus.
+    avis.brut = (c.brut && typeof c.brut === 'object') ? c.brut : null;
+
+    return { avis };
+}
+
+/**
+ * L'upsert. La cle de deduplication est (source, source_avis_id) : les trois
+ * collectes repassent sur les memes avis, et Trustpilot renvoie un mail
+ * entier quand un client MODIFIE son avis — meme identifiant, note nouvelle.
+ *
+ * DEUX POINTS A NE PAS DEFAIRE :
+ *
+ * 1. `client_id` N'EST PAS DANS LE SET. Le rattachement est le geste de Jay ;
+ *    une collecte qui repasse ne doit jamais l'effacer. C'est la raison pour
+ *    laquelle la liste des colonnes mises a jour est ecrite a la main plutot
+ *    que balayee en boucle.
+ *
+ * 2. LE `WHERE` DU DO UPDATE. Sans lui, les 1 588 avis seraient « modifies »
+ *    a chaque tour — maj_le bougerait pour rien et le compteur du releve ne
+ *    voudrait plus rien dire. Avec lui, PostgreSQL ne rend une ligne que si
+ *    quelque chose a reellement change : le RETURNING est donc vide pour un
+ *    avis inchange, ce qui donne des compteurs honnetes.
+ *
+ * `cree_le = maj_le` distingue une creation d'une modification : now() est
+ * stable dans une transaction, les deux sont donc rigoureusement egaux a
+ * l'insertion, et differents des qu'une mise a jour a eu lieu.
+ */
+async function enregistrerAvis(liste) {
+    let nouveaux = 0;
+    let modifies = 0;
+
+    for (const a of liste) {
+        const { rows } = await pool.query(
+            `INSERT INTO avis
+                    (source, source_avis_id, note, texte, texte_complet,
+                     auteur_nom, date_avis, date_commande, url_avis, scope,
+                     lang, reponse_vendeur, reponse_le, brut, maj_le)
+             VALUES ($1, $2, $3, $4, $5,
+                     $6, ($7::timestamp AT TIME ZONE $8), $9, $10, $11,
+                     $12, $13, $14, $15, now())
+             ON CONFLICT (source, source_avis_id) DO UPDATE
+                SET note            = EXCLUDED.note,
+                    texte           = EXCLUDED.texte,
+                    texte_complet   = EXCLUDED.texte_complet,
+                    auteur_nom      = EXCLUDED.auteur_nom,
+                    date_avis       = EXCLUDED.date_avis,
+                    date_commande   = EXCLUDED.date_commande,
+                    url_avis        = EXCLUDED.url_avis,
+                    scope           = EXCLUDED.scope,
+                    lang            = EXCLUDED.lang,
+                    reponse_vendeur = EXCLUDED.reponse_vendeur,
+                    reponse_le      = EXCLUDED.reponse_le,
+                    brut            = EXCLUDED.brut,
+                    maj_le          = now()
+              WHERE (avis.note, avis.texte, avis.texte_complet, avis.auteur_nom,
+                     avis.date_avis, avis.date_commande, avis.url_avis,
+                     avis.scope, avis.lang, avis.reponse_vendeur,
+                     avis.reponse_le, avis.brut)
+                 IS DISTINCT FROM
+                    (EXCLUDED.note, EXCLUDED.texte, EXCLUDED.texte_complet,
+                     EXCLUDED.auteur_nom, EXCLUDED.date_avis,
+                     EXCLUDED.date_commande, EXCLUDED.url_avis,
+                     EXCLUDED.scope, EXCLUDED.lang, EXCLUDED.reponse_vendeur,
+                     EXCLUDED.reponse_le, EXCLUDED.brut)
+          RETURNING id, (cree_le = maj_le) AS creation`,
+            [a.source, a.source_avis_id, a.note, a.texte, a.texte_complet,
+             a.auteur_nom, a.date_avis, a.zone, a.date_commande, a.url_avis,
+             a.scope, a.lang, a.reponse_vendeur, a.reponse_le,
+             a.brut === null ? null : JSON.stringify(a.brut)]
+        );
+        if (rows.length === 0) continue;      // avis deja connu, inchange
+        if (rows[0].creation) nouveaux += 1; else modifies += 1;
+    }
+
+    return { nouveaux, modifies };
+}
+
+/**
+ * LA CREATION DES TACHES. Une seule requete, pour tous les avis et toutes
+ * les sources — appelee apres chaque entree d'avis, quel que soit le chemin.
+ *
+ * =====================================================================
+ * LA DATE DE MISE EN SERVICE N'EST PAS UN CONFORT.
+ *
+ * On importe TOUT pour l'affichage : l'onglet Avis doit montrer l'historique.
+ * On ne cree des taches QUE pour les avis posterieurs a CRM_AVIS_TACHES_DEPUIS.
+ *
+ * Sans ce filtre, la premiere collecte creerait une tache pour chacun des
+ * 196 avis historiques notes autrement que 5 — distribution relevee sur
+ * l'API le 18/08/2026 : 1->32, 2->21, 3->25, 4->118, 5->1779. Jay ouvrirait
+ * sa file du jour sur deux cents rappels a passer a des clients dont
+ * certains ont commande il y a plus d'un an, et la file — le seul ecran qui
+ * dit ce qu'il reste a faire aujourd'hui — perdrait tout sens.
+ *
+ * Meme raisonnement, meme garde-fou que la tache « a_completer » sur appel
+ * recu : infra/n8n-a-completer.md, etape 1.
+ * =====================================================================
+ *
+ * `a.note IS DISTINCT FROM 5` et non `a.note <> 5` : `<>` serait NULL sur une
+ * note inconnue, donc faux, donc AUCUNE tache. Or une note inconnue est
+ * exactement le cas ou il faut aller voir : une note manquante signifie que
+ * l'extraction cote n8n a cesse de fonctionner, pas que l'avis est bon.
+ *
+ * L'IDEMPOTENCE tient a deux verrous plutot qu'un : le NOT EXISTS lit l'etat
+ * courant, l'index unique partiel uq_taches_avis (migration 007) tranche les
+ * courses. Le ON CONFLICT DO NOTHING avale la collision sans faire echouer
+ * tout le lot. Repasser sur le meme avis ne cree jamais une seconde tache,
+ * meme si Jay a deja ferme la premiere.
+ *
+ * `taches.detail` est fige a la creation, comme celui que n8n ecrit pour les
+ * appels : il est assemble ici, en SQL, a partir des colonnes de l'avis. Il
+ * doit rester lisible SANS fiche rattachee — c'est le cas le plus frequent —
+ * et dire ou aller : l'onglet Avis, pas une fiche qui n'existe pas.
+ */
+async function creerTachesAvis() {
+    const { rows } = await pool.query(
+        `INSERT INTO taches (avis_id, client_id, type, detail, priorite, statut)
+         SELECT a.id,
+                a.client_id,
+                'avis',
+                'Avis ' || coalesce(a.note::text, '?') || '/5 · '
+                    || CASE a.source
+                           WHEN 'google'        THEN 'Google'
+                           WHEN 'trustpilot'    THEN 'Trustpilot'
+                           WHEN 'avis_garantis' THEN 'Avis Garantis'
+                           ELSE a.source
+                       END
+                    || coalesce(' · ' || a.auteur_nom, '')
+                    || ' — '
+                    || CASE WHEN a.client_id IS NULL
+                            THEN 'client non identifié : à rattacher dans l''onglet Avis'
+                            ELSE 'à rappeler'
+                       END,
+                CASE WHEN a.note IS NOT NULL AND a.note <= 2 THEN 'haute'
+                     ELSE 'moyenne' END,
+                'a_faire'
+           FROM avis a
+          WHERE a.note IS DISTINCT FROM $1
+            AND a.date_avis >= ($2::date AT TIME ZONE 'Europe/Paris')
+            AND NOT EXISTS (SELECT 1 FROM taches t WHERE t.avis_id = a.id)
+             ON CONFLICT DO NOTHING
+      RETURNING id`,
+        [NOTE_SANS_TACHE, AVIS_TACHES_DEPUIS]
+    );
+    return rows.length;
+}
+
+/**
+ * La collecte Avis Garantis, appelee par la minuterie et par le bouton
+ * « Relever maintenant ».
+ *
+ * =====================================================================
+ * CE QUE LA PAGINATION DE CETTE API FAIT REELLEMENT — mesure le 18/08/2026.
+ *
+ * Sa documentation annonce 1 000 avis par requete et ne decrit AUCUN
+ * parametre de pagination. La mesure dit autre chose, et il faut la
+ * connaitre avant de toucher a cette fonction :
+ *   - sans parametre, elle rend 500 avis, pas 1 000 ;
+ *   - `?page=N` fonctionne, par tranches de 500 : 500, 500, 500, 88 ;
+ *   - `?limit=1000` fonctionne aussi, mais paginé autrement, et les deux
+ *     decoupages NE RENDENT PAS LE MEME ENSEMBLE — 1 588 avis chacun,
+ *     1 696 en les combinant ;
+ *   - `ratings.total` en annonce 1 975.
+ *
+ * L'HISTORIQUE COMPLET EST DONC INACCESSIBLE, et aucun bricolage de
+ * parametres n'y change rien. On s'en tient au decoupage documente le plus
+ * simple — `?page=N` jusqu'a la page vide — et L'ECRAN LE DIT : il affiche
+ * ce qui est en base et ce que l'API annonce, sans masquer l'ecart. Une
+ * liste presentee comme exhaustive alors qu'il en manque 20 % serait un
+ * mensonge de plus mauvaise qualite qu'un chiffre incomplet assume.
+ *
+ * Ne « corrige » pas ce comportement en empilant les deux decoupages pour
+ * gratter 108 avis : ce serait deux fois plus d'appels pour un ensemble
+ * toujours incomplet, et un code que personne ne saurait relire dans six
+ * mois. Si l'historique complet devient necessaire, c'est l'API PRIVEE
+ * qu'il faut, avec ses cles.
+ * =====================================================================
+ *
+ * Un echec — reseau, API a terre, JSON illisible — ne casse rien : il est
+ * journalise, pose dans le releve, et le tour suivant reessaie. Aucun avis
+ * deja en base n'est efface : cette fonction n'ecrit qu'en INSERT/UPDATE.
+ */
+async function collecterAvisGarantis() {
+    const debut = Date.now();
+    const parId = new Map();
+    let annonces = null;
+
+    try {
+        for (let page = 1; page <= AVIS_GARANTIS_PAGES_MAX; page += 1) {
+            const url = `https://api.guaranteed-reviews.com/public/v3/reviews/`
+                + `${encodeURIComponent(CLE_AVIS_GARANTIS)}/`
+                + `${encodeURIComponent(SCOPE_AVIS_GARANTIS)}?page=${page}`;
+
+            const reponse = await fetch(url, {
+                headers: { accept: 'application/json' },
+                signal: AbortSignal.timeout(AVIS_GARANTIS_DELAI),
+            });
+            if (!reponse.ok) throw new Error(`HTTP ${reponse.status}`);
+
+            const charge = await reponse.json();
+            if (annonces === null && Number.isInteger(charge?.ratings?.total)) {
+                annonces = charge.ratings.total;
+            }
+            const page_avis = Array.isArray(charge?.reviews) ? charge.reviews : [];
+            if (page_avis.length === 0) break;
+
+            // La cle de la Map dedoublonne d'une page a l'autre : les deux
+            // decoupages de cette API se recouvrent par endroits.
+            for (const brut of page_avis) {
+                if (brut?.id === undefined || brut?.id === null) continue;
+                parId.set(String(brut.id), brut);
+            }
+        }
+    } catch (err) {
+        console.error('[avis] collecte Avis Garantis impossible :', err.message);
+        dernierReleveAvis = {
+            horodatage: new Date().toISOString(),
+            ok: false, collectes: 0, annonces, nouveaux: 0, modifies: 0, taches: 0,
+        };
+        return dernierReleveAvis;
+    }
+
+    // Traduction du payload vers la forme commune. `c` est le prenom suivi
+    // d'une initiale, `r` la note, `txt` le texte, `date` l'horodatage de
+    // l'avis EN HEURE DE PARIS et sans fuseau, `odate` la date de la commande
+    // associee, `reply`/`rdate` la reponse deja publiee par le vendeur.
+    // `transl`, `s`, `tags`, `m` partent dans `brut` sans etre interpretes.
+    const aEnregistrer = [];
+    for (const brut of parId.values()) {
+        const { erreur, avis } = normaliserAvisRecu({
+            source: 'avis_garantis',
+            source_avis_id: String(brut.id),
+            note: Number.isInteger(brut.r) ? brut.r : null,
+            texte: typeof brut.txt === 'string' ? brut.txt : null,
+            // L'API rend le texte ENTIER, contrairement aux mails Google.
+            texte_complet: true,
+            auteur_nom: typeof brut.c === 'string' ? brut.c : null,
+            date_avis: typeof brut.date === 'string' ? brut.date : null,
+            date_commande: typeof brut.odate === 'string' ? brut.odate : null,
+            // L'API publique ne donne pas d'URL par avis. On n'en invente pas.
+            url_avis: null,
+            scope: SCOPE_AVIS_GARANTIS,
+            lang: typeof brut.lang === 'string' ? brut.lang : null,
+            reponse_vendeur: typeof brut.reply === 'string' ? brut.reply : null,
+            reponse_le: typeof brut.rdate === 'string' ? brut.rdate : null,
+            brut,
+        }, { zone: 'Europe/Paris' });
+
+        // Un avis mal forme est SAUTE, jamais fatal : il ne doit pas priver
+        // Jay des 1 587 autres. Il est journalise pour qu'on sache qu'il
+        // existe.
+        if (erreur) {
+            console.warn(`[avis] avis garantis ${brut.id} ignore : ${erreur}`);
+            continue;
+        }
+        aEnregistrer.push(avis);
+    }
+
+    try {
+        const { nouveaux, modifies } = await enregistrerAvis(aEnregistrer);
+        const taches = await creerTachesAvis();
+        dernierReleveAvis = {
+            horodatage: new Date().toISOString(),
+            ok: true,
+            collectes: aEnregistrer.length,
+            annonces,
+            nouveaux, modifies, taches,
+        };
+        console.log(
+            `[avis] collecte terminee en ${Date.now() - debut} ms : `
+            + `${aEnregistrer.length} avis lus, ${nouveaux} nouveaux, `
+            + `${modifies} mis a jour, ${taches} tache(s) creee(s)`
+        );
+    } catch (err) {
+        console.error('[avis] enregistrement impossible :', err.message);
+        dernierReleveAvis = {
+            horodatage: new Date().toISOString(),
+            ok: false, collectes: aEnregistrer.length, annonces,
+            nouveaux: 0, modifies: 0, taches: 0,
+        };
+    }
+    return dernierReleveAvis;
+}
+
+/**
+ * GET /api/avis?q=&filtre=tous|a_traiter|a_rattacher
+ *
+ * `q` cherche sur l'auteur, le texte de l'avis et le nom de la fiche
+ * rattachee — ILIKE echappe, comme la recherche clients.
+ *
+ * La liste est PLAFONNEE a 100 et le dit (`tronque`) : il y a plus de
+ * 1 500 avis en base, et une page qui essaierait de tous les rendre serait
+ * illisible autant qu'inutile. `total` compte les avis qui REPONDENT AU
+ * FILTRE, pas seulement ceux qui rentrent dans la page.
+ */
+app.get('/api/avis', exigerSession, async (req, res) => {
+    const saisie = String(req.query.q ?? '').trim();
+    const sansRecherche = saisie.length === 0;
+    const motif = echapperLike(saisie);
+
+    const filtre = String(req.query.filtre ?? 'tous');
+    if (!FILTRES_AVIS.includes(filtre)) {
+        return res.status(400).json({ erreur: 'filtre inconnu' });
+    }
+
+    try {
+        const { rows } = await pool.query(
+            `SELECT a.id, a.source, a.source_avis_id, a.note, a.texte,
+                    a.texte_complet, a.auteur_nom, a.date_avis, a.date_commande,
+                    a.client_id, cl.nom AS client_nom, a.url_avis,
+                    a.reponse_vendeur, a.reponse_le,
+                    -- La tache de rappel, si elle est encore ouverte. L'ecran
+                    -- s'en sert pour dire « rappel a passer » sur la carte :
+                    -- sans ca, Jay verrait la tache dans sa file sans savoir
+                    -- ici laquelle des cartes elle designe.
+                    EXISTS (SELECT 1 FROM taches t
+                             WHERE t.avis_id = a.id AND t.statut = 'a_faire')
+                        AS tache_ouverte,
+                    count(*) OVER ()::int AS total
+               FROM avis a
+               LEFT JOIN clients cl ON cl.id = a.client_id
+              WHERE ($2::boolean
+                     OR a.auteur_nom ILIKE '%' || $3 || '%' ESCAPE '\\'
+                     OR a.texte      ILIKE '%' || $3 || '%' ESCAPE '\\'
+                     OR cl.nom       ILIKE '%' || $3 || '%' ESCAPE '\\')
+                AND ($4 = 'tous'
+                     OR ($4 = 'a_traiter'   AND a.note IS DISTINCT FROM $5)
+                     OR ($4 = 'a_rattacher' AND a.client_id IS NULL))
+              ORDER BY a.date_avis DESC, a.id DESC
+              LIMIT $1`,
+            [LIMITE_AVIS, sansRecherche, motif, filtre, NOTE_SANS_TACHE]
+        );
+
+        res.json({
+            avis: rows.map(({ total, ...reste }) => reste),
+            total: rows[0]?.total ?? 0,
+            tronque: rows.length >= LIMITE_AVIS,
+            // Ce que la collecte a vu la derniere fois. `annonces` est le
+            // total revendique par Avis Garantis : l'ecart avec ce qui est
+            // en base est REEL et s'affiche tel quel.
+            releve: dernierReleveAvis,
+        });
+    } catch (err) {
+        console.error('[avis] liste impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * GET /api/avis/:id/candidats — les fiches a PROPOSER pour un rattachement.
+ *
+ * L'idee tient en une phrase : un avis porte la date de la commande qui l'a
+ * declenche (`odate` chez Avis Garantis), et cette date-la ne se retrouve
+ * que chez quelques clients. Ouvrir la liste sur toute la base obligerait
+ * Jay a deviner un nom a partir de « Jean.louis M. » ; l'ouvrir sur les
+ * clients qui ont commande CE JOUR-LA la ramene le plus souvent a trois ou
+ * quatre lignes.
+ *
+ * LA FENETRE EST DE PLUS OU MOINS UN JOUR, et c'est deliberé : l'`odate`
+ * d'Avis Garantis et la `date_commande` de WooCommerce ne sont pas
+ * garanties identiques a la journee pres (fuseaux, heure de la commande,
+ * moment ou l'avis est sollicite). Une fenetre trop etroite ne proposerait
+ * rien du tout les jours de bascule, ce qui est le pire des deux defauts :
+ * une suggestion en trop se voit, une suggestion manquante non.
+ *
+ * CE N'EST QU'UNE SUGGESTION. Rien n'est ecrit ici, la route est en lecture
+ * seule, et le front garde la recherche libre sous la liste.
+ */
+app.get('/api/avis/:id/candidats', exigerSession, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+
+    try {
+        // to_char plutot que la colonne brute : `pg` rend un type `date` en
+        // objet Date JavaScript, cale sur le fuseau du PROCESSUS. Reinjecte
+        // en `$1::date` puis compare a une date calculee en Europe/Paris,
+        // il decalerait d'un jour des que le conteneur ne tourne pas en UTC.
+        // Une chaine AAAA-MM-JJ ne se prete a aucune interpretation.
+        const avis = await pool.query(
+            `SELECT to_char(date_commande, 'YYYY-MM-DD') AS date_commande
+               FROM avis WHERE id = $1`, [id]
+        );
+        if (avis.rows.length === 0) {
+            return res.status(404).json({ erreur: 'avis introuvable' });
+        }
+        const jour = avis.rows[0].date_commande;
+        // Pas de date de commande : aucune suggestion a faire. On le DIT,
+        // plutot que de rendre une liste vide qui se lirait comme « aucun
+        // client n'a commande ce jour-la ».
+        if (jour === null) {
+            return res.json({ date_commande: null, candidats: [] });
+        }
+
+        const { rows } = await pool.query(
+            `SELECT c.id, c.nom, c.email,
+                    o.numero_affiche, o.date_commande, o.total_cts,
+                    (o.date_commande AT TIME ZONE 'Europe/Paris')::date = $1::date
+                        AS jour_exact
+               FROM commandes o
+               JOIN clients c ON c.id = o.client_id
+              WHERE (o.date_commande AT TIME ZONE 'Europe/Paris')::date
+                    BETWEEN $1::date - 1 AND $1::date + 1
+              ORDER BY jour_exact DESC, c.nom, o.date_commande DESC
+              LIMIT $2`,
+            [jour, LIMITE_CANDIDATS]
+        );
+        res.json({ date_commande: jour, candidats: rows });
+    } catch (err) {
+        console.error('[avis] candidats impossibles :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * PATCH /api/avis/:id — le rattachement a une fiche, ET RIEN D'AUTRE.
+ *
+ * `{ client_id: 42 }` rattache, `{ client_id: null }` detache. Aucun autre
+ * champ n'est modifiable : le contenu d'un avis appartient a sa source, le
+ * CRM n'a pas a le reecrire.
+ *
+ * LA TACHE SUIT L'AVIS, dans la meme transaction. Une tache creee sur un
+ * avis orphelin n'a pas de client_id ; la rattacher ensuite la fait
+ * apparaitre sur la fiche, la ou Jay la cherchera pendant l'appel. Sans
+ * cette ligne, l'avis serait rattache et sa tache resterait aveugle.
+ *
+ * La transaction n'est pas decorative : `taches_check` exige qu'une tache
+ * vise une fiche, un numero ou un avis. Detacher les deux lignes dans deux
+ * requetes separees laisserait, entre les deux, un etat ou l'une est a jour
+ * et l'autre non.
+ */
+app.patch('/api/avis/:id', exigerSession, express.json({ limit: '4kb' }), async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+
+    const corps = req.body ?? {};
+    if (!('client_id' in corps)) {
+        return res.status(400).json({ erreur: 'aucun champ a modifier' });
+    }
+    const clientId = corps.client_id ?? null;
+    if (clientId !== null && (!Number.isInteger(clientId) || clientId <= 0)) {
+        return res.status(400).json({ erreur: 'client invalide' });
+    }
+
+    const client = await pool.connect();
+    try {
+        if (!(await verifierFiche(clientId))) {
+            return res.status(400).json({ erreur: 'fiche client introuvable' });
+        }
+
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `UPDATE avis SET client_id = $2, maj_le = now()
+              WHERE id = $1
+          RETURNING id, client_id`,
+            [id, clientId]
+        );
+        if (rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ erreur: 'avis introuvable' });
+        }
+        await client.query(
+            `UPDATE taches SET client_id = $2 WHERE avis_id = $1`,
+            [id, clientId]
+        );
+        await client.query('COMMIT');
+
+        res.json({ ok: true, id, client_id: rows[0].client_id });
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('[avis] rattachement impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    } finally {
+        client.release();
+    }
+});
+
+/**
+ * POST /api/avis/collecter — le bouton « Relever maintenant ».
+ *
+ * La minuterie fait le travail toutes les 30 minutes ; ce bouton existe
+ * parce qu'attendre une demi-heure devant un ecran pour savoir si la
+ * collecte fonctionne est intenable — le premier jour surtout.
+ *
+ * Il rend le releve, y compris quand la collecte a echoue : `ok: false` est
+ * une reponse, pas une erreur HTTP. L'ecran l'affiche tel quel.
+ */
+app.post('/api/avis/collecter', exigerSession, async (req, res) => {
+    const releve = await collecterAvisGarantis();
+    res.json({ ok: true, releve });
+});
+
+/**
+ * POST /api/avis/ingerer — LA SEULE ROUTE DE L'APPLI SANS SESSION.
+ *
+ * C'est n8n qui appelle, pas un navigateur : il lit les mails de
+ * notification Google Business Profile et Trustpilot, en extrait ce qu'il
+ * peut, et POSTe ici. La specification des deux workflows est dans
+ * infra/n8n-avis-mails.md — le CRM ne lit aucune boite mail.
+ *
+ * L'AUTHENTIFICATION est un secret partage dans l'en-tete x-crm-secret,
+ * compare en TEMPS CONSTANT : une comparaison ordinaire s'arrete au premier
+ * caractere different, et la duree de la reponse renseigne alors sur le
+ * prefixe juste. Le secret n'apparait NULLE PART ailleurs — ni journal, ni
+ * message d'erreur, ni reponse.
+ *
+ * Le corps accepte un avis seul ou `{ avis: [...] }` : un mail Google
+ * GROUPE (« CBDOO, vous avez 2 nouveaux avis ») en porte plusieurs, et les
+ * separer en deux appels obligerait n8n a gerer un demi-echec.
+ *
+ * TOLERANCE AUX LIGNES FAUTIVES, et c'est un choix : un avis invalide dans
+ * un lot de trois n'annule pas les deux autres. Le detail par ligne revient
+ * dans la reponse, pour que le workflow n8n puisse le journaliser.
+ */
+app.post('/api/avis/ingerer', express.json({ limit: '256kb' }), async (req, res) => {
+    const presente = req.get('x-crm-secret') ?? '';
+    const attendu = SECRET_INGESTION_AVIS;
+    const octetsPresente = Buffer.from(presente);
+    const octetsAttendu = Buffer.from(attendu);
+    const autorise = octetsPresente.length === octetsAttendu.length
+        && timingSafeEqual(octetsPresente, octetsAttendu);
+    if (!autorise) {
+        console.warn('[avis] ingestion refusee : secret absent ou faux');
+        return res.status(401).json({ erreur: 'non autorise' });
+    }
+
+    const corps = req.body ?? {};
+    const recus = Array.isArray(corps.avis) ? corps.avis
+        : Array.isArray(corps) ? corps
+        : [corps];
+    if (recus.length === 0 || recus.length > 50) {
+        return res.status(400).json({ erreur: 'lot vide ou trop grand' });
+    }
+
+    const valides = [];
+    const resultats = [];
+    for (const brut of recus) {
+        // Les mails n'ont pas de date de commande, et n'ont pas de scope :
+        // ces deux colonnes restent nulles pour Google et Trustpilot.
+        const { erreur, avis } = normaliserAvisRecu(brut ?? {}, { zone: 'UTC' });
+        if (erreur) {
+            resultats.push({ source_avis_id: brut?.source_avis_id ?? null, etat: 'refuse', motif: erreur });
+            continue;
+        }
+        if (avis.source === 'avis_garantis') {
+            resultats.push({ source_avis_id: avis.source_avis_id, etat: 'refuse',
+                motif: 'avis_garantis est collecte par le serveur, pas ingere' });
+            continue;
+        }
+        valides.push(avis);
+        resultats.push({ source_avis_id: avis.source_avis_id, etat: 'accepte' });
+    }
+
+    if (valides.length === 0) {
+        return res.status(400).json({ ok: false, resultats });
+    }
+
+    try {
+        const { nouveaux, modifies } = await enregistrerAvis(valides);
+        const taches = await creerTachesAvis();
+        console.log(
+            `[avis] ingestion : ${valides.length} avis recus, `
+            + `${nouveaux} nouveaux, ${modifies} mis a jour, ${taches} tache(s) creee(s)`
+        );
+        res.json({ ok: true, nouveaux, modifies, taches, resultats });
+    } catch (err) {
+        console.error('[avis] ingestion impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+
 /**
  * GET /api/commandes — les dernieres commandes, en tableau.
  *
@@ -2481,6 +3322,12 @@ app.get('/api/file-du-jour', exigerSession, async (req, res) => {
                     t.client_id, t.numero_inconnu,
                     c.nom AS client_nom, c.ville AS client_ville,
                     COALESCE(c.telephone, t.numero_inconnu) AS numero,
+                    -- La tache d'AVIS n'a ni fiche ni numero : c'est le seul
+                    -- type de la file dont la ligne dominante ne peut pas
+                    -- etre un telephone. Ces trois colonnes lui donnent de
+                    -- quoi se rendre — sans elles, la carte afficherait
+                    -- « numero inconnu » en 19 px pour un avis Trustpilot.
+                    t.avis_id, av.note AS avis_note, av.source AS avis_source,
                     (SELECT count(*)::int
                        FROM vue_appels_tasker a
                       WHERE a.issue = 'manque'
@@ -2493,6 +3340,7 @@ app.get('/api/file-du-jour', exigerSession, async (req, res) => {
                     END AS nb_commandes
                FROM taches t
                LEFT JOIN clients c ON c.id = t.client_id
+               LEFT JOIN avis av ON av.id = t.avis_id
               WHERE t.statut = 'a_faire'
               ORDER BY CASE t.priorite WHEN 'haute' THEN 0 WHEN 'moyenne' THEN 1 ELSE 2 END,
                        nb_appels_manques DESC,
@@ -2611,10 +3459,16 @@ app.get('/api/taches/faites', exigerSession, async (req, res) => {
                     t.client_id, t.numero_inconnu, t.commande_id,
                     c.nom AS client_nom,
                     COALESCE(c.telephone, t.numero_inconnu) AS numero,
-                    i.qualif_probleme, i.qualif_issue, i.qualif_commentaire
+                    i.qualif_probleme, i.qualif_issue, i.qualif_commentaire,
+                    -- Memes trois colonnes que la file : une tache d'avis
+                    -- close doit s'afficher comme elle s'affichait ouverte.
+                    -- Sans elles, la carte de l'historique retomberait sur
+                    -- « numero inconnu » en gros, pour un avis.
+                    t.avis_id, av.note AS avis_note, av.source AS avis_source
                FROM taches t
                LEFT JOIN clients c ON c.id = t.client_id
                LEFT JOIN interactions i ON i.id = t.interaction_id
+               LEFT JOIN avis av ON av.id = t.avis_id
               WHERE t.statut = 'fait'
                 AND t.fait_le >= $1::date::timestamp AT TIME ZONE 'Europe/Paris'
                 AND t.fait_le <  ($1::date + 1)::timestamp AT TIME ZONE 'Europe/Paris'
@@ -3483,8 +4337,32 @@ app.use((req, res) => {
 const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[demarrage] a l'ecoute sur le port ${PORT}`);
     console.log(`[demarrage] cookie de session : Secure=${EN_PRODUCTION}, SameSite=Lax, HttpOnly, 30 jours glissants`);
+    console.log(`[demarrage] avis : collecte Avis Garantis toutes les 30 min, scope '${SCOPE_AVIS_GARANTIS}', taches a partir du ${AVIS_TACHES_DEPUIS}`);
     verifierBase();
 });
+
+// ---------------------------------------------------------------------
+// 6 bis. La minuterie de collecte des avis.
+//
+//    LES DEUX unref() NE SONT PAS DECORATIFS. Sans eux, ces minuteries
+//    retiennent la boucle d'evenements de Node, et deux choses cassent :
+//    `npm run verifier`, qui CHARGE ce fichier et ne rendrait plus la main,
+//    et l'arret propre du conteneur, qui attendrait la fin du delai avant
+//    de sortir. Avec unref(), c'est le serveur HTTP qui tient le processus
+//    en vie — ce qui est exactement son role — et les minuteries suivent.
+//
+//    Le premier tour est DIFFERE d'une minute : au demarrage, le conteneur
+//    a mieux a faire que d'aller chercher 1 500 avis, et un redeploiement
+//    ne doit pas declencher un appel sortant avant meme que la base soit
+//    verifiee.
+//
+//    Rien ici ne s'appuie sur le resultat : une collecte qui echoue est
+//    journalisee et retentee au tour suivant. Voir collecterAvisGarantis().
+// ---------------------------------------------------------------------
+setTimeout(() => {
+    collecterAvisGarantis();
+    setInterval(collecterAvisGarantis, INTERVALLE_COLLECTE_AVIS).unref();
+}, DELAI_PREMIERE_COLLECTE).unref();
 
 // Verification de la base au demarrage : on veut savoir tout de suite, dans
 // le journal du conteneur, si le role, le mot de passe ou le reseau sont

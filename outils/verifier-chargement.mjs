@@ -60,6 +60,15 @@ process.env.CRM_SECRET_WEBHOOK_MAIL ??= 'controle-sans-valeur-secrete';
 process.env.CRM_WEBHOOK_RENVOI_CREER ??= 'https://controle.invalid/webhook-renvoi-creer';
 process.env.CRM_WEBHOOK_RENVOI_MODIFIER ??= 'https://controle.invalid/webhook-renvoi-modifier';
 process.env.CRM_WEBHOOK_RENVOI_SUPPRIMER ??= 'https://controle.invalid/webhook-renvoi-supprimer';
+// Onglet Avis. Le secret d'ingestion doit faire 32 caracteres au moins et la
+// date etre une vraie date AAAA-MM-JJ, sinon server.js sort en 1 et le
+// controle echouerait pour la mauvaise raison.
+// La cle Avis Garantis est factice : ce controle CHARGE le module, il
+// n'appelle aucune API — la premiere collecte est differee d'une minute et
+// sa minuterie est unref(), le processus sort avant.
+process.env.CRM_AVIS_GARANTIS_CLE ??= 'cle-factice-de-controle';
+process.env.CRM_SECRET_INGESTION_AVIS ??= 'controle-ingestion-avis-sans-valeur-secrete';
+process.env.CRM_AVIS_TACHES_DEPUIS ??= '2026-01-01';
 process.env.CRM_PORT = '0';
 
 try {
