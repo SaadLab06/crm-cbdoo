@@ -321,4 +321,20 @@ export const qualifierTache = (id, { probleme, issue, ressenti, commentaire }) =
  * courte par nature — un colis en sort des qu'il est livre. Un champ de
  * recherche sur dix lignes serait du mobilier.
  */
-export const lireColis = () => appelerApi('/api/colis');
+export const lireColis = (avecAnciens = false) =>
+    appelerApi(`/api/colis${avecAnciens ? '?anciens=1' : ''}`);
+
+/**
+ * Barrer une ligne de l'onglet Transporteur, ou la reactiver.
+ *
+ * VALEUR EXPLICITE, pas une bascule : l'appelant dit l'etat voulu, jamais
+ * « inverse ». La route est idempotente, et deux onglets ouverts sur la
+ * meme liste ne peuvent pas s'inverser mutuellement.
+ *
+ * `commandeId` est du TEXTE — commandes.id est l'identifiant WooCommerce,
+ * pas un entier. D'ou l'encodage.
+ */
+export const ecarterColis = (commandeId, ecarte) =>
+    appelerApi(`/api/colis/${encodeURIComponent(commandeId)}`, {
+        methode: 'PATCH', corps: { ecarte },
+    });

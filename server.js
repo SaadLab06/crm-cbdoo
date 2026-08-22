@@ -453,6 +453,10 @@ const LIMITE_COLIS = 200;
 
 app.get('/api/colis', exigerSession, async (req, res) => {
     try {
+        // La bascule « voir aussi les anciens ». Liste blanche implicite :
+        // tout ce qui n'est pas exactement '1' laisse le filtre actif.
+        const avecAnciens = req.query.anciens === '1';
+
         const { rows } = await pool.query(
             // vue_colis porte TOUT ce qui concerne le colis : les deux
             // jointures ne servent qu'a l'affichage — le nom du client, et
@@ -480,19 +484,121 @@ app.get('/api/colis', exigerSession, async (req, res) => {
                     v.numero_affiche, v.transporteur, v.etat, v.pays,
                     COALESCE(v.numero_suivi, cmd.tracking) AS numero_suivi,
                     v.expedie_le, v.dernier_evenement_le,
-                    v.dernier_code, v.dernier_label
+                    v.dernier_code, v.dernier_label,
+                    -- L'ETAT D'AFFICHAGE. Lu depuis commandes, PAS depuis
+                    -- vue_colis : la vue est celle du noeud de taches, et
+                    -- barrer ne doit jamais empecher une tache. Voir la
+                    -- migration 014.
+                    cmd.suivi_ecarte_le,
+                    -- Les deux faits du badge d'anciennete, MEMES QUE DANS
+                    -- LA LISTE CLIENTS : la regle vit dans src/format.js,
+                    -- ici on ne fournit que le compte et le bool_or.
+                    (SELECT count(*)::int FROM commandes o
+                      WHERE o.client_id = v.client_id)        AS nb_commandes,
+                    (SELECT bool_or(o.primo) FROM commandes o
+                      WHERE o.client_id = v.client_id)        AS historique_complet
                FROM vue_colis v
                JOIN commandes cmd ON cmd.id = v.commande_id
                LEFT JOIN clients cl ON cl.id = v.client_id
               WHERE v.etat <> 'livre'
-              ORDER BY v.expedie_le ASC NULLS LAST, v.commande_id
+                -- LE FILTRE J+15. Une ligne qui traine depuis plus de deux
+                -- semaines n'apprend plus rien : elle encombre l'ecran.
+                -- L'AGE SE CALCULE SUR COALESCE(expedie_le, date_commande),
+                -- jamais sur expedie_le seul. expedie_le est RECALCULE
+                -- depuis evenements_woo, purge a 30 jours : il est NULL sur
+                -- les plus vieux colis, et « NULL > x » vaut UNKNOWN, pas
+                -- FALSE. Le filtre les exclurait par accident — bon
+                -- resultat, mauvaise raison — et la bascule ci-dessous les
+                -- ferait disparaitre des DEUX cotes.
+                -- date_commande est NOT NULL et immuable : l'age est
+                -- toujours calculable.
+                AND ($2::boolean
+                     OR COALESCE(v.expedie_le, cmd.date_commande)
+                        > now() - interval '15 days')
+              -- LES LIGNES BARREES EN BAS. false trie avant true : les
+              -- actives d'abord, du depart le plus ancien au plus recent,
+              -- puis les barrees dans le meme ordre. Le haut de l'ecran
+              -- reste ce qui demande une action.
+              ORDER BY (cmd.suivi_ecarte_le IS NOT NULL),
+                       COALESCE(v.expedie_le, cmd.date_commande) ASC,
+                       v.commande_id
               LIMIT $1`,
-            [LIMITE_COLIS]
+            [LIMITE_COLIS, avecAnciens]
         );
-        res.json({ colis: rows, tronque: rows.length >= LIMITE_COLIS });
+
+        // Ce que la bascule ramenerait. Calcule meme quand elle est active
+        // — le libelle du bouton dit alors combien on affiche en plus.
+        const anciens = await pool.query(
+            `SELECT count(*)::int AS n
+               FROM vue_colis v
+               JOIN commandes cmd ON cmd.id = v.commande_id
+              WHERE v.etat <> 'livre'
+                AND COALESCE(v.expedie_le, cmd.date_commande)
+                    <= now() - interval '15 days'`
+        );
+
+        res.json({
+            colis: rows,
+            tronque: rows.length >= LIMITE_COLIS,
+            anciens_masques: anciens.rows[0].n,
+            avec_anciens: avecAnciens,
+        });
     } catch (err) {
         console.error('[colis] liste impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+
+/**
+ * PATCH /api/colis/:commandeId — barrer une ligne de l'onglet Transporteur,
+ * ou la reactiver.
+ *
+ * VALEUR EXPLICITE, JAMAIS UNE BASCULE. Le corps porte { ecarte: true } ou
+ * { ecarte: false } — pas « inverse l'etat actuel ». La route est donc
+ * idempotente, et deux onglets ouverts sur la meme liste ne peuvent pas
+ * s'inverser mutuellement.
+ *
+ * AUCUNE CONFIRMATION, ET C'EST CONFORME A LA REGLE. « Ce qui peut
+ * detruire demande un geste explicite » : barrer ne detruit rien. La ligne
+ * reste visible, la donnee reste intacte, un clic revient en arriere.
+ * C'est un ajout d'information, pas un ecrasement — comme la case
+ * « traite » des Renvois.
+ *
+ * CETTE ROUTE EST LA PREMIERE ECRITURE DE L'APPLI SUR `commandes`. Elle ne
+ * tient qu'a un GRANT AU NIVEAU COLONNE (db/grants.sql, section 6 quater) :
+ * crm_web ne peut ecrire QUE `suivi_ecarte_le`. C'est aussi pourquoi on ne
+ * pose pas `maj_le = now()` ici — le grant l'interdit, et barrer ne modifie
+ * aucune donnee metier.
+ */
+app.patch('/api/colis/:commandeId', exigerSession, express.json({ limit: '1kb' }), async (req, res) => {
+    // commandes.id est du TEXTE (l'identifiant WooCommerce), pas un entier :
+    // pas de identifiant() ici.
+    const commandeId = String(req.params.commandeId ?? '').trim();
+    if (commandeId.length === 0 || commandeId.length > 64) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+
+    const { ecarte } = req.body ?? {};
+    if (typeof ecarte !== 'boolean') {
+        return res.status(400).json({ erreur: 'ecarte doit valoir true ou false' });
+    }
+
+    try {
+        const { rows } = await pool.query(
+            `UPDATE commandes
+                SET suivi_ecarte_le = CASE WHEN $2::boolean THEN now() ELSE NULL END
+              WHERE id = $1
+          RETURNING id, suivi_ecarte_le`,
+            [commandeId, ecarte]
+        );
+        if (rows.length === 0) {
+            return res.status(404).json({ erreur: 'commande introuvable' });
+        }
+        res.json({ commande: rows[0] });
+    } catch (err) {
+        console.error('[colis] ecarter impossible :', err.message);
+        res.status(503).json({ erreur: 'enregistrement impossible' });
     }
 });
 

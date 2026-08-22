@@ -273,6 +273,42 @@ GRANT INSERT, UPDATE, DELETE ON TABLE public.retours TO crm_web;
 
 
 -- ---------------------------------------------------------------------
+-- 6 quater. commandes : LE SEUL GRANT AU NIVEAU COLONNE DU SCHEMA.
+--
+--    `commandes` appartient au webhook du Lot 1. Jusqu'a la migration 014,
+--    crm_web n'y avait que SELECT : l'appli n'avait JAMAIS ecrit sur cette
+--    table. `suivi_ecarte_le` est la premiere — et la seule — colonne
+--    qu'elle y touche.
+--
+--    POURQUOI PAS UN GRANT UPDATE DE TABLE. Il donnerait a l'appli le droit
+--    d'ecraser `statut`, `primo`, `client_id`, `tracking`, `pays` — c'est-a-
+--    dire tout ce que n8n ecrit, et precisement ce que la frontiere entre
+--    les deux existe pour empecher. Un bug de route pourrait alors defaire
+--    en silence le travail d'un workflow.
+--    Le grant colonne dit exactement la verite, et c'est PostgreSQL qui la
+--    fait respecter — pas notre discipline. Meme methode que partout dans
+--    ce chantier : rendre impossible plutot que surveiller.
+--
+--    CE QUE CETTE COLONNE EST : un etat d'AFFICHAGE. Jay barre une ligne de
+--    l'onglet Transporteur qui n'appelle plus d'action — renvoi parti,
+--    remboursement fait, client eu au telephone. Elle reste visible, barree,
+--    en bas de liste, et se reactive d'un clic.
+--    Elle n'est PAS dans vue_colis, et ne doit jamais y entrer : barrer ne
+--    doit pas empecher la tache d'appel a la livraison.
+--
+--    CONSEQUENCE VOULUE : la route PATCH ne peut pas poser maj_le = now(),
+--    le grant le lui interdit. Barrer ne modifie aucune donnee metier, et
+--    maj_le doit continuer de dire quand la COMMANDE a change.
+--
+--    Ce GRANT exige la migration 014. Rejouer ce fichier avant elle
+--    echouerait sur une colonne inexistante — sans degat, tout est en
+--    transaction, mais autant le savoir.
+-- ---------------------------------------------------------------------
+GRANT UPDATE (suivi_ecarte_le) ON TABLE public.commandes TO crm_web;
+
+
+
+-- ---------------------------------------------------------------------
 -- 6 ter. renvois : la DEUXIEME exception DELETE, justifiee ligne a ligne.
 --    Onglet Renvois — le CRM ecrit, il ne lit jamais le Sheet : Jay saisit,
 --    modifie, coche « traite » et supprime dans l'appli ; n8n repercutera

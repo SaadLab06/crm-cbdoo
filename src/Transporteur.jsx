@@ -35,24 +35,46 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
-import { lireColis } from './api.js';
-import { Badge, Carte, TitreSection, Th, Td, Vide } from './composants.jsx';
-import { dateHeure, ageDepuis, libelleTransporteur, libellePays } from './format.js';
+import { lireColis, ecarterColis } from './api.js';
+import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire } from './composants.jsx';
+import {
+    dateHeure, ageDepuis, libelleTransporteur, libellePays, badgeFidelite,
+} from './format.js';
 
 export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(false);
+    const [avecAnciens, setAvecAnciens] = useState(false);
+    const [erreurAction, setErreurAction] = useState(null);
 
     const charger = useCallback(async () => {
         try {
-            const d = await lireColis();
+            const d = await lireColis(avecAnciens);
             setDonnees(d);
             setEchec(false);
         } catch (err) {
             if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
             setEchec(true);
         }
-    }, [surErreurDonnees]);
+    }, [avecAnciens, surErreurDonnees]);
+
+    /**
+     * Barrer ou reactiver. PAS D'OPTIMISME — meme regle que la case
+     * « traite » des Renvois : on recharge apres la reponse, y compris en
+     * cas d'echec, pour que l'ecran revienne a l'etat REEL de la base.
+     * Barrer optimiste puis echouer laisserait Jay croire qu'il a traite une
+     * ligne qui reviendra demain.
+     */
+    async function basculerEcarte(commandeId, ecarte) {
+        setErreurAction(null);
+        try {
+            await ecarterColis(commandeId, ecarte);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setErreurAction('La ligne n’a pas pu être modifiée — réessayez.');
+        }
+        await charger();
+    }
 
     useEffect(() => { charger(); }, [charger]);
 
@@ -85,6 +107,20 @@ export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
                 aucun retard.
             </p>
 
+            {/* LA BASCULE DE L'AGE, ET RIEN D'AUTRE. Elle ne concerne PAS
+                les lignes barrees, qui restent visibles en permanence, en
+                bas de liste. Deux mecanismes independants : l'un cache ce
+                qui est vieux, l'autre marque ce qui est traite. */}
+            {donnees && (donnees.anciens_masques > 0 || avecAnciens) && (
+                <BoutonSecondaire onClick={() => setAvecAnciens((v) => !v)}>
+                    {avecAnciens
+                        ? 'Masquer les colis de plus de 15 jours'
+                        : `Voir aussi les colis de plus de 15 jours (${donnees.anciens_masques})`}
+                </BoutonSecondaire>
+            )}
+
+            {erreurAction && <Vide>{erreurAction}</Vide>}
+
             {echec && (
                 <Vide>Les colis n’ont pas pu être chargés — réessayez.</Vide>
             )}
@@ -108,6 +144,7 @@ export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
                                 <Th>Expédié le</Th>
                                 <Th>Depuis</Th>
                                 <Th>Dernier événement</Th>
+                                <Th> </Th>
                             </tr>
                         </thead>
                         <tbody>
@@ -116,6 +153,7 @@ export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
                                     key={`${c.commande_id}-${c.transporteur}-${c.numero_suivi ?? ''}`}
                                     colis={c}
                                     surOuvrirFiche={surOuvrirFiche}
+                                    surBasculerEcarte={basculerEcarte}
                                 />
                             ))}
                         </tbody>
@@ -133,7 +171,9 @@ export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
     );
 }
 
-function Ligne({ colis, surOuvrirFiche }) {
+function Ligne({ colis, surOuvrirFiche, surBasculerEcarte }) {
+    const ecarte = colis.suivi_ecarte_le !== null && colis.suivi_ecarte_le !== undefined;
+    const fidelite = badgeFidelite(colis.nb_commandes, colis.historique_complet);
     const sansSuiviDetaille = colis.transporteur === 'colissimo';
     // dernier_label est le libelle rendu par le transporteur ; dernier_code
     // est son code brut. On prefere le libelle, et on retombe sur le code
@@ -143,7 +183,12 @@ function Ligne({ colis, surOuvrirFiche }) {
     const age = ageDepuis(colis.expedie_le);
 
     return (
-        <tr>
+        /* BARRE, PAS MASQUE. La ligne reste lisible : si le colis rebouge,
+           Jay le voit encore. Le trait et l'attenuation disent « je n'ai
+           plus rien a faire ici », pas « ceci n'existe plus ».
+           L'ordre du serveur les met en bas — le haut de l'ecran garde ce
+           qui demande une action. */
+        <tr style={ecarte ? styles.ligneEcartee : null}>
             <Td>
                 {colis.client_id
                     ? <button
@@ -156,6 +201,18 @@ function Ligne({ colis, surOuvrirFiche }) {
                     /* Une commande peut avoir perdu son client (FK en
                        ON DELETE SET NULL). Le colis reste a suivre. */
                     : <span style={styles.absent}>Sans fiche</span>}
+                {/* MEME REGLE QUE LA FICHE ET LA LISTE CLIENTS, MEME
+                    FONCTION. Sous le nom plutot qu'en colonne : le tableau
+                    en porte deja huit, et l'information tient en deux mots.
+                    Aucun seuil de fidelite — le fait, pas le verdict. */}
+                {colis.client_id && (
+                    <div style={styles.fidelite}>
+                        <Badge ton={fidelite.ton}>{fidelite.texte}</Badge>
+                        {fidelite.precision && (
+                            <span style={styles.absent}>{fidelite.precision}</span>
+                        )}
+                    </div>
+                )}
             </Td>
 
             <Td style={styles.mono}>{colis.numero_affiche ?? colis.commande_id}</Td>
@@ -221,11 +278,35 @@ function Ligne({ colis, surOuvrirFiche }) {
                             Aucun scan du transporteur pour l’instant
                           </span>}
             </Td>
+
+            {/* UN CLIC, SANS CONFIRMATION, ET C'EST CONFORME A LA REGLE.
+                « Ce qui peut detruire demande un geste explicite » : barrer
+                ne detruit rien. La ligne reste, la donnee reste, le meme
+                bouton revient en arriere. Demander une confirmation ici
+                userait le geste et rendrait suspects ceux qui en meritent
+                une. */}
+            <Td>
+                <BoutonSecondaire
+                    onClick={() => surBasculerEcarte(colis.commande_id, !ecarte)}
+                    title={ecarte
+                        ? 'Remettre cette ligne dans les colis à suivre'
+                        : 'Barrer : plus rien à faire sur ce colis'}
+                >
+                    {ecarte ? 'Réactiver' : 'Barrer'}
+                </BoutonSecondaire>
+            </Td>
         </tr>
     );
 }
 
 const styles = {
+    // BARRE ET ATTENUE, pas masque. Le trait traverse la ligne entiere ;
+    // l'opacite la fait reculer sans la rendre illisible — Jay doit pouvoir
+    // la relire d'un coup d'oeil si le colis rebouge.
+    ligneEcartee: { textDecoration: 'line-through', opacity: 0.5 },
+    // Sous le nom, comme dans l'onglet Clients : une precision sur la
+    // ligne, pas une colonne de plus.
+    fidelite: { display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 },
     compte: { font: `600 13px ${font}`, color: C.soft },
     chapeau: {
         margin: '0 0 18px', font: `400 14px ${font}`, color: C.soft,

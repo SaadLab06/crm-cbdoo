@@ -117,6 +117,35 @@ ORDER BY ecart, objet, privilege;
 
 
 -- ---------------------------------------------------------------------
+-- 3 bis. LE GRANT AU NIVEAU COLONNE — invisible du verdict ci-dessus.
+--
+--    has_table_privilege() ne voit QUE les droits de table : un GRANT
+--    colonne ne l'y fait pas apparaitre, ni en MANQUANT ni en EN TROP. Le
+--    verdict de la section 3 est donc muet sur `commandes.suivi_ecarte_le`,
+--    et c'est pour cela que ce controle existe a part.
+--
+--    ATTENDU : la premiere colonne a true, LES QUATRE AUTRES A FALSE.
+--    Ce sont les false qui comptent — ils prouvent que l'appli ne peut
+--    ecrire QUE cette colonne sur une table dont elle n'est pas
+--    proprietaire. Un seul a true veut dire qu'un GRANT UPDATE de table a
+--    ete pose quelque part, et il faut le reprendre :
+--        REVOKE UPDATE ON TABLE public.commandes FROM crm_web;
+--        GRANT UPDATE (suivi_ecarte_le) ON TABLE public.commandes TO crm_web;
+-- ---------------------------------------------------------------------
+SELECT
+    has_column_privilege('crm_web','public.commandes','suivi_ecarte_le','UPDATE')
+        AS ecrit_suivi_ecarte_le,
+    has_column_privilege('crm_web','public.commandes','statut','UPDATE')
+        AS ecrit_statut_NE_DOIT_PAS,
+    has_column_privilege('crm_web','public.commandes','primo','UPDATE')
+        AS ecrit_primo_NE_DOIT_PAS,
+    has_column_privilege('crm_web','public.commandes','tracking','UPDATE')
+        AS ecrit_tracking_NE_DOIT_PAS,
+    has_table_privilege('crm_web','public.commandes','UPDATE')
+        AS update_de_table_NE_DOIT_PAS;
+
+
+-- ---------------------------------------------------------------------
 -- 4. Verdict — sequences. Zero ligne = conforme.
 -- ---------------------------------------------------------------------
 WITH attendu (seq, priv) AS (
