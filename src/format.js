@@ -224,13 +224,33 @@ export const ISSUES_APPEL = [
 ];
 
 /**
+ * LE RESSENTI DU CLIENT — quatrieme question du panneau, et DIMENSION
+ * DISTINCTE de l'issue.
+ *
+ * « Probleme resolu » + « client mecontent » est frequent, et c'est le cas
+ * qui compte le plus : le SAV a fait son travail, la personne reste
+ * fachee. Il n'etait pas representable dans ISSUES_APPEL, qui dit ou en
+ * est LE PROBLEME. Celle-ci dit ou en est LE CLIENT.
+ *
+ * FACULTATIVE, contrairement aux deux autres. Jay ne sait pas toujours —
+ * un client expeditif, un message laisse, un demarcheur. L'obliger
+ * produirait des clics au hasard : on croirait mesurer un ressenti, on
+ * mesurerait une contrainte d'interface. L'absence se lit « je ne sais
+ * pas », jamais « neutre ».
+ */
+export const RESSENTIS_APPEL = [
+    { valeur: 'satisfait', texte: 'Client satisfait' },
+    { valeur: 'mecontent', texte: 'Client mécontent' },
+];
+
+/**
  * Les badges affiches sur la fiche et l'onglet Telephone. Rien tant que
  * l'appel n'est pas qualifie : les emplacements restent simplement vides.
  *
  * Meme regle que statutCommande : une valeur inconnue s'affiche BRUTE en ton
  * neutre plutot que de casser l'ecran ou de disparaitre.
  */
-export function badgesQualification(probleme, issue) {
+export function badgesQualification(probleme, issue, ressenti) {
     const badges = [];
     if (probleme) {
         const connu = PROBLEMES_APPEL.find((p) => p.valeur === probleme);
@@ -243,6 +263,19 @@ export function badgesQualification(probleme, issue) {
             resolu: { texte: 'Problème résolu', ton: 'sage' },
             en_cours: { texte: 'Problème toujours en cours', ton: 'amber' },
         }[issue] ?? { texte: issue, ton: 'ink' });
+    }
+    // EN DERNIER, ET SEULEMENT S'IL EXISTE. Le champ est facultatif :
+    // l'emplacement reste vide plutot que d'afficher un « ressenti
+    // inconnu » qui ferait croire a une donnee manquante alors que c'est
+    // une reponse legitime.
+    // Le ton dit le client, pas le dossier : un « resolu » vert peut donc
+    // voisiner un « mecontent » rouge, et c'est tout l'interet de la
+    // quatrieme question — les deux badges disent deux choses vraies.
+    if (ressenti) {
+        badges.push({
+            satisfait: { texte: 'Client satisfait', ton: 'sage' },
+            mecontent: { texte: 'Client mécontent', ton: 'red' },
+        }[ressenti] ?? { texte: ressenti, ton: 'ink' });
     }
     return badges;
 }

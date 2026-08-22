@@ -121,7 +121,7 @@ function LigneAppel({ appel, surOuvrirFiche }) {
 
             <Td>
                 {(() => {
-                    const badges = badgesQualification(appel.probleme, appel.issue_qualification);
+                    const badges = badgesQualification(appel.probleme, appel.issue_qualification, appel.ressenti);
                     if (badges.length === 0) return <span style={styles.absent}>—</span>;
                     return (
                         <>

@@ -300,9 +300,14 @@ export const modifierTache = (id, statut) =>
  * tache qualifiable — la cloture et la qualification sont une seule ecriture,
  * transactionnelle cote serveur.
  */
-export const qualifierTache = (id, { probleme, issue, commentaire }) =>
+export const qualifierTache = (id, { probleme, issue, ressenti, commentaire }) =>
     appelerApi(`/api/taches/${id}/qualifier`, {
-        methode: 'POST', corps: { probleme, issue, commentaire },
+        // `ressenti` est FACULTATIF et voyage tel quel, chaine vide comprise :
+        // le serveur normalise '' en NULL. Ne pas l'omettre du corps quand il
+        // est vide — la destructuration explicite de cette signature est ce
+        // qui garantit qu'un champ nouveau ne se perde pas en silence, et
+        // c'est exactement ce qui a failli arriver le 22/08/2026.
+        methode: 'POST', corps: { probleme, issue, ressenti, commentaire },
     });
 
 // ---------------------------------------------------------------------

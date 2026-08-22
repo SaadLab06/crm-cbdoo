@@ -54,7 +54,7 @@ import { plusRecent } from './pouls.js';
 import {
     telephoneLisible, dateCourte, dateHeure, detailTache, typeTache,
     sourceAvis, etoilesAvis, couleurNoteAvis,
-    badgesQualification, PROBLEMES_APPEL, ISSUES_APPEL,
+    badgesQualification, PROBLEMES_APPEL, ISSUES_APPEL, RESSENTIS_APPEL,
 } from './format.js';
 
 /**
@@ -660,7 +660,8 @@ function LigneTache({ tache, faite, surBasculer, surOuvrir, panneau }) {
                 sans qualification (avant la migration 005, ou type non
                 qualifiable) n'affiche simplement rien. */}
             {faite && (() => {
-                const badges = badgesQualification(tache.qualif_probleme, tache.qualif_issue);
+                const badges = badgesQualification(tache.qualif_probleme, tache.qualif_issue,
+                                                  tache.qualif_ressenti);
                 if (badges.length === 0 && !tache.qualif_commentaire) return null;
                 return (
                     <div style={styles.qualifClose}>
@@ -701,21 +702,38 @@ function LigneTache({ tache, faite, surBasculer, surOuvrir, panneau }) {
  *
  * Se corrige d'un clic : choisir un autre bouton remplace le choix, il n'y a
  * pas d'etat coche/decoche a comprendre.
+ *
+ * `retirable` — POUR LES CHOIX FACULTATIFS SEULEMENT. Recliquer le bouton
+ * actif le desactive et revient a « pas de reponse ».
+ * Un facultatif qui devient irreversible au premier clic n'est plus
+ * facultatif : Jay clique « mecontent » par erreur et n'a plus aucun moyen
+ * de revenir a « je ne sais pas ». Il ne lui resterait qu'a annuler tout le
+ * panneau et a le rouvrir.
+ * VOLONTAIREMENT PAS ACTIF PAR DEFAUT : sur « Probleme » et « Issue », qui
+ * sont obligatoires, pouvoir tout deselectionner n'offrirait qu'une facon
+ * de bloquer « Valider » sans comprendre pourquoi.
  */
-function ChoixBoutons({ options, valeur, surChoisir, enCours }) {
+function ChoixBoutons({ options, valeur, surChoisir, enCours, retirable = false }) {
     return (
         <div style={styles.groupeChoix} role="radiogroup">
-            {options.map((o) => (
-                <button
-                    key={o.valeur}
-                    type="button"
-                    onClick={() => surChoisir(o.valeur)}
-                    disabled={enCours}
-                    role="radio"
-                    aria-checked={valeur === o.valeur}
-                    style={valeur === o.valeur ? styles.choixActif : styles.choix}
-                >{o.texte}</button>
-            ))}
+            {options.map((o) => {
+                const actif = valeur === o.valeur;
+                return (
+                    <button
+                        key={o.valeur}
+                        type="button"
+                        onClick={() => surChoisir(actif && retirable ? '' : o.valeur)}
+                        disabled={enCours}
+                        role="radio"
+                        aria-checked={actif}
+                        // Le titre n'apparait qu'au survol, mais il est le
+                        // seul endroit ou le comportement est ecrit : sans
+                        // lui, la deselection ne se decouvre que par accident.
+                        title={actif && retirable ? 'Cliquer à nouveau pour retirer' : undefined}
+                        style={actif ? styles.choixActif : styles.choix}
+                    >{o.texte}</button>
+                );
+            })}
         </div>
     );
 }
@@ -735,6 +753,9 @@ function ChoixBoutons({ options, valeur, surChoisir, enCours }) {
 function PanneauQualification({ tache, surValidee, surAnnuler, surErreurDonnees }) {
     const [probleme, setProbleme] = useState('');
     const [issue, setIssue] = useState('');
+    // FACULTATIF : '' est une reponse valable, pas un formulaire incomplet.
+    // Il ne figure donc PAS dans `pret` ci-dessous.
+    const [ressenti, setRessenti] = useState('');
     const [commentaire, setCommentaire] = useState('');
     const [enCours, setEnCours] = useState(false);
     const [erreur, setErreur] = useState(null);
@@ -747,7 +768,8 @@ function PanneauQualification({ tache, surValidee, surAnnuler, surErreurDonnees 
         setEnCours(true);
         setErreur(null);
         try {
-            const { tache: maj } = await qualifierTache(tache.id, { probleme, issue, commentaire });
+            const { tache: maj } = await qualifierTache(
+                tache.id, { probleme, issue, ressenti, commentaire });
             surValidee(maj);
         } catch (err) {
             if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
@@ -777,6 +799,22 @@ function PanneauQualification({ tache, surValidee, surAnnuler, surErreurDonnees 
                 valeur={issue}
                 surChoisir={setIssue}
                 enCours={enCours}
+            />
+
+            {/* TROISIEME QUESTION, ENTRE ISSUE ET COMMENTAIRE.
+                Deux dimensions differentes : l'issue dit ou en est LE
+                PROBLEME, celle-ci ou en est LE CLIENT. « Resolu » +
+                « mecontent » est frequent, et c'est le cas qui compte le
+                plus — un troisieme bouton dans Issue aurait force a choisir
+                entre les deux et perdu l'information a chaque fois.
+                `retirable` : voir ChoixBoutons. */}
+            <div style={styles.panneauEtiquette}>Ressenti client (facultatif)</div>
+            <ChoixBoutons
+                options={RESSENTIS_APPEL}
+                valeur={ressenti}
+                surChoisir={setRessenti}
+                enCours={enCours}
+                retirable
             />
 
             <label style={styles.panneauChampCommentaire}>

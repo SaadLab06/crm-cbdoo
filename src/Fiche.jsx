@@ -797,7 +797,7 @@ function Timeline({ entrees }) {
                                 reste vide, il se remplira sans retoucher cet
                                 ecran. */}
                             <span style={styles.qualification}>
-                                {badgesQualification(e.probleme, e.issue_qualification)
+                                {badgesQualification(e.probleme, e.issue_qualification, e.ressenti)
                                     .map((b, j) => <Badge key={j} ton={b.ton}>{b.texte}</Badge>)}
                             </span>
                         </div>

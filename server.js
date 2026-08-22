@@ -1068,7 +1068,8 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
         const interactions = await pool.query(
             `SELECT id, type, date_interaction, duree_sec, contenu,
                     envoye_auto, source_evenement_id,
-                    qualif_probleme, qualif_issue, qualif_commentaire
+                    qualif_probleme, qualif_issue, qualif_commentaire,
+                    qualif_ressenti
                FROM interactions
               WHERE client_id = $1
               ORDER BY date_interaction DESC
@@ -1198,6 +1199,7 @@ app.get('/api/clients/:id', exigerSession, async (req, res) => {
                 // deja pris par les appels de la vue, d'ou le suffixe.
                 probleme: i.qualif_probleme,
                 issue_qualification: i.qualif_issue,
+                ressenti: i.qualif_ressenti,
                 commentaire: i.qualif_commentaire,
                 cle: `i-${i.id}`,
             })),
@@ -1300,6 +1302,7 @@ app.get('/api/appels', exigerSession, async (req, res) => {
             `SELECT i.id, i.type, i.date_interaction, i.duree_sec, i.contenu,
                     i.source_evenement_id, i.client_id, i.numero_inconnu,
                     i.qualif_probleme, i.qualif_issue, i.qualif_commentaire,
+                    i.qualif_ressenti,
                     c.nom AS client_nom,
                     COALESCE(c.telephone, i.numero_inconnu) AS numero
                FROM interactions i
@@ -1338,6 +1341,7 @@ app.get('/api/appels', exigerSession, async (req, res) => {
                 client_nom: i.client_nom,
                 probleme: i.qualif_probleme,
                 issue_qualification: i.qualif_issue,
+                ressenti: i.qualif_ressenti,
                 commentaire: i.qualif_commentaire,
             })),
             ...appels.rows
@@ -1358,6 +1362,7 @@ app.get('/api/appels', exigerSession, async (req, res) => {
                     // existe pas encore — elle arrive avec l'interaction n8n.
                     probleme: null,
                     issue_qualification: null,
+                    ressenti: null,
                     commentaire: null,
                 })),
         ].sort((x, y) => new Date(y.date) - new Date(x.date));
@@ -3535,6 +3540,7 @@ app.get('/api/taches/faites', exigerSession, async (req, res) => {
                     c.nom AS client_nom,
                     COALESCE(c.telephone, t.numero_inconnu) AS numero,
                     i.qualif_probleme, i.qualif_issue, i.qualif_commentaire,
+                    i.qualif_ressenti,
                     -- Memes trois colonnes que la file : une tache d'avis
                     -- close doit s'afficher comme elle s'affichait ouverte.
                     -- Sans elles, la carte de l'historique retomberait sur
@@ -4244,6 +4250,11 @@ app.patch('/api/taches/:id', exigerSession, express.json({ limit: '4kb' }), asyn
 // le panneau est obligatoire et les six autres motifs presupposent un client.
 const PROBLEMES_APPEL = ['livraison', 'produits', 'information', 'grattage', 'paiement', 'satisfaction', 'autre', 'sans_suite'];
 const ISSUES_APPEL = ['resolu', 'en_cours'];
+// L'ETAT DU CLIENT, dimension distincte de l'etat du probleme. « Resolu »
+// + « mecontent » est un cas frequent et important, non representable dans
+// ISSUES_APPEL — d'ou une quatrieme question et non un troisieme bouton.
+// FACULTATIF, contrairement aux deux listes ci-dessus : voir la validation.
+const RESSENTIS_APPEL = ['satisfait', 'mecontent'];
 
 /**
  * POST /api/taches/:id/qualifier — le panneau « Je suis en train d'appeler
@@ -4298,6 +4309,27 @@ app.post('/api/taches/:id/qualifier', exigerSession, express.json({ limit: '32kb
     }
     const commentaire = (brut ?? '').trim().slice(0, LONGUEUR_NOTE_MAX) || null;
 
+    // *** FACULTATIF — NE PAS RECOPIER LE TEST DE probleme ET issue. ***
+    // Ceux-la sont obligatoires et se testent en une ligne :
+    //     if (!LISTE.includes(x)) return 400
+    // Appliquee a `ressenti`, cette forme le rendrait OBLIGATOIRE en
+    // silence : `[].includes(undefined)` est faux, donc toute validation
+    // sans ressenti tomberait en 400 — et le panneau garderait la saisie
+    // de Jay a l'ecran sans qu'il comprenne ce qu'on lui reproche.
+    // On normalise donc l'absence en NULL D'ABORD, et on ne verifie la
+    // liste QUE si une valeur est presente.
+    // NULL veut dire « Jay ne sait pas », pas « neutre » : l'obliger
+    // produirait des clics au hasard, c'est-a-dire des donnees pires que
+    // pas de donnees.
+    const ressentiBrut = req.body?.ressenti;
+    const ressenti = (ressentiBrut === undefined || ressentiBrut === null
+                      || ressentiBrut === '')
+        ? null
+        : ressentiBrut;
+    if (ressenti !== null && !RESSENTIS_APPEL.includes(ressenti)) {
+        return res.status(400).json({ erreur: 'ressenti invalide' });
+    }
+
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
@@ -4339,9 +4371,10 @@ app.post('/api/taches/:id/qualifier', exigerSession, express.json({ limit: '32kb
         if (interactionId !== null) {
             await client.query(
                 `UPDATE interactions
-                    SET qualif_probleme = $2, qualif_issue = $3, qualif_commentaire = $4
+                    SET qualif_probleme = $2, qualif_issue = $3,
+                        qualif_commentaire = $4, qualif_ressenti = $5
                   WHERE id = $1`,
-                [interactionId, probleme, issue, commentaire]
+                [interactionId, probleme, issue, commentaire, ressenti]
             );
         } else {
             // interactions_check exige client_id OU numero_inconnu OU
@@ -4351,10 +4384,12 @@ app.post('/api/taches/:id/qualifier', exigerSession, express.json({ limit: '32kb
             const creee = await client.query(
                 `INSERT INTO interactions
                      (client_id, numero_inconnu, type,
-                      qualif_probleme, qualif_issue, qualif_commentaire)
-                 VALUES ($1, $2, 'note_vocale', $3, $4, $5)
+                      qualif_probleme, qualif_issue, qualif_commentaire,
+                      qualif_ressenti)
+                 VALUES ($1, $2, 'note_vocale', $3, $4, $5, $6)
                  RETURNING id`,
-                [tache.client_id, tache.numero_inconnu, probleme, issue, commentaire]
+                [tache.client_id, tache.numero_inconnu, probleme, issue,
+                 commentaire, ressenti]
             );
             interactionId = creee.rows[0].id;
         }
