@@ -855,6 +855,17 @@ app.get('/api/clients', exigerSession, async (req, res) => {
                         AS nb_commandes,
                     (SELECT max(o.date_commande) FROM commandes o WHERE o.client_id = c.id)
                         AS derniere_commande,
+                    -- LE CRM TIENT-IL LA PREMIERE COMMANDE DE CE CLIENT ?
+                    -- primo est calcule par le Lot 1 depuis l'historique
+                    -- WOOCOMMERCE, pas depuis la presence en base : une seule
+                    -- commande primo suffit donc a dire que nb_commandes est
+                    -- EXACT. Aucune, et c'est un PLANCHER — le client
+                    -- commandait avant l'ouverture du filtre d'entree
+                    -- (22/08/2026, voir infra/points-ouverts.md).
+                    -- Rend NULL sur un client sans commande ; badgeFidelite()
+                    -- traite ce cas en premier, avant de regarder ce booleen.
+                    (SELECT bool_or(o.primo) FROM commandes o WHERE o.client_id = c.id)
+                        AS historique_complet,
                     -- Statut de la commande la plus recente. Sous-requete
                     -- plutot que jointure : une jointure sur « la derniere »
                     -- demanderait un DISTINCT ON ou une fenetre, illisible

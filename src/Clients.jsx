@@ -17,6 +17,7 @@ import { rechercherClients } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide } from './composants.jsx';
 import {
     telephoneLisible, motifTelephone, dateCourte, euros, statutCommande,
+    badgeFidelite,
 } from './format.js';
 
 export default function Clients({ surOuvrirFiche, surErreurDonnees }) {
@@ -141,6 +142,7 @@ function LigneClient({ client, surOuvrir }) {
     const statut = client.derniere_commande_statut
         ? statutCommande(client.derniere_commande_statut)
         : null;
+    const fidelite = badgeFidelite(client.nb_commandes, client.historique_complet);
 
     return (
         <tr
@@ -151,6 +153,19 @@ function LigneClient({ client, surOuvrir }) {
         >
             <Td style={{ fontWeight: 700 }}>
                 {client.nom}
+                {/* MEME REGLE QUE SUR LA FICHE, MEME FONCTION. La liste
+                    n'a pas les commandes du client : le serveur lui rend
+                    nb_commandes et historique_complet (bool_or(primo)),
+                    la fiche les derive des lignes qu'elle a deja. Deux
+                    facons d'obtenir les MEMES DEUX FAITS, mais une seule
+                    implementation de la REGLE — c'est elle qui pouvait
+                    diverger, pas un count. */}
+                <div style={styles.fidelite}>
+                    <Badge ton={fidelite.ton}>{fidelite.texte}</Badge>
+                    {fidelite.precision && (
+                        <span style={styles.absent}>{fidelite.precision}</span>
+                    )}
+                </div>
                 {client.trouve_par_commande && (
                     <div style={styles.viaCommande}>
                         via la commande {client.trouve_par_commande}
@@ -231,6 +246,11 @@ function CommandeOrpheline({ commande }) {
 }
 
 const styles = {
+    // Sous le nom, comme « via la commande… » : une precision sur la ligne,
+    // pas une colonne de plus. Le tableau n'a pas besoin de s'elargir pour
+    // porter deux mots.
+    fidelite: { display: 'flex', alignItems: 'center', gap: 6, marginTop: 4,
+                fontWeight: 400 },
     page: { maxWidth: 1120, margin: '0 auto', padding: '28px 24px 48px' },
     champ: {
         font: `14px ${font}`, color: C.ink, padding: '9px 13px',

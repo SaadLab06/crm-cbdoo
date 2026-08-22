@@ -38,6 +38,7 @@ import FormulaireTache from './FormulaireTache.jsx';
 import ChampSms from './ChampSms.jsx';
 import {
     telephoneLisible, motifTelephone, dateCourte, dateHeure,
+    badgeFidelite, libelleAncienneteClient,
     euros, statutCommande, prioriteTache, duree, typeInteraction, issueAppel, etatSms,
     badgesQualification, sourceAvis, etoilesAvis, couleurNoteAvis,
 } from './format.js';
@@ -120,6 +121,13 @@ export default function Fiche({ clientId, surRetour, libelleRetour, surOuvrirFic
         });
     }
 
+    // bool_or(primo) cote front. La fiche charge TOUTES les commandes du
+    // client, sans LIMIT — verifie le 22/08/2026. SI UN LIMIT APPARAIT UN
+    // JOUR SUR CETTE REQUETE, CE CALCUL DEVIENT FAUX en silence : il faudra
+    // le remonter en SQL, comme il l'est deja dans la liste Clients
+    // (GET /api/clients, colonne historique_complet).
+    const historiqueComplet = commandes.some((o) => o.primo);
+
     return (
         <div style={styles.page}>
             <BoutonSecondaire onClick={surRetour}>{libelleRetour ?? '← Retour'}</BoutonSecondaire>
@@ -128,6 +136,7 @@ export default function Fiche({ clientId, surRetour, libelleRetour, surOuvrirFic
             <Identite
                 client={client}
                 nbCommandes={commandes.length}
+                historiqueComplet={historiqueComplet}
                 surClientModifie={remplacerClient}
                 surOuvrirFiche={surOuvrirFiche}
                 surErreurDonnees={surErreurDonnees}
@@ -294,7 +303,8 @@ function ChampNote({ clientId, surAjout, surErreurDonnees }) {
  * Lecture seule par defaut, derriere « Modifier » : ce bloc peut ECRASER une
  * donnee, il demande donc un geste explicite. Regle d'interface, CLAUDE.md.
  */
-function Identite({ client, nbCommandes, surClientModifie, surOuvrirFiche, surErreurDonnees }) {
+function Identite({ client, nbCommandes, historiqueComplet,
+                   surClientModifie, surOuvrirFiche, surErreurDonnees }) {
     const [edition, setEdition] = useState(false);
     const [email, setEmail] = useState(client.email ?? '');
     const [ville, setVille] = useState(client.ville ?? '');
@@ -377,10 +387,12 @@ function Identite({ client, nbCommandes, surClientModifie, surOuvrirFiche, surEr
                 </div>
             </Carte>
         )
-        : <IdentiteLecture client={client} nbCommandes={nbCommandes} surModifier={ouvrir} />;
+        : <IdentiteLecture client={client} nbCommandes={nbCommandes}
+                           historiqueComplet={historiqueComplet} surModifier={ouvrir} />;
 }
 
-function IdentiteLecture({ client, nbCommandes, surModifier }) {
+function IdentiteLecture({ client, nbCommandes, historiqueComplet, surModifier }) {
+    const fidelite = badgeFidelite(nbCommandes, historiqueComplet);
     const tel = telephoneLisible(client.telephone);
     const motif = !client.telephone ? motifTelephone(client.telephone_motif) : null;
 
@@ -388,11 +400,24 @@ function IdentiteLecture({ client, nbCommandes, surModifier }) {
         <Carte style={styles.identite}>
             <div style={styles.identiteHaut}>
                 <h1 style={styles.nom}>{client.nom}</h1>
-                {nbCommandes === 0 && <Badge ton="blue">Aucune commande</Badge>}
-                {nbCommandes === 1 && <Badge ton="blue">Premier achat</Badge>}
-                {nbCommandes > 1 && <Badge ton="sage">{nbCommandes} commandes</Badge>}
+                {/* LES DEUX BADGES SONT PASSES PAR format.js LE 22/08/2026,
+                    et ce n'est pas de l'esthetique : ils DISAIENT FAUX depuis
+                    l'ouverture du filtre d'entree du Lot 1.
+                    Le CRM ne recevait avant que les primo-commandes et les
+                    commandes de clients deja connus ; depuis, il recoit tout,
+                    mais SEULEMENT A PARTIR DE CETTE DATE. Un client qui
+                    commande depuis deux ans entre donc avec une seule
+                    commande en base : « Premier achat » etait un mensonge, et
+                    « Client depuis le 22/08/2026 » un autre.
+                    bool_or(primo) tranche — voir badgeFidelite(). */}
+                <Badge ton={fidelite.ton}>{fidelite.texte}</Badge>
+                {fidelite.precision && (
+                    <span style={styles.precisionFidelite}>{fidelite.precision}</span>
+                )}
                 {client.cree_le && (
-                    <Badge ton="ink">Client depuis le {dateCourte(client.cree_le)}</Badge>
+                    <Badge ton="ink">
+                        {libelleAncienneteClient(historiqueComplet)} {dateCourte(client.cree_le)}
+                    </Badge>
                 )}
             </div>
             <div style={styles.coordonnees}>
@@ -846,6 +871,10 @@ function EtiquetteEntree({ entree }) {
 }
 
 const styles = {
+    // Le complement du badge « Deja client » — « N commandes suivies ».
+    // En petit et en gris : c'est une precision sur le chiffre, pas une
+    // seconde etiquette. Le badge dit le fait, celui-ci dit sa portee.
+    precisionFidelite: { font: `500 12px ${font}`, color: C.soft },
     page: { maxWidth: 900, margin: '0 auto', padding: '20px 24px 48px' },
     // --- Avis dans la timeline (Lot Avis) ---
     etiquetteAvis: { display: 'inline-flex', alignItems: 'center', gap: 8 },

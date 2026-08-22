@@ -421,3 +421,84 @@ export function libellePays(code) {
         return iso;
     }
 }
+
+/**
+ * Le badge d'anciennete d'un client — UN FAIT, PAS UN VERDICT.
+ *
+ * =====================================================================
+ * POURQUOI CE N'EST PAS UN COMPTE DE COMMANDES, ET POURQUOI IL N'Y A
+ * AUCUN SEUIL.
+ *
+ * Le CRM ne compte pas les commandes du client : IL COMPTE CE QU'IL A
+ * INGERE. Jusqu'au 22/08/2026 le filtre d'entree du Lot 1 ne laissait
+ * passer que la premiere commande d'un client, et les suivantes
+ * seulement si sa fiche existait deja — un habitue jamais entre
+ * n'entrait jamais. Depuis l'ouverture, tout entre, MAIS SEULEMENT A
+ * PARTIR DE CETTE DATE.
+ *
+ * Consequence : un client qui commande depuis deux ans peut apparaitre
+ * avec UNE commande en base. « Premier achat » serait un mensonge, et
+ * « 1 commande » une demi-verite. Un compte brut mesurerait la date
+ * d'ouverture du filtre, pas la fidelite.
+ *
+ * CE QUI SAUVE LA MISE : `commandes.primo`. Le Lot 1 le calcule depuis
+ * l'HISTORIQUE WOOCOMMERCE (`anterieures.length === 0` sur
+ * billing.email), pas depuis la presence en base. Donc :
+ *
+ *   une commande primo en base  -> le CRM tient la PREMIERE commande de
+ *                                  ce client. LE COMPTE EST EXACT.
+ *   aucune commande primo       -> il commandait avant qu'on regarde.
+ *                                  LE COMPTE EST UN PLANCHER.
+ *
+ * C'est `bool_or(primo)`, et c'est tout ce qu'il faut pour ne jamais
+ * mentir. D'ou « suivies » dans le troisieme cas : le chiffre dit ce
+ * qu'on a vu, pas ce qui s'est passe.
+ *
+ * AUCUN SEUIL DE FIDELITE. Pas de « fidele a partir de 5 commandes » :
+ * ce serait le meme seuil code en dur qu'on a refuse sur l'onglet
+ * Transporteur, pour la meme raison. Jay sait mieux que nous ce que
+ * trois commandes valent chez lui. On affiche le fait, il juge.
+ * =====================================================================
+ *
+ * @param nbCommandes       commandes du client PRESENTES EN BASE.
+ * @param historiqueComplet bool_or(primo) — le CRM tient-il la premiere
+ *                          commande ? NULL/undefined est traite comme
+ *                          « non », le cas prudent.
+ * @returns { texte, ton, precision } — `precision` est un complement a
+ *          afficher en petit a cote du badge, ou null.
+ */
+export function badgeFidelite(nbCommandes, historiqueComplet) {
+    const n = Number.isInteger(nbCommandes) ? nbCommandes : 0;
+
+    // Aucune commande : le cas se lit pareil dans les deux mondes, et il
+    // passe AVANT le test d'historique — bool_or sur un ensemble vide
+    // rend NULL, ce qui n'apprendrait rien ici.
+    if (n === 0) return { texte: 'Aucune commande', ton: 'blue', precision: null };
+
+    if (!historiqueComplet) {
+        return {
+            texte: 'Déjà client',
+            ton: 'sage',
+            // « suivies » et non « passées » : c'est ce que le chiffre
+            // veut dire, et la nuance est tout l'interet du badge.
+            precision: n === 1 ? '1 commande suivie' : `${n} commandes suivies`,
+        };
+    }
+
+    if (n === 1) return { texte: 'Premier achat', ton: 'blue', precision: null };
+    return { texte: `${n} commandes`, ton: 'sage', precision: null };
+}
+
+/**
+ * Le libelle du badge de date, sur la fiche.
+ *
+ * `clients.cree_le` est la date de creation de la FICHE, pas celle a
+ * laquelle la personne est devenue cliente. Tant que le CRM tenait la
+ * premiere commande, les deux se confondaient et « Client depuis le… »
+ * disait vrai. Depuis l'ouverture du 22/08/2026, une fiche peut naitre
+ * bien apres la premiere commande : le meme libelle deviendrait faux, et
+ * faux d'autant plus que le client est ancien.
+ */
+export function libelleAncienneteClient(historiqueComplet) {
+    return historiqueComplet ? 'Client depuis le' : 'Fiche créée le';
+}
