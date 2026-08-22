@@ -575,22 +575,36 @@ function LigneTache({ tache, faite, surBasculer, surOuvrir, panneau }) {
                 et « À compléter » cohabitent et doivent se distinguer au
                 premier coup d'oeil (etape D). */}
             <div style={styles.ligneHaut}>
-                {tache.client_nom && (
-                    <span style={{ ...styles.nom, ...(faite ? styles.barre : null) }}>
-                        {tache.client_nom}
-                    </span>
-                )}
-                {!faite && <Badge ton={etiquette.ton}>{etiquette.texte}</Badge>}
-                {!faite && <BadgeCommandes tache={tache} />}
+                {/* DEUX GROUPES, ET LA SEPARATION EST LE PROPOS.
+                    A GAUCHE, CE QUI DECRIT LE CLIENT : son nom, son
+                    anciennete, son insistance. Trois faits sur la meme
+                    personne, qui se lisent ensemble et dans cet ordre.
+                    A DROITE, CE QU'IL Y A A FAIRE : le type de la tache.
+                    Ce n'est pas une caracteristique du client, c'est une
+                    consigne pour Jay — la coller aux autres badges les
+                    faisait lire comme une seule liste de qualites, et « A
+                    rappeler » se noyait entre « 3 commandes » et « 2 appels
+                    manques ». Separe, il redevient ce qu'il est : la nature
+                    de la ligne. */}
+                <div style={styles.groupeClient}>
+                    {tache.client_nom && (
+                        <span style={{ ...styles.nom, ...(faite ? styles.barre : null) }}>
+                            {tache.client_nom}
+                        </span>
+                    )}
+                    {!faite && <BadgeCommandes tache={tache} />}
 
-                {/* A PARTIR DE 2 SEULEMENT. « 1 appel manqué » est le cas
-                    normal : l'afficher partout noierait l'exception. Au-dela,
-                    la personne a insiste, et c'est la seule information qui
-                    distingue vraiment les lignes — elles ont toutes la meme
-                    priorite. C'est aussi le critere de tri, apres priorite. */}
-                {!faite && tache.nb_appels_manques >= 2 && (
-                    <Badge ton="red">{tache.nb_appels_manques} appels manqués</Badge>
-                )}
+                    {/* A PARTIR DE 2 SEULEMENT. « 1 appel manqué » est le cas
+                        normal : l'afficher partout noierait l'exception. Au-dela,
+                        la personne a insiste, et c'est la seule information qui
+                        distingue vraiment les lignes — elles ont toutes la meme
+                        priorite. C'est aussi le critere de tri, apres priorite. */}
+                    {!faite && tache.nb_appels_manques >= 2 && (
+                        <Badge ton="red">{tache.nb_appels_manques} appels manqués</Badge>
+                    )}
+                </div>
+
+                {!faite && <Badge ton={etiquette.ton}>{etiquette.texte}</Badge>}
             </div>
 
             {/* LE NUMERO EST L'ELEMENT DOMINANT DE LA LIGNE, forme reprise du
@@ -838,7 +852,19 @@ const styles = {
     // phrase, ni bordure ambre : elle n'est simplement pas cliquable.
     // Decision du retour de demo du 11/08/2026.
     orpheline: {},
-    ligneHaut: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' },
+    // space-between pousse le badge de type a l'extreme droite. Le
+    // flexWrap est garde : sur une fenetre etroite le badge passe a la
+    // ligne plutot que d'ecraser le nom, et il reste a droite.
+    ligneHaut: {
+        display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap',
+        justifyContent: 'space-between',
+    },
+    // Le groupe de gauche garde le comportement d'avant : les trois faits
+    // sur le client, colles les uns aux autres.
+    groupeClient: {
+        display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap',
+        minWidth: 0,
+    },
     nom: { fontWeight: 700, fontSize: 16, color: C.ink },
     // 22 px : LE NUMERO DOMINE LA CARTE. C'est ce que Jay compose, les yeux
     // sur son telephone — monte d'un cran au retour de demo du 11/08/2026.
