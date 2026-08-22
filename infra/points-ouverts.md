@@ -617,3 +617,89 @@ deployee reference deja `avis` — si oui, elle est en panne sur cet onglet
 depuis sa mise en ligne, et personne ne l'a vu.
 
 **A traiter hors du chantier livraison.**
+
+---
+
+## Ouverture du filtre d'entree des commandes — 22/08/2026
+
+**AVANT CETTE DATE, LE CRM NE VOYAIT PAS TOUTES LES COMMANDES.** Le noeud
+« Decision primo » du workflow Lot 1 ne laissait entrer que :
+
+```js
+a_traiter = commandeRecente && (primo || clientDejaEnBase)
+```
+
+Autrement dit : la premiere commande d'un client, et les suivantes
+uniquement si sa fiche existait deja. Un habitue qui n'etait jamais entre
+n'entrait jamais. Mesure du 21/08/2026 : **43 `order.created` recus, 13
+commandes creees.**
+
+Depuis le 22/08/2026, la condition tombe : **toutes les commandes
+recentes entrent.**
+
+### Pourquoi
+
+L'onglet Transporteur doit montrer TOUS les colis bloques, pas seulement
+ceux des primo-clients. Or un colis sans fiche client est inutile : Jay
+verrait le probleme sans avoir le numero pour appeler. Une vue complete
+des colis impose une base complete.
+
+### *** LA RUPTURE DE SERIE, POUR LE LOT 8 ***
+
+**Tout indicateur qui compte des commandes ou des clients change de
+population le 22/08/2026.** Ce n'est pas un accident de mesure, c'est un
+changement de perimetre — et il faut le savoir avant de lire une courbe.
+
+| | Avant le 22/08/2026 | Apres |
+|---|---|---|
+| Commandes en base | primo-clients + clients deja connus | **toutes** |
+| Volume quotidien | ~13 | ~40 a 45 |
+| Part de commandes `primo` | **artificiellement haute** | reelle |
+
+**LE PIEGE A NOMMER : le taux de primo va CHUTER BRUTALEMENT le
+22/08/2026, et ce n'est PAS un effondrement commercial.** C'est
+l'inverse : avant, le denominateur excluait presque tous les non-primo,
+donc le taux mesurait le filtre et non la clientele. Apres, il mesure la
+clientele.
+
+Un graphique « part de nouveaux clients » trace sur la periode entiere
+montrera une falaise a cette date. **Elle est due au perimetre, pas au
+commerce.** Tout indicateur du Lot 8 doit donc soit demarrer au
+22/08/2026, soit afficher cette date comme une coupure explicite.
+
+`commandes.primo` reste JUSTE des deux cotes : le noeud Lot 1 le calcule
+depuis l'historique WooCommerce (`anterieures.length === 0` sur
+`billing.email`), pas depuis la presence en base. Un habitue entre donc
+avec `primo = false`, et les deux noeuds qui creent des taches de
+bienvenue — livraison et filet J+7 — l'ignorent, chacun portant son
+propre `AND cmd.primo`. **Ce qui change n'est pas la valeur du booleen,
+c'est la population sur laquelle on le compte.**
+
+### Ce que l'ouverture n'a PAS change
+
+Verification exhaustive du 22/08/2026, avant la bascule : **rien dans le
+CRM n'envoie quoi que ce soit a partir d'une commande.**
+
+- `sms_sortants` est le seul canal sortant vers le client. Un seul INSERT
+  dans tout le depot, `POST /api/sms`, derriere `exigerSession` : Jay qui
+  tape un message. Releve des motifs : `appel_manque` 35 (declenche par
+  un appel, pas par une commande), `manuel:...` 3, `test` 1. **Aucun
+  envoi automatique sur commande.**
+- Les SMS des Lots 4 et 5 (checkout, paiement, livraison) **n'existent
+  pas** — hors perimetre.
+- Zero trigger en base. `prochain_sms_a_envoyer()` distribue la file, elle
+  ne la remplit pas.
+- Les 20 routes d'ecriture du serveur exigent toutes une session.
+
+### Ce qu'il faut surveiller maintenant
+
+**Les fiches en double.** L'import Woo rapproche sur l'e-mail et rien
+d'autre (voir le point dedie plus haut). Trois fois plus de fiches creees
+par l'import, c'est trois fois plus d'occasions de collision avec une
+fiche que Jay a creee a la main depuis un appel, sans adresse.
+**Le compteur `numeros_partages` de `/api/sante` est le temoin** : il
+vaut zero depuis le cadrage, et `CLAUDE.md` designe son passage a 1 comme
+le seuil de l'ecran de fusion. Il va enfin servir.
+
+**La lisibilite des ecrans de Jay.** Clients et Commandes triplent. C'est
+le vrai cout de cette decision, et il est assume.
