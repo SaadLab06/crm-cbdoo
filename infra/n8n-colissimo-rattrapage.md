@@ -253,14 +253,31 @@ Noeud **Code**, mode **Run Once for All Items**. Coller tel quel :
 
 ```javascript
 // Entree : une reponse timelineCompany par colis.
-// Sortie : un item par colis dont on a appris quelque chose de SUR.
-//          Zero item pour un colis qu'on ne comprend pas — il restera
-//          'en_cours' et repassera au tour suivant.
+// Sortie : un item par colis DONT ON A PU IDENTIFIER L'ORIGINE — livre ou
+//          non, compris ou non. La sortie porte toujours de quoi poser
+//          livre_confirme_verifie_le : « j'ai regarde » est vrai meme
+//          quand je n'ai pas compris la reponse.
 
 function texte(v) {
     if (v === null || v === undefined) return null;
     const s = String(v).trim();
     return s === '' ? null : s;
+}
+
+// *** LE BUG DU 22/08/2026, ET LA RAISON DE CETTE FONCTION. ***
+// Colissimo enveloppe `status` DANS UN TABLEAU :
+//     "status": [ { "code": "0", "message": "OK" } ]
+// `reponse.status.code` rendait donc undefined, texte() rendait null, le
+// test `code !== '0'` etait vrai, et LES CINQ COLIS PARTAIENT DANS LA
+// BRANCHE SILENCIEUSE. Zero item en sortie, zero ecriture, aucune trace :
+// on ne pouvait meme pas distinguer « interroge, pas encore arrive » de
+// « jamais interroge ».
+// TROISIEME FOIS EN UNE JOURNEE qu'une forme de champ nous surprend (le
+// suffixe FR de Chronopost, le {8} de GLS, ce tableau). D'ou cette
+// fonction appliquee a TOUT champ dont on ne controle pas la forme, et le
+// releve de forme en fin de fichier.
+function premier(v) {
+    return Array.isArray(v) ? v[0] : v;
 }
 
 // LES QUATRE CODES QUI FONT CESSER LES INTERROGATIONS DE CE COLIS.
@@ -281,34 +298,64 @@ const TERMINAUX = {
 // Un echec bruyant qu'on repare vaut mieux qu'un classement muet.
 const GLOBAUX = ['401', '403'];
 
-// Le numero du step : le nom du champ n'est pas garanti (voir 0.4). On
-// essaie les formes plausibles, puis on retombe sur la POSITION dans le
-// tableau — le releve du 21/08/2026 montre six steps, 0 a 5, dans
-// l'ordre.
 function numeroDeStep(step, position) {
     for (const cle of ['no', 'id', 'step', 'stepNumber', 'numero']) {
-        const n = Number(texte(step?.[cle]));
+        const n = Number(texte(premier(step?.[cle])));
         if (Number.isInteger(n)) return n;
     }
     return position;
 }
 
 function dateDeStep(step) {
-    return texte(step?.date) ?? texte(step?.stepDate) ?? texte(step?.dateTime);
+    return texte(premier(step?.date))
+        ?? texte(premier(step?.stepDate))
+        ?? texte(premier(step?.dateTime));
 }
 
+const entrees = $('Colis colissimo a verifier').all();
 const sortie = [];
+let formeRelevee = false;
 
-for (const item of $input.all()) {
-    let colis;
+for (const [position, item] of $input.all().entries()) {
+    const reponse = item.json ?? {};
+
+    // RELEVE DE FORME, UNE FOIS PAR EXECUTION. Il ne coute rien et il
+    // remplace une soiree de deduction : la prochaine surprise de format
+    // se lira dans les Executions au lieu de se deviner a partir d'un
+    // compteur d'items tombe a zero.
+    if (!formeRelevee) {
+        formeRelevee = true;
+        const steps0 = premier(reponse.timeline ?? reponse.steps ?? reponse.step);
+        console.log('Forme Colissimo — racine : ' + Object.keys(reponse).join(', ')
+                    + ' | status : ' + JSON.stringify(premier(reponse.status))
+                    + ' | premier step : ' + JSON.stringify(steps0).slice(0, 200));
+    }
+
+    // L'ORIGINE : d'abord pairedItem, puis LA POSITION. Le noeud HTTP
+    // produit une sortie par entree, dans l'ordre : l'index tient. Sans ce
+    // repli, un pairedItem absent faisait disparaitre le colis en silence.
+    let colis = null;
     try {
         colis = $('Colis colissimo a verifier').itemMatching(item.pairedItem.item).json;
     } catch (e) {
-        continue;                       // origine incertaine : on n'invente pas
+        colis = entrees[position]?.json ?? null;
+        if (colis) console.log('pairedItem absent — origine retrouvee par position '
+                               + position + ' (' + colis.numero_suivi + ')');
+    }
+    // SEUL CAS OU L'ON N'EMET RIEN, et il est irreductible : sans
+    // commande_id il n'y a rien a mettre a jour. Il se voit dans le journal.
+    if (!colis || !colis.commande_id) {
+        console.log('Origine introuvable pour l item ' + position + ' — ignore.');
+        continue;
     }
 
-    const reponse = item.json ?? {};
-    const code = texte(reponse?.status?.code) ?? texte(reponse?.errorCode);
+    // « J'AI REGARDE » : le squelette commun a toutes les sorties. Une
+    // reponse incomprise reste une reponse — c'est ce qui distingue
+    // « interroge, pas encore arrive » de « jamais interroge », rend
+    // l'ORDER BY sur verifie_le utile, et fait parler le temoin de quota.
+    const vu = { commande_id: colis.commande_id, livre_le: null, code: null, erreur: null };
+
+    const code = texte(premier(reponse.status)?.code) ?? texte(reponse.errorCode);
 
     if (code !== null && GLOBAUX.includes(code)) {
         // Volontairement une exception : elle arrete l'execution entiere.
@@ -322,26 +369,25 @@ for (const item of $input.all()) {
     if (code !== null && TERMINAUX[code]) {
         console.log('Colissimo ' + code + ' (' + TERMINAUX[code] + ') pour '
                     + colis.numero_suivi + ' — ce colis ne sera plus interroge.');
-        sortie.push({ json: {
-            commande_id: colis.commande_id,
-            livre_le: null, code: null, erreur: code,
-        }});
+        sortie.push({ json: { ...vu, erreur: code } });
         continue;
     }
 
     if (code !== '0') {
-        // Code inconnu : ni livraison, ni erreur terminale. On ne classe
-        // pas ce qu'on ne comprend pas — le colis repassera.
+        // Code inconnu : ni livraison, ni erreur terminale. ON NE CLASSE
+        // PAS ce qu'on ne comprend pas — mais ON NOTE QU'ON A REGARDE.
+        // C'est precisement la confusion qui a rendu le bug invisible : ne
+        // pas comprendre une reponse n'est pas la meme chose que ne pas
+        // avoir regarde.
         console.log('Colissimo code inattendu (' + code + ') pour '
-                    + colis.numero_suivi + ' — laisse en_cours.');
+                    + colis.numero_suivi + ' — laisse en_cours, passage note.');
+        sortie.push({ json: vu });
         continue;
     }
 
     // --- code 0 : reponse exploitable ---------------------------------
-    const steps = Array.isArray(reponse.timeline) ? reponse.timeline
-                : Array.isArray(reponse.steps)    ? reponse.steps
-                : Array.isArray(reponse.step)     ? reponse.step
-                : [];
+    const steps = [reponse.timeline, reponse.steps, reponse.step]
+        .find((v) => Array.isArray(v)) ?? [];
 
     // LE CRITERE, ET SES TROIS CONDITIONS. Aucune n'est facultative.
     //   1. le step numero 5 PRECISEMENT. « Le dernier step actif » ne
@@ -352,35 +398,29 @@ for (const item of $input.all()) {
     //      date. Et sans date il n'y aurait rien a enregistrer de toute
     //      facon : le critere et la donnee sont le meme champ.
     const cinq = steps.find((s, i) => numeroDeStep(s, i) === 5);
-    const actif = texte(cinq?.status) === 'STEP_STATUS_ACTIVE';
+    const actif = texte(premier(cinq?.status)) === 'STEP_STATUS_ACTIVE';
     const date = dateDeStep(cinq);
 
     if (!cinq || !actif || !date) {
-        // Pas encore livre. On note quand meme le passage : c'est
-        // dernier_check_le qui dit « le rattrapage tourne ».
-        sortie.push({ json: {
-            commande_id: colis.commande_id,
-            livre_le: null, code: null, erreur: null,
-        }});
+        sortie.push({ json: vu });          // pas encore livre, passage note
         continue;
     }
 
     // Le code d'evenement, POUR DEBOGUER, JAMAIS POUR DECIDER. Il vient
     // d'un seul colis (LIVRDT) et Colissimo a forcement plusieurs codes
     // de remise. C'est le step 5 qui a decide, dix lignes plus haut.
-    const evenement = texte(cinq?.event?.code)
-                   ?? texte(reponse?.event?.code)
-                   ?? texte(cinq?.code);
+    const evenement = texte(premier(cinq?.event)?.code)
+                   ?? texte(premier(reponse.event)?.code)
+                   ?? texte(premier(cinq?.code));
 
     sortie.push({ json: {
-        commande_id: colis.commande_id,
+        ...vu,
         // La date part en TEXTE BRUT. La conversion de fuseau se fait en
         // SQL, dans le noeud suivant, et surtout PAS ici : JavaScript
         // interpreterait « 2026-08-18T15:03:09.994 » selon le fuseau du
         // conteneur n8n, ce qui est exactement le piege qu'on evite.
         livre_le: date,
         code: evenement,
-        erreur: null,
     }});
 }
 
