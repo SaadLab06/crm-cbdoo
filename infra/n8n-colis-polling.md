@@ -568,13 +568,23 @@ const CORRESPONDANCE = {
     FINAL:        'clos',
 };
 
+const paquets = $('Grouper par 10').all();
 const sortie = [];
 
-for (const item of $input.all()) {
+for (const [position, item] of $input.all().entries()) {
+    // REPLI PAR POSITION, ajoute le 24/08/2026 apres la panne Chronopost.
+    // Il est VALIDE ICI parce que « GLS tracking simple » fait UNE requete
+    // par paquet : une entree, une sortie, dans l'ordre. La branche
+    // fonctionne aujourd'hui — c'est de la ceinture, pas une reparation.
     let paquet;
     try {
         paquet = $('Grouper par 10').itemMatching(item.pairedItem.item).json;
     } catch (e) {
+        paquet = paquets[position]?.json ?? null;
+        if (paquet) console.log('pairedItem absent — paquet retrouve par position ' + position);
+    }
+    if (!paquet) {
+        console.log('Paquet introuvable pour l item ' + position + ' — ignore.');
         continue;
     }
     const table = paquet.table ?? {};
@@ -637,11 +647,19 @@ base soit unique et n'ait qu'une seule facon de se tromper.
 
 ```sql
 UPDATE colis
-   SET statut               = $2,
+   -- TOUT EST EN COALESCE, ET C'EST NOUVEAU (24/08/2026).
+   -- Les noeuds Code emettent desormais un item pour CHAQUE colis
+   -- interroge, y compris quand la reponse n'apprend rien — c'est ce qui
+   -- fait avancer dernier_check_le et distingue « interroge » de « jamais
+   -- interroge ». Ces items-la portent des null partout.
+   -- Sans COALESCE, ils EFFACERAIENT le dernier code et le dernier libelle
+   -- lus au passage precedent : l'ecran perdrait l'information a chaque
+   -- reponse muette.
+   SET statut               = COALESCE($2, statut),
        livre_le             = COALESCE($3::timestamptz, livre_le),
-       dernier_code         = $4,
-       dernier_label        = $5,
-       dernier_evenement_le = $6::timestamptz,
+       dernier_code         = COALESCE($4, dernier_code),
+       dernier_label        = COALESCE($5, dernier_label),
+       dernier_evenement_le = COALESCE($6::timestamptz, dernier_evenement_le),
        dernier_check_le     = now(),
        -- Pose a la main : il n'y a AUCUN trigger sur ce schema.
        -- Un UPDATE qui l'oublie laisse une ligne qui ment sur sa
@@ -730,12 +748,77 @@ Noeud **Code**, mode **Run Once for All Items**. Coller tel quel :
 
 ```javascript
 // Entree : la reponse SOAP convertie en JSON, un item par colis.
-// Sortie : un item par colis dont on sait quelque chose de neuf.
-//          Zero item pour un colis dont on ne sait rien de sur.
+// Sortie : UN ITEM PAR COLIS DONT L'ORIGINE EST CONNUE — livre, pas encore
+//          scanne, ou reponse en erreur. Tous portent de quoi poser
+//          dernier_check_le : « j'ai regarde » est vrai meme quand la
+//          reponse n'apprend rien.
+//
+// =====================================================================
+// LA FORME REELLE, MESUREE LE 24/08/2026 :
+//
+//   soap:Envelope > soap:Body > ns2:trackSkybillV2Response > return
+//     return.errorCode                          = "0"   (chaine simple)
+//     return.listEventInfoComp.skybillNumber    = "XN163160001JB"
+//     return.listEventInfoComp.events           = [ { code: "DC ",
+//         eventDate: "2026-08-24T12:41:04+02:00", eventLabel: "..." }, ... ]
+//
+// DEUX ERREURS CORRIGEES ICI, ET LES DEUX ETAIENT SILENCIEUSES :
+//
+//   1. LES EVENEMENTS SONT SOUS `listEventInfoComp`, pas a la racine du
+//      `return`. Le code lisait `retour.events` : undefined, donc tableau
+//      vide, donc `continue`. Les 47 colis seraient tombes la meme une
+//      fois le pairedItem repare.
+//
+//   2. L'ORIGINE dependait de `pairedItem` SEUL, et le noeud « XML vers
+//      JSON » ne le propage pas. Les 47 partaient au catch, sans un mot,
+//      depuis lundi — dernier_check_le NULL partout.
+//      C'est le MEME motif que sur Colissimo la veille. Il est desormais
+//      resolu de la meme facon : LE NUMERO RENDU D'ABORD.
+// =====================================================================
+
+function texte(v) {
+    if (v === null || v === undefined) return null;
+    if (Array.isArray(v)) return texte(v[0]);
+    if (typeof v === 'object') return texte(v._ ?? v['#text'] ?? null);
+    const s = String(v).trim();
+    return s === '' ? null : s;
+}
+
+// LE trim() DE CETTE FONCTION N'EST PAS DECORATIF — IL EST MESURE.
+// Chronopost PADDE ses champs avec des espaces, et de facon INCONSTANTE.
+// Releve du 21/08/2026 :  <code>D </code> sur un colis, <code>D</code> sur
+// un autre ; du 24/08 : <code>DC </code>. Les autres champs aussi :
+// <NPC> 59</NPC>, <zipCode> </zipCode>.
+// UN `code === 'D'` SUR LA VALEUR BRUTE MARCHERAIT DONC SUR CERTAINS COLIS
+// ET PAS SUR D'AUTRES, au hasard du formatage. TOUT champ lu de la reponse
+// passe par texte(), jamais un seul en direct.
+
+// Deballe un tableau d'un element. La conversion XML rend tantot un objet,
+// tantot un tableau, selon qu'un element est repete ou non.
+function premier(v) {
+    return Array.isArray(v) ? v[0] : v;
+}
+
+function enTableau(v) {
+    if (v === null || v === undefined) return [];
+    return Array.isArray(v) ? v : [v];
+}
+
+// Toujours une chaine, JAMAIS une exception : un instrument ne doit pas
+// pouvoir casser ce qu'il mesure. Lecon du 22/08/2026, ou le releve de
+// forme du noeud Colissimo a fait tomber le noeud.
+function apercu(v, taille) {
+    try {
+        const s = JSON.stringify(v);
+        return s === undefined ? 'absent' : s.slice(0, taille ?? 300);
+    } catch (e) {
+        return 'illisible';
+    }
+}
 
 // La reponse est enveloppee dans du SOAP, dont la profondeur et les
-// prefixes de namespace varient. Plutot que d'ecrire un chemin en dur
-// qui cassera, on DESCEND jusqu'a trouver un objet portant errorCode.
+// prefixes de namespace varient. Plutot qu'un chemin en dur qui cassera,
+// on DESCEND jusqu'a trouver un objet portant errorCode.
 function trouverRetour(noeud, profondeur = 0) {
     if (!noeud || typeof noeud !== 'object' || profondeur > 12) return null;
     if ('errorCode' in noeud) return noeud;
@@ -746,97 +829,109 @@ function trouverRetour(noeud, profondeur = 0) {
     return null;
 }
 
-// LE trim() DE CETTE FONCTION N'EST PAS DECORATIF — IL EST MESURE.
-// Chronopost PADDE ses champs avec des espaces, et de facon
-// INCONSTANTE. Releve du 21/08/2026, sur trois vrais colis :
-//     XN159951573JB (livre)    <code>D </code>    <- espace final
-//     XN161113794JB (en cours) <code>TA </code>   <- espace final
-//     XS473683111FR (livre)    <code>D</code>     <- SANS espace
-// Les autres champs aussi : <NPC> 59</NPC>, <zipCode> </zipCode> — donc
-// espace en tete comme en queue, et des champs qui ne contiennent QUE
-// des espaces.
-//
-// UN `code === 'D'` SUR LA VALEUR BRUTE MARCHERAIT DONC SUR CERTAINS
-// COLIS ET PAS SUR D'AUTRES, au hasard du formatage. Un colis livre
-// resterait 'en_cours' pour toujours, workflow vert, client jamais
-// appele. C'est la raison d'etre de cette fonction : TOUT champ lu de
-// la reponse passe par elle, jamais un seul en direct.
-// Le `s === '' ? null` fait le reste : <zipCode> </zipCode> devient
-// NULL et non une chaine d'espaces.
-//
-// Elle absorbe aussi les trois formes que produit la conversion XML :
-// une valeur, { _: valeur }, ou un tableau d'un element.
-function texte(v) {
-    if (v === null || v === undefined) return null;
-    if (Array.isArray(v)) return texte(v[0]);
-    if (typeof v === 'object') return texte(v._ ?? v['#text'] ?? null);
-    const s = String(v).trim();
-    return s === '' ? null : s;
-}
-
-function enTableau(v) {
-    if (v === null || v === undefined) return [];
-    return Array.isArray(v) ? v : [v];
-}
+const entrees = $('Colis chronopost a interroger').all();
+// L'IDENTITE PAR LE NUMERO RENDU. Chronopost renvoie skybillNumber : c'est
+// la seule methode qui ne peut pas se desaligner en silence. pairedItem
+// peut manquer — il MANQUE, apres le noeud XML — et la position peut
+// glisser si un item se perd.
+const parNumero = new Map(entrees.map((e) => [String(e.json.numero_suivi), e.json]));
 
 const sortie = [];
+let formeRelevee = false;
 
-for (const item of $input.all()) {
-    // L'identite du colis vient de NOTRE base, pas de la reponse.
-    let colis;
-    try {
-        colis = $('Colis chronopost a interroger').itemMatching(item.pairedItem.item).json;
-    } catch (e) {
-        continue;                       // origine incertaine : on n'invente pas
+for (const [position, item] of $input.all().entries()) {
+    const retour = trouverRetour(item.json);
+    const bloc = premier(retour?.listEventInfoComp) ?? {};
+
+    // RELEVE DE FORME, UNE FOIS PAR EXECUTION, INCAPABLE DE LEVER.
+    if (!formeRelevee) {
+        formeRelevee = true;
+        const ev = enTableau(bloc.events ?? retour?.events);
+        console.log(
+            'Forme Chronopost'
+            + ' | return trouve : ' + (retour ? 'oui' : 'NON')
+            + ' | cles du return : ' + (retour ? Object.keys(retour).join(', ') : '-')
+            + ' | cles de listEventInfoComp : ' + Object.keys(bloc).join(', ')
+            + ' | nb events : ' + ev.length
+            + ' | PREMIER event : ' + apercu(ev[0], 400)
+        );
     }
 
-    const retour = trouverRetour(item.json);
-    if (!retour) continue;              // reponse illisible : on ne touche a rien
-
-    // errorCode 0 = reponse valable. Tout le reste : on JOURNALISE et on
-    // ne modifie RIEN en base. Un numero refuse par Chronopost ne doit
-    // jamais faire passer un colis a 'livre' ni le fermer.
-    const codeErreur = texte(retour.errorCode);
-    if (codeErreur !== '0') {
-        console.log('Chronopost errorCode=' + codeErreur
-                    + ' pour ' + colis.numero_suivi
-                    + ' : ' + (texte(retour.errorMessage) ?? 'sans message'));
+    // L'ORIGINE, EN TROIS TEMPS : le numero rendu, puis pairedItem, puis
+    // la position.
+    const numeroRendu = texte(bloc.skybillNumber) ?? texte(retour?.skybillNumber);
+    let colis = numeroRendu ? parNumero.get(numeroRendu) : null;
+    if (!colis) {
+        try {
+            colis = $('Colis chronopost a interroger').itemMatching(item.pairedItem.item).json;
+        } catch (e) {
+            colis = entrees[position]?.json ?? null;
+            if (colis) console.log('Origine par position ' + position
+                                   + ' (' + colis.numero_suivi + ')');
+        }
+    }
+    // SEUL CAS SANS EMISSION, irreductible : sans id il n'y a rien a mettre
+    // a jour. Journalise.
+    if (!colis || colis.id === undefined || colis.id === null) {
+        console.log('Origine introuvable pour l item ' + position
+                    + ' — numero rendu : ' + (numeroRendu ?? 'aucun') + ' — ignore.');
         continue;
     }
 
-    const evenements = enTableau(retour.events);
-    if (evenements.length === 0) continue;   // expedie, pas encore scanne
+    // « J'AI REGARDE ». Tous les champs a null : le SQL les passe en
+    // COALESCE, donc rien n'est ecrase — seul dernier_check_le avance.
+    // C'est ce qui distingue « interroge, rien de neuf » de « jamais
+    // interroge », et ce qui fait vieillir le temoin quand la branche meurt.
+    const vu = { colis_id: colis.id, statut: null, livre_le: null,
+                 code: null, label: null, evenement_le: null };
+
+    if (!retour) {
+        console.log('Reponse illisible pour ' + colis.numero_suivi + ' — passage note.');
+        sortie.push({ json: vu });
+        continue;
+    }
+
+    // errorCode 0 = reponse valable. Tout le reste : on JOURNALISE et on ne
+    // modifie RIEN — mais on note le passage. Un numero refuse par
+    // Chronopost ne doit jamais faire passer un colis a 'livre'.
+    const codeErreur = texte(retour.errorCode);
+    if (codeErreur !== '0') {
+        console.log('Chronopost errorCode=' + codeErreur + ' pour ' + colis.numero_suivi
+                    + ' : ' + (texte(retour.errorMessage) ?? 'sans message'));
+        sortie.push({ json: vu });
+        continue;
+    }
+
+    // *** LES EVENEMENTS SONT SOUS listEventInfoComp. *** Le repli sur
+    // `retour.events` reste au cas ou la forme varierait selon le colis.
+    const evenements = enTableau(bloc.events ?? retour.events);
+    if (evenements.length === 0) {
+        sortie.push({ json: vu });      // expedie, pas encore scanne
+        continue;
+    }
 
     // LE PIEGE. Seul le code 'D' est une livraison.
-    // 'AB' = « mis a disposition au point de retrait » : le client n'a
-    // RIEN recu, il doit encore se deplacer. Appeler pour lui souhaiter
-    // la bienvenue « maintenant que vous avez recu votre colis » alors
-    // qu'il est toujours au relais, c'est le genre d'erreur qui se voit.
+    // 'AB' = « mis a disposition au point de retrait » : le client n'a RIEN
+    // recu, il doit encore se deplacer. Appeler pour lui souhaiter la
+    // bienvenue « maintenant que vous avez recu votre colis » alors qu'il
+    // est toujours au relais, c'est le genre d'erreur qui se voit.
     const livraison = evenements.find((e) => texte(e.code) === 'D');
-
-    // Le dernier evenement connu, livraison ou non : c'est ce qu'on
-    // affiche pour deboguer un colis qui traine.
     const dernier = evenements[evenements.length - 1];
 
-    // Le nom du champ portant le libelle n'est pas garanti : on essaie
-    // les trois formes plausibles plutot que de parier sur une seule.
     const libelle = (e) => texte(e?.eventLabel) ?? texte(e?.eventLibelle)
                         ?? texte(e?.libelle)    ?? texte(e?.label);
 
-    sortie.push({
-        json: {
-            colis_id:   colis.id,
-            statut:     livraison ? 'livre' : 'en_cours',
-            // Le CHECK colis_livre_a_une_date refuse un 'livre' sans
-            // date : si eventDate manquait, l'UPDATE echouerait
-            // bruyamment dans Executions plutot que de perdre la
-            // livraison en silence. C'est voulu.
-            livre_le:   livraison ? texte(livraison.eventDate) : null,
-            code:       texte(dernier.code),
-            label:      libelle(dernier),
-            evenement_le: texte(dernier.eventDate),
-        },
-    });
+    sortie.push({ json: {
+        ...vu,
+        statut:       livraison ? 'livre' : 'en_cours',
+        // Le CHECK colis_livre_a_une_date refuse un 'livre' sans date : si
+        // eventDate manquait, l'UPDATE echouerait bruyamment dans
+        // Executions plutot que de perdre la livraison en silence.
+        livre_le:     livraison ? texte(livraison.eventDate) : null,
+        code:         texte(dernier.code),
+        label:        libelle(dernier),
+        evenement_le: texte(dernier.eventDate),
+    }});
 }
 
 return sortie;

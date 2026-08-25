@@ -15,7 +15,7 @@
     "start": "node server.js",
     "verifier": "node --check server.js && node outils/verifier-chargement.mjs && vite build",
     "workflows": "node outils/synchroniser-workflows.mjs",
-    "bancs": "node outils/bancs/colissimo-timeline.mjs"
+    "bancs": "node outils/bancs/colissimo-timeline.mjs && node outils/bancs/chronopost-timeline.mjs"
   },
   "//dependencies": "Ce dont le PROCESSUS NODE a besoin pour tourner. Rien d'autre. C'est ce que l'etage d'execution du Dockerfile installe avec npm ci --omit=dev.",
   "dependencies": {

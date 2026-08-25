@@ -594,7 +594,22 @@ for (const item of $input.all()) {
     try {
         commandeId = $('Commandes sans colis').itemMatching(item.pairedItem.item).json.id;
     } catch (e) {
-        continue;                  // pas d'origine sure : on n'invente pas
+        // *** AUCUN REPLI PAR POSITION ICI, ET C'EST DELIBERE. ***
+        // Les deux autres noeuds Code du chantier retombent sur l'index
+        // quand pairedItem manque, parce que leur noeud HTTP fait UNE
+        // requete par entree : l'ordre tient.
+        // PAS CELUI-CI. « Notes de commande » rend PLUSIEURS notes par
+        // commande : l'item numero 7 des notes n'a aucun rapport avec la
+        // commande numero 7. Un repli par position attribuerait des
+        // numeros de suivi AUX MAUVAISES COMMANDES — pire qu'une perte,
+        // parce que ce serait faux sans etre visible.
+        // On perd donc l'item, mais ON LE DIT : la ligne ci-dessous est ce
+        // qui separe cette perte-la des trois pertes silencieuses du
+        // 22 au 24/08/2026.
+        console.log('pairedItem absent sur une note — item ignore. '
+                    + 'Si cela se repete, le rapprochement note -> commande '
+                    + 'est casse et AUCUN numero ne sera decouvert.');
+        continue;
     }
     if (!commandeId) continue;
 
