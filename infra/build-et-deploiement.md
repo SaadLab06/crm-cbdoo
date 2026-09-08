@@ -379,6 +379,117 @@ WooCommerce.
 
 ---
 
+## 3 bis. Revenir en arriere — ecrit le 08/09/2026
+
+Cette section manquait. Elle a ete ecrite **a froid**, au calme apres un
+deploiement ordinaire, et non un soir de panne : c'est le seul moment ou on
+l'ecrit bien.
+
+### Il n'y a AUCUN artefact a restaurer
+
+`dist/` est dans `.gitignore` et n'existe nulle part en dehors de l'image :
+l'etage 1 du Dockerfile le construit, l'etage 2 le recopie. Il ne transite pas
+par git, il n'est sauvegarde nulle part, il ne se telecharge de nulle part.
+
+**Revenir en arriere, c'est donc RECONSTRUIRE depuis le commit precedent.** Ce
+n'est pas une restauration, c'est un deploiement de plus qui vise un commit
+plus ancien — toute la section 3 s'applique mot pour mot.
+
+### D'abord, garder la preuve — [VPS]
+
+Avant de reconstruire, relever ce qui cloche :
+
+```bash
+docker compose logs crm --tail=100
+```
+
+Une fois le conteneur remplace, le journal du precedent part avec lui. On se
+retrouve alors avec une panne reparee dont on ignore la cause — donc qui
+reviendra au prochain deploiement, et qu'on cherchera depuis zero.
+
+### Le chemin garanti — [VPS]
+
+Reperer le commit d'AVANT celui qui a casse :
+
+```bash
+git -C /root/crm-cbdoo log --oneline -5
+```
+
+Puis, en remplacant `<sha>` par ce commit :
+
+```bash
+git -C /root/crm-cbdoo checkout <sha>
+```
+
+```bash
+docker compose build crm
+```
+
+```bash
+docker compose up -d crm
+```
+
+**Meme regle qu'au deploiement : construire d'abord, basculer ensuite.**
+L'ancien conteneur — celui qui est casse — continue de servir pendant tout le
+build. C'est desagreable et c'est le bon compromis : une appli degradee vaut
+mieux qu'une appli absente, et le build dure quelques minutes.
+
+Jamais `docker compose up -d` sans nom de service, ici comme ailleurs : ca
+recreerait n8n et ferait perdre des webhooks WooCommerce.
+
+Ce chemin est le **seul garanti** : il repart de la source et ne suppose rien
+sur ce qui traine dans le cache Docker.
+
+### Remettre le clone droit ensuite — [VPS]
+
+`checkout <sha>` laisse le clone du VPS en **HEAD detachee**. Tant qu'il y
+reste, `git pull` ne ramene plus rien : le deploiement suivant reconstruirait
+le meme vieux commit **sans que rien ne le signale**. La panne se lit alors
+« mon correctif n'a aucun effet », et on va la chercher dans le code.
+
+```bash
+git -C /root/crm-cbdoo checkout main
+```
+
+A faire des que le correctif est pousse, pas plus tard.
+
+### Le chemin rapide — CONDITIONNEL, non eprouve
+
+Juste apres un deploiement, l'image precedente est encore sur la machine, sans
+tag : c'est celle que `build` vient de remplacer. La retaguer eviterait la
+reconstruction. Mais elle n'est la que si personne n'a nettoye entre-temps, et
+rien ne le garantit.
+
+Se donner la preuve avant d'y compter :
+
+```bash
+docker images --filter "dangling=true"
+```
+
+**Ce chemin n'est volontairement pas ecrit ici comme une procedure : il n'a
+jamais ete passe sur cette machine.** Le jour ou il le sera pour de vrai,
+l'ecrire ici avec la commande de retag exacte, et pas avant. En attendant, le
+chemin garanti coute quelques minutes de build et ne se discute pas.
+
+### CE QUE LE RETOUR ARRIERE NE DEFAIT PAS
+
+**Le code revient, la base ne revient pas.** Un lot qui portait une migration
+laisse son schema en place : reconstruire une image ancienne redonne un code
+qui ignore les colonnes ajoutees. Selon le cas c'est inoffensif — une colonne
+de plus que personne ne lit — ou c'est une seconde panne par-dessus la
+premiere.
+
+La question a se poser AVANT de revenir en arriere est donc toujours la meme :
+**ce lot touchait-il `db/` ?** Si oui, le retour arriere du code ne suffit pas,
+et celui de la base se decide ligne a ligne, jamais en bloc.
+
+Exemple du 08/09/2026, le lot de navigation (pile d'historique, fleche retour,
+memoire des listes) : aucune migration, aucune ecriture en base, rien que du
+cote navigateur. Son retour arriere etait donc sans effet de bord. **Ce n'est
+pas le cas general de ce projet** — ne generalise pas cet exemple.
+
+---
+
 ## 4. Hygiene des images — surveillance, jamais de nettoyage global
 
 Un VPS qui reconstruit a chaque deploiement accumule des images sans tag, les
