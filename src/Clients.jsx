@@ -16,18 +16,29 @@ import { C, font, mono } from './palette.js';
 import { rechercherClients } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide } from './composants.jsx';
 import {
+    ancrage, filtresMemorises, memoriserDepart, memoriserFiltres, useRetourEnPlace,
+} from './navigation.js';
+import {
     telephoneLisible, motifTelephone, dateCourte, euros, statutCommande,
     badgeFidelite,
 } from './format.js';
 
 export default function Clients({ surOuvrirFiche, surErreurDonnees }) {
-    const [saisie, setSaisie] = useState('');
+    // La recherche est retrouvee au retour d'une fiche. L'ecran est demonte
+    // en partant — c'est voulu, il doit se recharger —, la saisie vivrait
+    // donc le temps d'un aller. Jay cherche « Dupont », ouvre la fiche,
+    // revient : il retrouvait un champ vide et tout le fichier.
+    const [saisie, setSaisie] = useState(() => filtresMemorises('clients', { saisie: '' }).saisie);
     const [reponse, setReponse] = useState(null);
     const [enCours, setEnCours] = useState(false);
     const [echec, setEchec] = useState(false);
     const champ = useRef(null);
 
     useEffect(() => { champ.current?.focus(); }, []);
+
+    useEffect(() => { memoriserFiltres('clients', { saisie }); }, [saisie]);
+
+    useRetourEnPlace('clients', reponse ? (reponse.resultats ?? []).map((c) => c.id) : null);
 
     // Recherche differee : on attend que la frappe se calme plutot que
     // d'interroger le serveur a chaque touche. Le premier appel part avec une
@@ -108,11 +119,15 @@ export default function Clients({ surOuvrirFiche, surErreurDonnees }) {
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {clients.map((c) => (
+                                    {clients.map((c, rang) => (
                                         <LigneClient
                                             key={c.id}
                                             client={c}
-                                            surOuvrir={() => surOuvrirFiche(c.id)}
+                                            ancre={ancrage('clients', c.id)}
+                                            surOuvrir={() => {
+                                                memoriserDepart('clients', c.id, rang);
+                                                surOuvrirFiche(c.id);
+                                            }}
                                         />
                                     ))}
                                 </tbody>
@@ -134,7 +149,7 @@ export default function Clients({ surOuvrirFiche, surErreurDonnees }) {
     );
 }
 
-function LigneClient({ client, surOuvrir }) {
+function LigneClient({ client, surOuvrir, ancre }) {
     const tel = telephoneLisible(client.telephone);
     const motif = !client.telephone ? motifTelephone(client.telephone_motif) : null;
     const aime = client.aime ?? [];
@@ -146,6 +161,7 @@ function LigneClient({ client, surOuvrir }) {
 
     return (
         <tr
+            {...ancre}
             onClick={surOuvrir}
             style={{ cursor: 'pointer' }}
             onMouseEnter={(e) => { e.currentTarget.style.background = '#F7FAF6'; }}

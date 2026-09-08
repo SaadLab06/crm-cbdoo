@@ -1,5 +1,15 @@
 // Mails — vue conversation, liste a gauche, fil a droite.
 //
+// PAS DE FLECHE RETOUR ICI, ET C'EST CONDITIONNEL — voir CLAUDE.md section 5,
+// « La navigation ». Cet ecran est a DEUX VOLETS : choisir un fil ne quitte
+// rien, la liste reste affichee a gauche. Une fleche y ramenerait nulle part.
+//
+// LA REGLE TOMBE DES QUE LES DEUX VOLETS NE TIENNENT PLUS COTE A COTE. Sur
+// telephone la grille se replie, la liste disparait quand un fil s'ouvre, et
+// l'ecran devient un vrai ecran de detail : LA FLECHE DEVIENT ALORS
+// OBLIGATOIRE. Ne lis pas « jamais de fleche », lis « pas de fleche tant que
+// les deux volets sont visibles ensemble ».
+//
 // =====================================================================
 // TOUT EST ORGANISE PAR gmail_thread_id, JAMAIS PAR client_id.
 //
@@ -30,6 +40,7 @@ import { C, font, mono } from './palette.js';
 import { lireMailsConversations, lireMailFil, repondreMail, traiterMail } from './api.js';
 import { Badge, Carte, Vide, BoutonSecondaire } from './composants.jsx';
 import { dateHeure } from './format.js';
+import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { CarteCommande } from './Fiche.jsx';
 
 // « À traiter » d'abord : c'est la pile de travail de Jay, les deux autres
@@ -43,9 +54,18 @@ const FILTRES = [
 export default function Mails({ surOuvrirFiche, surErreurDonnees }) {
     const [liste, setListe] = useState(null);
     const [echec, setEchec] = useState(false);
-    const [choisi, setChoisi] = useState(null);
-    const [filtre, setFiltre] = useState('a_traiter');
-    const [saisie, setSaisie] = useState('');
+    // Filtre, recherche ET FIL OUVERT sont retrouves au retour d'une fiche.
+    // Le fil compte autant que le filtre : ouvrir la fiche du client depuis un
+    // mail puis revenir rouvrait la liste sur rien, et Jay devait retrouver
+    // son fil a la main pour repondre.
+    const memoire = filtresMemorises('mails', { filtre: 'a_traiter', saisie: '', choisi: null });
+    const [choisi, setChoisi] = useState(memoire.choisi);
+    const [filtre, setFiltre] = useState(memoire.filtre);
+    const [saisie, setSaisie] = useState(memoire.saisie);
+
+    useEffect(() => {
+        memoriserFiltres('mails', { filtre, saisie, choisi });
+    }, [filtre, saisie, choisi]);
 
     const chargerListe = useCallback(async () => {
         try {

@@ -1,5 +1,15 @@
 // Conversations SMS — liste a gauche, fil a droite.
 //
+// PAS DE FLECHE RETOUR ICI, ET C'EST CONDITIONNEL — voir CLAUDE.md section 5,
+// « La navigation ». Cet ecran est a DEUX VOLETS : choisir un fil ne quitte
+// rien, la liste reste affichee a gauche. Une fleche y ramenerait nulle part.
+//
+// LA REGLE TOMBE DES QUE LES DEUX VOLETS NE TIENNENT PLUS COTE A COTE. Sur
+// telephone la grille se replie, la liste disparait quand un fil s'ouvre, et
+// l'ecran devient un vrai ecran de detail : LA FLECHE DEVIENT ALORS
+// OBLIGATOIRE. Ne lis pas « jamais de fleche », lis « pas de fleche tant que
+// les deux volets sont visibles ensemble ».
+//
 // =====================================================================
 // TOUT EST ORGANISE PAR NUMERO, JAMAIS PAR client_id.
 //
@@ -16,6 +26,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
 import { lireConversations, lireFil } from './api.js';
 import { Badge, Carte, Vide, BoutonSecondaire } from './composants.jsx';
+import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { dateHeure, etatSms, telephoneLisible } from './format.js';
 import SaisieSms from './SaisieSms.jsx';
 import FormulaireFiche from './FormulaireFiche.jsx';
@@ -24,7 +35,11 @@ import NouveauMessage from './NouveauMessage.jsx';
 export default function Conversations({ surOuvrirFiche, surErreurDonnees }) {
     const [liste, setListe] = useState(null);
     const [echec, setEchec] = useState(false);
-    const [choisi, setChoisi] = useState(null);
+    // LE FIL OUVERT SURVIT A L'ALLER-RETOUR VERS UNE FICHE. Cet ecran est
+    // demonte en partant — c'est voulu, il doit se recharger —, et Jay
+    // revenait donc sur une liste sans fil ouvert apres avoir seulement ete
+    // verifier une fiche. Le numero est la cle stable, comme partout ici.
+    const [choisi, setChoisi] = useState(() => filtresMemorises('sms', { choisi: null }).choisi);
     const [nouveau, setNouveau] = useState(false);
     // Brouillon repris du formulaire « Nouveau message » quand la bascule vers
     // une conversation existante a ete demandee alors qu'un texte etait deja
@@ -46,6 +61,8 @@ export default function Conversations({ surOuvrirFiche, surErreurDonnees }) {
     }, [surErreurDonnees]);
 
     useEffect(() => { chargerListe(); }, [chargerListe]);
+
+    useEffect(() => { memoriserFiltres('sms', { choisi }); }, [choisi]);
 
     // Point d'arrivee unique du formulaire « Nouveau message », dans ses deux
     // issues : bascule sur une conversation existante, et retour d'envoi a un

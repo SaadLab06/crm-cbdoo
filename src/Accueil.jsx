@@ -14,10 +14,11 @@
 // est conserve pour que l'ordre du prototype se retrouve le jour ou un lot
 // les ouvre, mais rien ne s'affiche tant que `actif` est faux.
 
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { C, font } from './palette.js';
 import { Onglets } from './composants.jsx';
 import { usePouls } from './pouls.js';
+import { installerRacine } from './navigation.js';
 import FileDuJour from './FileDuJour.jsx';
 import Clients from './Clients.jsx';
 import Commandes from './Commandes.jsx';
@@ -79,6 +80,24 @@ const ONGLETS = [
 
 const ONGLETS_VISIBLES = ONGLETS.filter((o) => o.actif);
 
+// Les entrees de pile qui sont des ONGLETS, par opposition a un ecran de
+// detail comme la fiche. Sert a retrouver l'onglet a souligner quand le
+// sommet de la pile est une fiche.
+const IDS_ONGLETS = new Set(ONGLETS.map((o) => o.id));
+
+const LIBELLES_RETOUR = {
+    file: '\u2190 Retour \u00e0 la file',
+    clients: '\u2190 Retour aux clients',
+    commandes: '\u2190 Retour aux commandes',
+    telephone: '\u2190 Retour au t\u00e9l\u00e9phone',
+    mails: '\u2190 Retour aux mails',
+    retours: '\u2190 Retour aux retours',
+    renvois: '\u2190 Retour aux renvois',
+    transporteur: '\u2190 Retour au transporteur',
+    avis: '\u2190 Retour aux avis',
+    fiche: '\u2190 Retour \u00e0 la fiche pr\u00e9c\u00e9dente',
+};
+
 // Numero du telephone SAV, celui que Tasker fait remonter. Il vient du cahier
 // des charges, pas d'un reglage : en constante plutot qu'au milieu du JSX,
 // pour qu'il se trouve du premier coup le jour ou il change.
@@ -87,15 +106,128 @@ const TELEPHONE_SAV = '07 83 34 82 95';
 export default function Accueil({
     baseJoignable, surReessayer, verificationEnCours, surDeconnexion, surSessionExpiree,
 }) {
-    // Trois ecrans, pas de routeur : l'appli est mono-utilisateur sur un seul
-    // poste, une URL partageable n'a aucun usage.
+    // =================================================================
+    // UNE PILE DE NAVIGATION, PAS UN ECRAN COURANT.
     //
-    // LA FILE EST L'ACCUEIL. La recherche s'atteint depuis la file, jamais
-    // l'inverse : Jay commence sa journee par ce qu'il a a faire, pas par un
-    // champ vide.
+    // L'etat precedent tenait UN SEUL cran d'histoire, dans `ecran.origine` :
+    // une fiche ouverte depuis une fiche — c'est possible, `surOuvrirFiche`
+    // est passe a Fiche.jsx — perdait le chainage et renvoyait a l'onglet.
+    // La pile le garde, et le sommet est l'ecran affiche.
     //
-    // { nom: 'file' } | { nom: 'clients' } | { nom: 'fiche', clientId }
-    const [ecran, setEcran] = useState({ nom: 'file' });
+    // LES ONGLETS EMPILENT AUSSI. Fichier -> Clients -> Mails, puis retour
+    // ramene a Clients : c'est ce que fait un navigateur, c'est ce qu'attend
+    // le geste retour. Deux clics de suite sur le meme onglet n'empilent
+    // rien — on ecrase les doublons consecutifs, sinon la fleche defilerait
+    // des ecrans identiques.
+    //
+    // Une entree : { nom: 'file' | 'clients' | ... } | { nom: 'fiche', clientId }
+    // =================================================================
+    const pileRef = useRef([{ nom: 'file' }]);
+    const [pile, setPile] = useState(pileRef.current);
+
+    // La pile vit dans une ref ET dans un etat. La ref est L'AUTORITE : elle
+    // est lue par le gestionnaire de `popstate`, qui n'est abonne qu'une fois
+    // et ne verrait sinon que la valeur du premier rendu. L'etat ne sert qu'a
+    // declencher le re-rendu. Ne les desynchronise jamais : passe par poser().
+    const poser = useCallback((suivante) => {
+        pileRef.current = suivante;
+        setPile(suivante);
+    }, []);
+
+    // Le pare-chocs de la racine — voir l'effet d'historique plus bas.
+    const sortieArmee = useRef(false);
+
+    const empiler = useCallback((entree) => {
+        const sommet = pileRef.current[pileRef.current.length - 1];
+        // Doublon consecutif : recliquer l'onglet actif ne cree pas d'entree.
+        if (sommet.nom === entree.nom && sommet.clientId === entree.clientId) return;
+
+        const suivante = [...pileRef.current, entree];
+        window.history.pushState({ crm: 'ecran', profondeur: suivante.length }, '');
+        // Jay a navigue : le droit de sortir par la fleche se reperd. Sans ce
+        // rearmement, un « retour » refuse le matin laisserait l'appli
+        // sortable d'un seul geste pour le reste de la journee.
+        sortieArmee.current = false;
+        poser(suivante);
+    }, [poser]);
+
+    // Le SEUL depilement passe par l'historique du navigateur. La fleche a
+    // l'ecran ne touche pas la pile : elle demande un retour au navigateur,
+    // qui emet `popstate`, qui depile. Un seul chemin — deux sources de
+    // verite finiraient par diverger, et le symptome serait une fleche qui
+    // marche une fois sur deux.
+    const revenir = useCallback(() => { window.history.back(); }, []);
+
+    useEffect(() => {
+        // Pose la sentinelle sous la racine. Idempotent — voir
+        // navigation.js : StrictMode rejoue cet effet en developpement.
+        installerRacine();
+
+        function surRetourNavigateur(ev) {
+            if (ev.state?.crm === 'ecran') {
+                // Retour a l'interieur de l'appli. On depile jusqu'a la
+                // profondeur portee par l'entree, jamais en dessous de 1.
+                const profondeur = Math.max(1, ev.state.profondeur ?? 1);
+                poser(pileRef.current.slice(0, profondeur));
+                sortieArmee.current = false;
+                return;
+            }
+
+            // On a atterri sur la sentinelle : Jay demande a sortir depuis la
+            // racine.
+            //
+            // ON REFUSE UNE SEULE FOIS, PUIS ON LAISSE PASSER. Une appli dont
+            // la fleche du navigateur ne sort jamais est un bug en soi sur PC.
+            // Le premier retour repose la racine — il protege du geste
+            // involontaire, celui qui ferait perdre un formulaire en cours.
+            // Le second traverse : s'il insiste, c'est qu'il veut sortir.
+            if (!sortieArmee.current) {
+                sortieArmee.current = true;
+                window.history.pushState(
+                    { crm: 'ecran', profondeur: pileRef.current.length }, '',
+                );
+                return;
+            }
+            // Il insiste : on laisse partir.
+            window.history.back();
+
+            // MAIS LE RETOUR PEUT NE RIEN FAIRE. Si le CRM a ete ouvert dans
+            // un onglet neuf — un signet, le cas courant — il n'y a rien
+            // derriere : la page ne se decharge pas et on reste GARE SUR LA
+            // SENTINELLE. L'historique se retrouve alors decale d'un cran par
+            // rapport a la pile, et le retour suivant ne ramene plus au bon
+            // ecran : Jay quitte la fiche et reste sur la fiche.
+            //
+            // On ne peut pas fermer un onglet a la place de Jay, et c'est tres
+            // bien ainsi. Ce qu'on peut faire, c'est ne pas laisser l'appli
+            // desaccordee : si l'on est toujours la, on repose la racine et on
+            // rearme le refus. Constate au banc du 08/09/2026.
+            window.setTimeout(() => {
+                if (window.history.state?.crm !== 'sentinelle') return;
+                sortieArmee.current = false;
+                window.history.pushState(
+                    { crm: 'ecran', profondeur: pileRef.current.length }, '',
+                );
+            }, 150);
+        }
+
+        window.addEventListener('popstate', surRetourNavigateur);
+        return () => window.removeEventListener('popstate', surRetourNavigateur);
+    }, [poser]);
+
+    const ecran = pile[pile.length - 1];
+
+    // L'onglet a souligner quand le sommet est une fiche : le dernier onglet
+    // traverse en descendant la pile. Une fiche ouverte depuis une fiche
+    // ouverte depuis les mails souligne toujours « Mails ».
+    let ongletActif = 'file';
+    for (let i = pile.length - 1; i >= 0; i -= 1) {
+        if (IDS_ONGLETS.has(pile[i].nom)) { ongletActif = pile[i].nom; break; }
+    }
+
+    // Ce qu'il y a SOUS le sommet : c'est la que la fleche ramene, et c'est
+    // donc ce que son libelle doit nommer.
+    const dessous = pile.length > 1 ? pile[pile.length - 2] : null;
 
     // LE SOUS-ONGLET DU TELEPHONE VIT ICI, pas dans Telephone.jsx.
     // Cet ecran est demonte des qu'une fiche s'ouvre — c'est ce qui garantit
@@ -117,18 +249,9 @@ export default function Accueil({
         if (err?.name === 'SessionExpiree') surSessionExpiree();
     }, [surSessionExpiree]);
 
-    // Ouvrir une fiche MEMORISE l'ecran d'ou l'on vient : revenir depuis une
-    // fiche ouverte par la recherche doit ramener a la recherche, pas a la
-    // file. Sans ca, chercher un client puis revenir renverrait ailleurs.
     const ouvrirFiche = useCallback((clientId) => {
-        setEcran((precedent) => ({
-            nom: 'fiche',
-            clientId,
-            origine: ['clients', 'commandes', 'telephone', 'mails', 'renvois',
-                      'transporteur'].includes(precedent.nom)
-                ? precedent.nom : 'file',
-        }));
-    }, []);
+        empiler({ nom: 'fiche', clientId });
+    }, [empiler]);
 
     return (
         <div style={styles.page}>
@@ -157,8 +280,8 @@ export default function Accueil({
                 a la liste — un retour naturel, en plus du bouton dedie. */}
             <Onglets
                 onglets={ONGLETS_VISIBLES}
-                actif={ecran.nom === 'fiche' ? (ecran.origine ?? 'file') : ecran.nom}
-                surChanger={(id) => setEcran({ nom: id })}
+                actif={ongletActif}
+                surChanger={(id) => empiler({ nom: id })}
             />
 
             {!baseJoignable && (
@@ -231,15 +354,8 @@ export default function Accueil({
                     <Fiche
                         clientId={ecran.clientId}
                         surOuvrirFiche={ouvrirFiche}
-                        surRetour={() => setEcran({ nom: ecran.origine ?? 'file' })}
-                        libelleRetour={{
-                            clients: '← Retour aux clients',
-                            commandes: '← Retour aux commandes',
-                            telephone: '← Retour au téléphone',
-                            mails: '← Retour aux mails',
-                            renvois: '← Retour aux renvois',
-                            avis: '← Retour aux avis',
-                        }[ecran.origine] ?? '← Retour à la file'}
+                        surRetour={revenir}
+                        libelleRetour={LIBELLES_RETOUR[dessous?.nom] ?? '← Retour à la file'}
                         surErreurDonnees={surErreurDonnees}
                     />
                 )}

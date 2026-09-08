@@ -51,6 +51,7 @@ import { lireFileDuJour, lireTachesFaites, modifierTache, qualifierTache } from 
 import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
 import FormulaireTache from './FormulaireTache.jsx';
 import { plusRecent } from './pouls.js';
+import { ancrage, memoriserDepart, useRetourEnPlace } from './navigation.js';
 import {
     telephoneLisible, dateCourte, dateHeure, detailTache, typeTache,
     sourceAvis, etoilesAvis, couleurNoteAvis,
@@ -127,6 +128,14 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
     const [actualisation, setActualisation] = useState(false);
     // La tache dont le panneau de qualification est ouvert, ou null.
     const [enQualification, setEnQualification] = useState(null);
+
+    // REPOSITIONNEMENT AU RETOUR D'UNE FICHE. C'est ici que ca compte le
+    // plus : Jay enchaine une quinzaine de fiches par jour, et clore une
+    // tache depuis la fiche la RETIRE de cette liste. La ligne d'ou il est
+    // parti n'existe donc plus au retour — il doit retomber sur celle qui a
+    // pris sa place, la tache suivante, pas en haut de l'ecran ni sur une
+    // position en pixels devenue fausse. Voir navigation.js, cas 2.
+    useRetourEnPlace('file', donnees ? donnees.taches.map((t) => t.id) : null);
 
     const charger = useCallback(async () => {
         try {
@@ -299,13 +308,17 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
 
                     {donnees.taches.length === 0
                         ? <Carte><Vide>Rien à rappeler.</Vide></Carte>
-                        : donnees.taches.map((t) => (
+                        : donnees.taches.map((t, rang) => (
                             <LigneTache
                                 key={t.id}
                                 tache={t}
                                 faite={false}
+                                ancre={ancrage('file', t.id)}
                                 surBasculer={() => cocher(t)}
-                                surOuvrir={t.client_id ? () => surOuvrirFiche(t.client_id) : null}
+                                surOuvrir={t.client_id ? () => {
+                                    memoriserDepart('file', t.id, rang);
+                                    surOuvrirFiche(t.client_id);
+                                } : null}
                                 panneau={enQualification === t.id && (
                                     <PanneauQualification
                                         surValidee={(maj) => qualifiee(t, maj)}
@@ -533,13 +546,14 @@ function BadgeCommandes({ tache }) {
     return <Badge ton="sage">{tache.nb_commandes} commandes</Badge>;
 }
 
-function LigneTache({ tache, faite, surBasculer, surOuvrir, panneau }) {
+function LigneTache({ tache, faite, surBasculer, surOuvrir, panneau, ancre }) {
     const tel = telephoneLisible(tache.numero);
     const etiquette = typeTache(tache.type);
     const cliquable = surOuvrir !== null;
 
     return (
         <Carte
+            {...ancre}
             style={{
                 ...styles.ligne,
                 ...(cliquable ? styles.cliquable : styles.orpheline),

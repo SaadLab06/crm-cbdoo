@@ -34,6 +34,7 @@
 // remonte en COALESCE. Voir infra/n8n-colis-decouverte.md.
 
 import { useCallback, useEffect, useState } from 'react';
+import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { C, font, mono } from './palette.js';
 import { lireColis, ecarterColis } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire } from './composants.jsx';
@@ -44,8 +45,10 @@ import {
 export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(false);
-    const [avecAnciens, setAvecAnciens] = useState(false);
+    const [avecAnciens, setAvecAnciens] = useState(() => filtresMemorises('transporteur', { avecAnciens: false }).avecAnciens);
     const [erreurAction, setErreurAction] = useState(null);
+
+    useEffect(() => { memoriserFiltres('transporteur', { avecAnciens }); }, [avecAnciens]);
 
     const charger = useCallback(async () => {
         try {

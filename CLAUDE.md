@@ -702,6 +702,66 @@ C'est le pendant, côté interface, de l'ordre par coût de l'erreur qui régit 
 fiche. La question n'est jamais « est-ce pratique », c'est **« que coûte le
 geste involontaire »**.
 
+### La navigation — une pile, et trois décisions
+
+L'appli navigue par une **pile** (`src/Accueil.jsx`), pas par un écran courant, et
+chaque empilement pose une entrée `history.pushState`. La flèche du navigateur et le
+geste retour Android fonctionnent donc, et **le dépilement ne passe que par `popstate`** :
+la flèche à l'écran demande un retour au navigateur, elle ne touche jamais la pile.
+Deux sources de vérité finiraient par diverger, et le symptôme serait une flèche qui
+marche une fois sur deux. Les onglets empilent aussi, les doublons consécutifs sont
+écrasés. Décidé et vérifié au banc le 08/09/2026.
+
+**1. Le retour à la racine se refuse UNE FOIS, puis laisse passer.**
+
+Refuser protège du geste involontaire, celui qui ferait perdre un formulaire en cours.
+Laisser passer ensuite est tout aussi obligatoire : **une appli dont la flèche du
+navigateur ne sort jamais est un bug en soi sur PC.** Le mécanisme est une entrée
+sentinelle posée sous la racine — sans elle, le navigateur quitterait la page avant
+qu'une ligne de notre code ne tourne.
+
+Le droit de sortir se **réarme dès que Jay rouvre un écran**. Sans ce réarmement, un
+retour refusé le matin laisserait l'appli sortable d'un seul geste tout le reste de la
+journée.
+
+Piège vérifié au banc : si rien ne précède le CRM dans l'onglet — un signet, le cas
+courant — `history.back()` ne fait rien, la page ne se décharge pas et **on reste garé
+sur la sentinelle**, historique décalé d'un cran par rapport à la pile. Jay quitterait
+alors une fiche pour rester sur la fiche. On repose donc la racine si l'on est toujours
+là. On ne peut pas fermer un onglet à sa place, et c'est très bien ainsi.
+
+**2. Le repositionnement au retour vise le RANG, pas la ligne.**
+
+L'écran de liste est rechargé au retour — c'est le démontage volontaire, il a raison,
+voir `src/navigation.js`. On restaure **ce que Jay avait tapé, jamais ce que le serveur
+avait répondu**.
+
+Si la ligne d'où il est parti a disparu — le cas courant de la file du jour, où clore
+une tâche depuis la fiche la retire de la liste — on se pose sur **celle qui a pris sa
+place**, au même rang, dernière ligne si la liste a raccourci. La position en pixels
+n'est qu'un dernier recours : elle viserait une ligne au hasard maintenant que la liste
+a raccourci, et ferait remonter Jay chercher où il en était à chaque retour, quinze fois
+par jour.
+
+**3. Pas de flèche retour sur les écrans à deux volets — RÈGLE CONDITIONNELLE.**
+
+Mails et Conversations affichent la liste à gauche et le fil à droite. Choisir un fil ne
+quitte aucun écran : la liste reste affichée. Une flèche y serait un retour qui ne ramène
+nulle part. Ces écrans mémorisent le fil ouvert à la place.
+
+**Cette décision tient à une seule condition — la liste ne disparaît jamais — et cette
+condition n'est pas un acquis.** Le jour où l'appli passe sur le téléphone de Jay, un
+deux-volets se replie : la liste disparaît quand un fil s'ouvre, et l'écran devient un
+vrai écran de détail. **Ce jour-là la flèche devient obligatoire sur ces deux écrans.**
+
+Ne lis donc pas cette règle comme « jamais de flèche sur Mails », mais comme « pas de
+flèche **tant que les deux volets sont visibles ensemble** ». Formulée autrement, elle se
+ferait annuler comme une incohérence par le premier qui la croiserait sur mobile.
+
+Corollaire à ne pas confondre avec elle : **Retours et Renvois n'ont pas d'écran de
+détail du tout**, ce sont des tableaux plats. Il n'y a rien d'où revenir, et ce n'est pas
+un oubli.
+
 ### Une simplification par rapport au cahier des charges
 
 Le CdC demande une « saisie rapide de l'issue d'un appel (joint, pas joint, à rappeler) ».

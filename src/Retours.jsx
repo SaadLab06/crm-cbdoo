@@ -21,6 +21,7 @@
 // =====================================================================
 
 import { useCallback, useEffect, useState } from 'react';
+import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { C, font, mono } from './palette.js';
 import {
     lireRetours, creerRetour, changerStatutRetour, supprimerRetour,
@@ -53,12 +54,14 @@ const TONS_STATUT = {
 export default function Retours({ surErreurDonnees }) {
     const [liste, setListe] = useState(null);
     const [echec, setEchec] = useState(false);
-    const [saisie, setSaisie] = useState('');
+    const [saisie, setSaisie] = useState(() => filtresMemorises('retours', { saisie: '' }).saisie);
     const [formOuvert, setFormOuvert] = useState(false);
     // L'identifiant en attente de confirmation de suppression. UN SEUL a la
     // fois : ouvrir une confirmation ferme la precedente.
     const [aConfirmer, setAConfirmer] = useState(null);
     const [erreurAction, setErreurAction] = useState(null);
+
+    useEffect(() => { memoriserFiltres('retours', { saisie }); }, [saisie]);
 
     const chargerListe = useCallback(async () => {
         try {

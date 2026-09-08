@@ -13,6 +13,7 @@ import { C, font, mono } from './palette.js';
 import { lireCommandes } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide } from './composants.jsx';
 import { dateCourte, euros, statutCommande } from './format.js';
+import { ancrage, memoriserDepart, useRetourEnPlace } from './navigation.js';
 
 export default function Commandes({ surOuvrirFiche, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
@@ -31,6 +32,8 @@ export default function Commandes({ surOuvrirFiche, surErreurDonnees }) {
     }, [surErreurDonnees]);
 
     const commandes = donnees?.commandes ?? [];
+
+    useRetourEnPlace('commandes', donnees ? commandes.map((o) => o.id) : null);
 
     return (
         <div style={styles.page}>
@@ -71,10 +74,11 @@ export default function Commandes({ surOuvrirFiche, surErreurDonnees }) {
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {commandes.map((o) => (
+                                    {commandes.map((o, rang) => (
                                         <LigneCommande
                                             key={o.id}
                                             commande={o}
+                                            rang={rang}
                                             surOuvrirFiche={surOuvrirFiche}
                                         />
                                     ))}
@@ -89,7 +93,7 @@ export default function Commandes({ surOuvrirFiche, surErreurDonnees }) {
     );
 }
 
-function LigneCommande({ commande, surOuvrirFiche }) {
+function LigneCommande({ commande, surOuvrirFiche, rang }) {
     // Un statut inconnu s'affiche BRUT en ton neutre. Les statuts du prototype
     // « Retour transporteur » et « En attente relais » viennent du Lot 5, non
     // livre : on n'invente aucune valeur absente de la base.
@@ -97,7 +101,7 @@ function LigneCommande({ commande, surOuvrirFiche }) {
     const lignes = commande.lignes ?? [];
 
     return (
-        <tr>
+        <tr {...ancrage('commandes', commande.id)}>
             <Td style={{ fontFamily: mono, fontSize: 12.5, fontWeight: 600 }}>
                 {commande.numero_affiche ?? commande.id}
                 {commande.primo && <div style={styles.primo}>1<sup>re</sup> commande</div>}
@@ -109,7 +113,10 @@ function LigneCommande({ commande, surOuvrirFiche }) {
                 {commande.client_id
                     ? <button
                         type="button"
-                        onClick={() => surOuvrirFiche(commande.client_id)}
+                        onClick={() => {
+                            memoriserDepart('commandes', commande.id, rang);
+                            surOuvrirFiche(commande.client_id);
+                        }}
                         style={styles.lienClient}
                       >{commande.client_nom}</button>
                     : <span style={styles.sansFiche}>Aucune fiche client</span>}

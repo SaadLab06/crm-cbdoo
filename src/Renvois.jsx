@@ -36,6 +36,7 @@
 // =====================================================================
 
 import { useCallback, useEffect, useState } from 'react';
+import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { C, font, mono } from './palette.js';
 import {
     lireRenvois, creerRenvoi, modifierRenvoi, supprimerRenvoi,
@@ -47,13 +48,15 @@ import { dateCourte } from './format.js';
 export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
     const [liste, setListe] = useState(null);
     const [echec, setEchec] = useState(false);
-    const [saisie, setSaisie] = useState('');
+    const [saisie, setSaisie] = useState(() => filtresMemorises('renvois', { saisie: '' }).saisie);
     // null = ferme ; { renvoi: null } = creation ; { renvoi } = edition.
     const [formulaire, setFormulaire] = useState(null);
     // L'identifiant en attente de confirmation de suppression. UN SEUL a la
     // fois : ouvrir une confirmation ferme la precedente.
     const [aConfirmer, setAConfirmer] = useState(null);
     const [erreurAction, setErreurAction] = useState(null);
+
+    useEffect(() => { memoriserFiltres('renvois', { saisie }); }, [saisie]);
     // L'ECRITURE EN BASE A REUSSI mais le relais vers le Google Sheet a
     // echoue (sheet_ok: false). Ce n'est PAS une erreur — rien n'est perdu,
     // pas de rollback — c'est un avertissement : le Sheet est en retard

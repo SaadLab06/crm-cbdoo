@@ -34,6 +34,7 @@
 // croire.
 
 import { useCallback, useEffect, useState } from 'react';
+import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { C, font } from './palette.js';
 import { lireAvis, lireCandidatsAvis, rattacherAvis, releverAvis } from './api.js';
 import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
@@ -52,11 +53,14 @@ const FILTRES = [
 export default function Avis({ surOuvrirFiche, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(false);
-    const [saisie, setSaisie] = useState('');
-    const [filtre, setFiltre] = useState('tous');
+    const memoire = filtresMemorises('avis', { saisie: '', filtre: 'tous' });
+    const [saisie, setSaisie] = useState(memoire.saisie);
+    const [filtre, setFiltre] = useState(memoire.filtre);
     // L'avis dont le selecteur de fiche est ouvert. UN SEUL a la fois.
     const [enRattachement, setEnRattachement] = useState(null);
     const [erreurAction, setErreurAction] = useState(null);
+
+    useEffect(() => { memoriserFiltres('avis', { saisie, filtre }); }, [saisie, filtre]);
     const [releveEnCours, setReleveEnCours] = useState(false);
 
     const charger = useCallback(async () => {
