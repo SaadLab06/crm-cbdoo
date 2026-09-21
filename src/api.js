@@ -122,6 +122,33 @@ export const resoudreNumero = (saisie) =>
 export const lireCommandes = () => appelerApi('/api/commandes');
 
 /**
+ * Le catalogue : une variete, ses paliers de poids REELS.
+ * Deduit de ce qui a ete vendu, il n'existe pas de table `produits`.
+ * Sert la recherche du panneau « Modifier la commande ».
+ */
+export const lireProduits = () => appelerApi('/api/produits');
+
+/**
+ * Modifier les produits d'une commande.
+ *
+ * `varietes` porte l'etat VOULU, pas un delta : [{ nom, grammes }]. Le
+ * serveur compare avec la commande et en deduit ce qui bouge, ce qui rend
+ * un double envoi inoffensif. Une variete absente de la liste est laissee
+ * intacte, elle n'est pas retiree.
+ *
+ * `retirer_lignes` porte les `lignes_commande.id` des lignes SANS
+ * grammage a supprimer : un cadeau, une box, un grinder.
+ *
+ * Le serveur ecrit dans WooCommerce AVANT d'ecrire en base. Un echec
+ * n'ecrit rien nulle part et la saisie doit rester a l'ecran.
+ */
+export const modifierCommande = (id, { varietes, retirer_lignes }) =>
+    appelerApi(`/api/commandes/${encodeURIComponent(id)}/modifier`, {
+        methode: 'POST',
+        corps: { varietes, retirer_lignes: retirer_lignes ?? [] },
+    });
+
+/**
  * Volet gauche des mails : une conversation par FIL Gmail, jamais par client.
  * `filtre` ∈ a_traiter | traites | tous ; `q` cherche sur l'adresse du
  * correspondant et le nom du client rattache — pas le sujet, pas le corps.

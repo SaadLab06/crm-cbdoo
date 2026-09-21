@@ -8,14 +8,14 @@
   "engines": {
     "node": ">=22.12.0 <26.0.0"
   },
-  "//scripts": "verifier = le controle a passer sur le Mac AVANT chaque git push de deploiement. node --check valide la GRAMMAIRE ; verifier-chargement.mjs EXECUTE le corps du module et attrape ce que --check ne voit pas — une constante lue avant sa declaration, qui ne se manifeste qu'au demarrage du conteneur. Pourquoi ce script existe : incident du 07/08/2026, appli hors service sur ReferenceError SQL_ETAT_SMS.",
+  "//scripts": "verifier = le controle a passer sur le Mac AVANT chaque git push de deploiement. node --check valide la GRAMMAIRE ; verifier-chargement.mjs EXECUTE le corps du module et attrape ce que --check ne voit pas — une constante lue avant sa declaration, qui ne se manifeste qu'au demarrage du conteneur. Pourquoi ce script existe : incident du 07/08/2026, appli hors service sur ReferenceError SQL_ETAT_SMS. verifier-composition.mjs teste la composition des grammages de « Modifier la commande » : une composition fausse ne se voit NULLE PART a l'ecran, elle se voit dans le colis.",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "start": "node server.js",
-    "verifier": "node --check server.js && node outils/verifier-chargement.mjs && vite build",
+    "verifier": "node --check server.js && node outils/verifier-chargement.mjs && node outils/verifier-composition.mjs && vite build",
     "workflows": "node outils/synchroniser-workflows.mjs",
-    "bancs": "node outils/bancs/colissimo-timeline.mjs && node outils/bancs/chronopost-timeline.mjs"
+    "bancs": "node outils/bancs/colissimo-timeline.mjs && node outils/bancs/chronopost-timeline.mjs && node outils/bancs/commande-modifier.mjs && node outils/bancs/route-commande-modifier.mjs"
   },
   "//dependencies": "Ce dont le PROCESSUS NODE a besoin pour tourner. Rien d'autre. C'est ce que l'etage d'execution du Dockerfile installe avec npm ci --omit=dev.",
   "dependencies": {

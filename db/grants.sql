@@ -341,14 +341,42 @@ GRANT INSERT ON TABLE public.sms_sortants TO crm_web;
 
 
 -- ---------------------------------------------------------------------
--- 8. Sequences : USAGE sur les sept tables ou l'appli insere.
+-- 7 bis. lignes_commande : INSERT, UPDATE, DELETE. commandes : UPDATE seul.
+--    Ouvert par la migration 016 pour « Modifier la commande » (onglet
+--    Commandes). Ces deux tables etaient en lecture seule pour l'appli.
+--
+--    WooCommerce reste la source de verite : l'appli n'ecrit ici
+--    qu'APRES que WooCommerce a accepte la modification. Une
+--    resynchronisation n8n reecrit donc la meme chose, et les deux
+--    ecrivains ne divergent pas. L'ordre est tenu dans server.js.
+--
+--    Le DELETE est la TROISIEME exception nommee, et se justifie comme
+--    les deux autres : lignes_commande est une table FEUILLE (sa seule
+--    cle etrangere SORT vers commandes, aucune table ne la reference),
+--    enlever un produit EST la fonctionnalite, WooCommerce supprime lui
+--    aussi la ligne au lieu de la desactiver, et la suppression est
+--    toujours bornee a une commande, dans la transaction qui reecrit ses
+--    lignes. Raisonnement complet dans la migration 016.
+--
+--    commandes n'a ni INSERT ni DELETE : une commande nait chez
+--    WooCommerce, et l'effacer orphelinerait ses retours et ses renvois
+--    (ON DELETE SET NULL) sans que personne le voie. UPDATE couvre
+--    total_cts et maj_le, qui doivent suivre les lignes.
+-- ---------------------------------------------------------------------
+GRANT INSERT, UPDATE, DELETE ON TABLE public.lignes_commande TO crm_web;
+GRANT UPDATE ON TABLE public.commandes TO crm_web;
+
+
+-- ---------------------------------------------------------------------
+-- 8. Sequences : USAGE sur les huit tables ou l'appli insere.
 --    Sans USAGE, un INSERT sur une colonne id en DEFAULT nextval(...) echoue
 --    avec « permission denied for sequence », alors meme que l'INSERT sur la
 --    table est accorde. Piege classique, message peu parlant.
 --    USAGE seul : suffit pour nextval(). Pas de SELECT (lire last_value n'a
 --    aucun usage ici), pas d'UPDATE (setval reecrirait le compteur).
---    commandes et lignes_commande ne figurent pas ici : l'appli n'y insere
---    pas, ces tables sont alimentees par n8n depuis WooCommerce.
+--    commandes ne figure pas ici : l'appli n'y insere pas, une commande
+--    nait chez WooCommerce. lignes_commande y figure depuis la migration
+--    016, l'appli insere un produit ajoute a une commande existante.
 -- ---------------------------------------------------------------------
 GRANT USAGE ON SEQUENCE
     public.clients_id_seq,
@@ -357,7 +385,8 @@ GRANT USAGE ON SEQUENCE
     public.sms_sortants_id_seq,
     public.retours_id_seq,
     public.renvois_id_seq,
-    public.avis_id_seq
+    public.avis_id_seq,
+    public.lignes_commande_id_seq
 TO crm_web;
 
 

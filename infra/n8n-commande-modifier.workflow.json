@@ -1,0 +1,186 @@
+{
+  "name": "CRM CBDOO - Commandes - Modifier la commande",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "crm-commande-modifier",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "id": "Webhook",
+      "name": "Webhook",
+      "webhookId": "A-GENERER-A-L-IMPORT",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "A-SELECTIONNER",
+          "name": "x-crm-secret — le secret sortant du CRM"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "=https://cbdoo.fr/wp-json/wc/v3/orders/{{ $json.body.commande_id }}",
+        "authentication": "genericCredentialType",
+        "options": {},
+        "genericAuthType": "httpBasicAuth"
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        300
+      ],
+      "id": "Lire la commande",
+      "name": "Lire la commande",
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "A-SELECTIONNER",
+          "name": "CBdooo — cle API WooCommerce en Basic Auth"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const corps = $('Webhook').first().json.body;\nconst commande = $input.first().json;\n\n// LA SUPPRESSION D'UNE LIGNE SE FAIT PAR QUANTITE ZERO.\n// C'EST LE POINT LE PLUS INCERTAIN DE CE WORKFLOW, et le premier a\n// verifier au banc d'essai (infra/n8n-commande-modifier.md, section 5) :\n// si les lignes ne disparaissent pas apres le PUT, remplacer\n//     { id, quantity: 0 }\n// par\n//     { id, product_id: null }\n// Tout le reste depend de ce point.\nconst line_items = [];\nfor (const id of corps.retirer ?? []) {\n  line_items.push({ id: Number(id), quantity: 0 });\n}\n\n// ON N'ENVOIE QUE DES IDENTIFIANTS, JAMAIS UN NOM. Trois produits de la\n// boutique s'appellent presque « WHITE WIDOW V3 » : le vrai (45380), le\n// cadeau (243894) et un residu « old » (95780). Une recherche par nom\n// finirait par prendre le mauvais, en silence. Le CRM a deja resolu\n// l'identifiant avec la Store API, ici on applique.\nfor (const a of corps.ajouter ?? []) {\n  const ligne = { product_id: a.product_id, quantity: a.quantite ?? 1 };\n  // variation_id seulement s'il existe : un produit simple n'en a pas,\n  // et en envoyer un a zero ferait echouer la ligne.\n  if (a.variation_id) ligne.variation_id = a.variation_id;\n  line_items.push(ligne);\n}\n\n// AUCUN PRIX N'EST ENVOYE. WooCommerce applique le tarif courant de la\n// variation et recalcule le total. Envoyer un prix le figerait sur une\n// estimation du CRM, qui n'a pas de tarif a jour : les paliers ne sont\n// pas proportionnels et l'historique des ventes n'est pas un tarif.\n\n// LA NOTE S'AJOUTE A LA SUITE, elle n'ecrase pas. Cahier des charges du\n// 21/09/2026, point 5 : « a la suite de ce qui s'y trouve deja ».\nconst ancienne = (commande.customer_note ?? '').trim();\nconst customer_note = ancienne ? `${ancienne}\\n${corps.note}` : corps.note;\n\nreturn [{ json: { commande_id: corps.commande_id, line_items, customer_note } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ],
+      "id": "Construire la modification",
+      "name": "Construire la modification"
+    },
+    {
+      "parameters": {
+        "method": "PUT",
+        "url": "=https://cbdoo.fr/wp-json/wc/v3/orders/{{ $json.commande_id }}",
+        "authentication": "genericCredentialType",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ line_items: $json.line_items, customer_note: $json.customer_note }) }}",
+        "options": {},
+        "genericAuthType": "httpBasicAuth"
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        300
+      ],
+      "id": "Appliquer",
+      "name": "Appliquer",
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "A-SELECTIONNER",
+          "name": "CBdooo — cle API WooCommerce en Basic Auth"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const o = $input.first().json;\n\n// prix_unitaire_cts : le total de la ligne divise par sa quantite. On\n// prend `total` et non `subtotal` : c'est ce qui a ete facture, remise\n// comprise, et c'est ce que porte l'historique en base.\nconst lignes = (o.line_items ?? []).map((l) => ({\n  woo_line_id: String(l.id),\n  produit: l.name,\n  quantite: l.quantity,\n  prix_unitaire_cts: Math.round((Number(l.total) / (l.quantity || 1)) * 100),\n}));\n\n// LA SOMME DES LIGNES, PORT EXCLU. C'est la convention de\n// commandes.total_cts : sur la commande d'essai 457118, les six lignes\n// font 22587 et total_cts vaut 22587. Le port vit dans port_cts.\nconst total_cts = lignes.reduce((s, l) => s + l.prix_unitaire_cts * l.quantite, 0);\n\n// `lignes` decrit la commande ENTIERE apres modification, pas seulement\n// ce qui a bouge : le CRM efface les lignes de la commande et reecrit\n// exactement ce tableau. Sans lui il refuse d'ecrire, et c'est voulu.\nreturn [{ json: { ok: true, total_cts, lignes } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        300
+      ],
+      "id": "Mettre en forme la reponse",
+      "name": "Mettre en forme la reponse"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1320,
+        300
+      ],
+      "id": "Repondre au CRM",
+      "name": "Repondre au CRM"
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Lire la commande",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lire la commande": {
+      "main": [
+        [
+          {
+            "node": "Construire la modification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Construire la modification": {
+      "main": [
+        [
+          {
+            "node": "Appliquer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Appliquer": {
+      "main": [
+        [
+          {
+            "node": "Mettre en forme la reponse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mettre en forme la reponse": {
+      "main": [
+        [
+          {
+            "node": "Repondre au CRM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Paris"
+  },
+  "pinData": {}
+}

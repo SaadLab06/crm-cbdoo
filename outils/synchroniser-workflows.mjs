@@ -61,6 +61,21 @@ import { readFileSync, writeFileSync } from 'node:fs';
 // ---------------------------------------------------------------------
 const CARTE = [
     {
+        // Ajoute le 21/09/2026. Ce workflow manquait a la carte : l'outil
+        // rendait « 0 ecart » sans jamais le regarder, ce qui est pire
+        // qu'une absence de controle puisque ca ressemble a un controle.
+        // Il n'a que deux noeuds Code, le secret etant passe en Header
+        // Auth sur le Webhook (voir la spec, section 3.2).
+        json: 'infra/n8n-commande-modifier.workflow.json',
+        spec: 'infra/n8n-commande-modifier.md',
+        noeuds: {
+            'Construire la modification':
+                ['javascript', '### 3.4 — Construire la modification', '### 3.5 —'],
+            'Mettre en forme la reponse':
+                ['javascript', '### 3.6 — Mettre en forme la reponse', '### 3.7 —'],
+        },
+    },
+    {
         json: 'infra/n8n-colis-decouverte.workflow.json',
         spec: 'infra/n8n-colis-decouverte.md',
         noeuds: {

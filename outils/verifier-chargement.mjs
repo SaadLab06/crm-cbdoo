@@ -60,6 +60,13 @@ process.env.CRM_SECRET_WEBHOOK_MAIL ??= 'controle-sans-valeur-secrete';
 process.env.CRM_WEBHOOK_RENVOI_CREER ??= 'https://controle.invalid/webhook-renvoi-creer';
 process.env.CRM_WEBHOOK_RENVOI_MODIFIER ??= 'https://controle.invalid/webhook-renvoi-modifier';
 process.env.CRM_WEBHOOK_RENVOI_SUPPRIMER ??= 'https://controle.invalid/webhook-renvoi-supprimer';
+// Onglet Commandes, « Modifier la commande » : le webhook n8n qui applique
+// la modification dans WooCommerce. Factice comme les autres.
+process.env.CRM_WEBHOOK_COMMANDE_MODIFIER ??= 'https://controle.invalid/webhook-commande-modifier';
+// L'adresse de la boutique, pour lire le catalogue. Factice ici : le
+// catalogue est charge a la PREMIERE REQUETE, pas au chargement du module,
+// donc ce controle ne sort jamais sur le reseau.
+process.env.CRM_BOUTIQUE_URL ??= 'https://controle.invalid';
 // Onglet Avis. Le secret d'ingestion doit faire 32 caracteres au moins et la
 // date etre une vraie date AAAA-MM-JJ, sinon server.js sort en 1 et le
 // controle echouerait pour la mauvaise raison.

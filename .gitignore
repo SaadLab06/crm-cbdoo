@@ -16,3 +16,6 @@ dist/
 npm-debug.log*
 .DS_Store
 tmp-*
+
+# Etat de l'outillage d'assistance, local a un poste.
+.omc/
