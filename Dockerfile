@@ -37,7 +37,13 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 
-COPY vite.config.js index.html sms-segments.js ./
+# LES MODULES PARTAGES DE LA RACINE SE COPIENT UN PAR UN, ET C'EST LE
+# PIEGE. src/ importe `../sms-segments.js` et `../composition-commande.js` :
+# ils sont hors de src/, donc `COPY src ./src` ne les emporte pas. Un module
+# ajoute a la racine et oublie ici casse le build a `npm run build`, avec un
+# UNRESOLVED_IMPORT — et seulement dans l'image, jamais sur le poste, ou le
+# fichier est la. Arrive le 22/09/2026 avec composition-commande.js.
+COPY vite.config.js index.html sms-segments.js composition-commande.js ./
 COPY src ./src
 RUN npm run build
 
@@ -91,7 +97,14 @@ RUN npm ci --omit=dev && npm cache clean --force
 # l'image d'execution. Le module doit donc etre copie explicitement ici.
 # --chmod=644 comme les autres : les fichiers du VPS sont en 600 depuis
 # l'incident du umask, c'est ce drapeau qui les rattrape.
-COPY --chown=node:node --chmod=644 server.js sms-segments.js ./
+# composition-commande.js et catalogue-boutique.js suivent la meme regle que
+# sms-segments.js, pour « Modifier la commande » : le premier est partage
+# avec src/Commandes.jsx (l'apercu montre a Jay ce que le serveur va
+# construire, parce que c'est le meme code), le second lit le catalogue de la
+# boutique. server.js importe les deux au CHARGEMENT : les oublier ici ne
+# casse pas le build, ca casse le demarrage du conteneur, en boucle.
+COPY --chown=node:node --chmod=644 server.js sms-segments.js \
+     composition-commande.js catalogue-boutique.js ./
 
 # PAS de --chmod ici, et c'est deliberé : --chmod s'applique aussi aux
 # REPERTOIRES, et un repertoire en 644 perd son bit d'execution, donc ne peut
