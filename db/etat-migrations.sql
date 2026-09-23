@@ -1,0 +1,67 @@
+-- =====================================================================
+-- Quelles migrations sont appliquees sur CETTE base ? — lecture seule
+-- =====================================================================
+-- OU LE JOUER
+--   Sur crm_cbdoo, en 'postgres', dans DBeaver (ou psql). SQL pur, aucune
+--   ecriture. Une ligne par migration, `appliquee` = t / f.
+--
+-- POURQUOI CE FICHIER
+--   Le depot ne tient pas de table de migrations : chacune se joue a la
+--   main, et l'historique de ce qui a ete joue n'existe que dans la base.
+--   Le 23/09/2026, la production n'avait jamais recu le travail de Saad
+--   (le clone du VPS tirait un ancien depot) : avant de deployer, il faut
+--   savoir ou en est la base, pas le supposer.
+--
+-- COMMENT IL DECIDE
+--   Chaque migration laisse une TRACE structurelle (colonne, table, droit).
+--   C'est cette trace qui est testee, pas un compteur. La 015 n'a pas de
+--   trace testable sans lire le texte du COMMENT : on compare le texte.
+-- =====================================================================
+
+SELECT m.numero, m.objet,
+       m.appliquee,
+       CASE WHEN m.appliquee THEN '' ELSE 'A JOUER : db/migrations/' || m.fichier END AS action
+  FROM (VALUES
+    ('008', 'table colis + vue_colis', '008-colis-et-unicite-bienvenue.sql',
+        to_regclass('public.colis') IS NOT NULL),
+    ('009', 'vue_colis.expedie_le', '009-vue-colis-expedie-le.sql',
+        EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'vue_colis' AND column_name = 'expedie_le')),
+    ('010', 'commandes.pays', '010-commandes-pays.sql',
+        EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'commandes' AND column_name = 'pays')),
+    ('011', 'commandes.livre_confirme_le', '011-colissimo-livraison-confirmee.sql',
+        EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'commandes' AND column_name = 'livre_confirme_le')),
+    ('012', 'commandes.livre_confirme_erreur', '012-colissimo-erreur-terminale.sql',
+        EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'commandes' AND column_name = 'livre_confirme_erreur')),
+    ('013', 'interactions.qualif_ressenti', '013-qualif-ressenti.sql',
+        EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'interactions' AND column_name = 'qualif_ressenti')),
+    ('014', 'commandes.suivi_ecarte_le + UPDATE colonne', '014-commandes-suivi-ecarte.sql',
+        EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'commandes' AND column_name = 'suivi_ecarte_le')
+        AND has_column_privilege('crm_web', 'public.commandes', 'suivi_ecarte_le', 'UPDATE')),
+    ('015', 'COMMENT corrige sur livre_confirme_verifie_le', '015-verifie-le-comment.sql',
+        col_description('public.commandes'::regclass,
+            (SELECT attnum FROM pg_attribute WHERE attrelid = 'public.commandes'::regclass
+              AND attname = 'livre_confirme_verifie_le')) ILIKE '%POSEE DES QUE L''API A REPONDU%'),
+    ('016', 'crm_web ecrit lignes_commande (Saad, 21/09)', '016-modifier-commande-droits.sql',
+        has_table_privilege('crm_web', 'public.lignes_commande', 'INSERT')
+        AND has_table_privilege('crm_web', 'public.lignes_commande', 'DELETE')
+        AND has_sequence_privilege('crm_web', 'public.lignes_commande_id_seq', 'USAGE')),
+    ('017', 'table mouvements_sav (Stock SAV)', '017-mouvements-sav.sql',
+        to_regclass('public.mouvements_sav') IS NOT NULL),
+    ('018', 'commandes : UPDATE colonne, plus de table', '018-commandes-update-colonnes.sql',
+        has_column_privilege('crm_web', 'public.commandes', 'total_cts', 'UPDATE')
+        AND has_column_privilege('crm_web', 'public.commandes', 'maj_le', 'UPDATE')
+        AND NOT has_table_privilege('crm_web', 'public.commandes', 'UPDATE'))
+  ) AS m (numero, objet, fichier, appliquee)
+ ORDER BY m.numero;
+
+-- La base Stock existe-t-elle sur ce serveur ? (se joue depuis n'importe
+-- quelle base : pg_database est global)
+SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'stock_cbdoo') AS base_stock_creee,
+       EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'stock_app')     AS role_stock_app,
+       EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'stock_lecture') AS role_stock_lecture;

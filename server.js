@@ -109,21 +109,25 @@ const URL_WEBHOOK_STOCK = process.env.CRM_WEBHOOK_STOCK_MOUVEMENT;
 // pour savoir si elle est EXPORTEE. Meme raison que pour la modification
 // de commande : l'appli n'a pas WOO_CK/WOO_CS et ne doit pas les avoir.
 const URL_WEBHOOK_COMMANDE_LIRE = process.env.CRM_WEBHOOK_COMMANDE_LIRE;
-// Les noms possibles de la meta « Export Status », dans l'ordre d'essai.
-// NON VERIFIE SUR LA BOUTIQUE (aucun acces WooCommerce depuis le Mac) :
-// le defaut est la meta du plugin SkyVerge « Customer/Order CSV Export »,
-// qui ajoute exactement la colonne et le filtre decrits dans le brief,
-// puis sa variante v5. A confirmer avec la requete de infra/stock.md.
-const CLES_META_EXPORT = String(process.env.CRM_EXPORT_META_CLES
-    ?? '_wc_customer_order_csv_export_is_exported,_wc_customer_order_export_csv_is_exported')
+// Le nom de la meta « Export Status », RELEVE EN PRODUCTION par Karol le
+// 23/09/2026 (evenements_woo, commande 457166 exportee) : `woe_order_exported`
+// = '1', posee par « Advanced Order Export for WooCommerce » (prefixe woe_).
+// Une commande non exportee ne porte PAS la meta. La variable reste la pour
+// le jour ou le plugin change ; plusieurs noms, separes par des virgules,
+// s'essaient dans l'ordre.
+const CLES_META_EXPORT = String(process.env.CRM_EXPORT_META_CLES ?? 'woe_order_exported')
     .split(',').map((s) => s.trim()).filter((s) => s.length > 0);
 // Ce que veut dire l'ABSENCE de la meta sur une commande :
-//   'inconnue'     (defaut) — on ne sait pas, et on le dit. Une annulation
-//                  est refusee, le panneau de Saad avertit mais laisse faire.
-//   'non_exportee' — le plugin ne pose la meta qu'a l'export : absente
-//                  veut dire pas encore exportee.
-// A regler UNE FOIS, quand la meta aura ete vue en vrai.
-const META_EXPORT_ABSENTE = process.env.CRM_EXPORT_META_ABSENTE ?? 'inconnue';
+//   'non_exportee' (defaut) — le plugin ne pose la meta qu'a l'export :
+//                  absente veut dire pas encore exportee (releve du 23/09).
+//   'inconnue'     — on ne sait pas, et on le dit : une annulation est
+//                  refusee, le panneau de Saad avertit sans bloquer.
+//
+// LA LECTURE EST TOUJOURS EN DIRECT chez WooCommerce, par le webhook n8n
+// crm-commande-lire — JAMAIS depuis evenements_woo : la meta n'y apparait
+// que si un webhook est arrive apres l'export, et une commande exportee
+// restee en Processing peut ne pas l'avoir dans son dernier webhook.
+const META_EXPORT_ABSENTE = process.env.CRM_EXPORT_META_ABSENTE ?? 'non_exportee';
 // « Saisi par » : l'appli n'a qu'un utilisateur et la session ne porte
 // aucun nom. DECISIONS-stock.md, D8.
 const UTILISATEUR_SAV = String(process.env.CRM_UTILISATEUR_SAV ?? 'Jay').trim() || 'Jay';

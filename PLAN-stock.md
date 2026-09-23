@@ -427,11 +427,9 @@ seul écart avec « en local ».
 
 ### Pas fait, et pourquoi
 
-- **La meta « Export Status » n'est pas relevée.** Aucun accès WooCommerce
-  depuis le Mac. Défaut SkyVerge + variante, en configuration ; requête
-  DBeaver et `curl` fournis (`infra/stock.md`, § 3). Tant que ce n'est pas
-  confirmé, une annulation est refusée (état inconnu) et le panneau de Saad
-  avertit sans bloquer.
+- ~~La meta « Export Status » n'est pas relevée.~~ **Relevée par Karol le
+  23/09** : `woe_order_exported = 1`, absente avant l'export (D11). Défauts
+  du code alignés, lecture toujours en direct par n8n.
 - **Les workflows ne sont pas importés** dans n8n (point d'arrêt). Les
   réglages de nœuds qui ne sont pas du code — *On Error* du HTTP Request,
   *Response Code* du Respond — sont dans les JSON et rappelés dans la
@@ -450,7 +448,10 @@ colonnes (D16). `verif-crm-web.sql` rend désormais `update_de_table_NE_DOIT_PAS
 
 ### Ce que Karol doit faire à la main — dans l'ordre
 
-Détail, commandes et « où taper » : **`infra/stock.md`**.
+**La procédure complète, corrigée le 23/09 (sauvegarde, rattrapage de Saad —
+la production n'avait jamais reçu son travail —, fichier d'environnement
+réel, déploiement depuis le distant `saad`, retour arrière), est
+`infra/stock.md`.** La liste ci-dessous en est le sommaire.
 
 1. **[MAC]** relire `DECISIONS-stock.md` — surtout D6 (produit non envoyé =
    annulation partielle), D10 (les cadeaux sont de la fleur), D11 (la meta) —

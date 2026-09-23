@@ -83,7 +83,7 @@ function executerCode(code, noeuds, entree) {
 
 // --- L'etat pilote par le banc ---------------------------------------
 let panne = false;
-const exportsPilotes = new Map();   // commande_id -> { id, status, meta_data } | 'absente'
+const exportsPilotes = new Map();   // commande_id -> { id, status, meta_data } | 'introuvable'
 
 // --- Le serveur ------------------------------------------------------
 function lireCorps(req) {
@@ -108,7 +108,10 @@ const serveur = createServer(async (req, res) => {
         return repondre(res, 200, { ok: true, panne });
     }
     if (req.url === '/banc/export') {
-        if (corps?.absente) exportsPilotes.set(String(corps.commande_id), 'absente');
+        // `introuvable` : WooCommerce ne connait pas la commande (404).
+        // `absente` : la commande existe, SANS aucune meta — c'est le cas
+        // d'une commande pas encore exportee (releve du 23/09/2026).
+        if (corps?.introuvable) exportsPilotes.set(String(corps.commande_id), 'introuvable');
         else {
             // WooCommerce rend un id NUMERIQUE ; l'id du banc est prefixe
             // (« banc-457118 »), on n'en garde que les chiffres.
@@ -140,7 +143,7 @@ const serveur = createServer(async (req, res) => {
             const pilote = exportsPilotes.get(String(corps.commande_id));
             // Ce que le noeud HTTP Request rendrait : la commande, ou une
             // erreur passee par « Continue on error » (pas d'id).
-            const reponseWoo = pilote && pilote !== 'absente'
+            const reponseWoo = pilote && pilote !== 'introuvable'
                 ? pilote
                 : { error: { message: '404 - Not Found' } };
             const sortie = executerCode(CODE_REPONSE_LIRE, { Webhook: webhook }, reponseWoo);

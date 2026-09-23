@@ -121,22 +121,23 @@ toujours en fin de nom ; les autres noms à plusieurs nombres (gummies
 À confirmer par Karol : si le stock cadeau est tenu à part chez Lukasz, il
 faudra garder le préfixe.
 
-## D11. L'état d'export se lit en direct chez WooCommerce, par un webhook n8n de lecture
+## D11. L'état d'export se lit EN DIRECT chez WooCommerce ; la meta est `woe_order_exported`
 
-Pas par `evenements_woo` (purgé à 30 jours, et rien ne garantit que le plugin
-d'export déclenche un webhook en posant sa meta). Le nom de la meta est en
-configuration (`CRM_EXPORT_META_CLES`), défaut
-`_wc_customer_order_csv_export_is_exported` (plugin SkyVerge « Customer/Order
-CSV Export », qui ajoute exactement la colonne « Export Status » et le filtre
-Oui / Non décrits dans le brief), avec la variante v5
-`_wc_customer_order_export_csv_is_exported` en second. **Non vérifié sur la
-boutique** — aucun accès WooCommerce d'ici. Requête de vérification dans
-`infra/stock.md`.
+**Relevé par Karol en production le 23/09/2026** (`evenements_woo`) : la
+commande exportée 457166 porte `woe_order_exported = 1` ; une commande
+Processing non exportée ne porte **pas** la meta. Plugin : *Advanced Order
+Export for WooCommerce* (préfixe `woe_`), pas SkyVerge. Défauts du code :
+`CRM_EXPORT_META_CLES=woe_order_exported`, exportée si `1`,
+`CRM_EXPORT_META_ABSENTE=non_exportee`. Rien à poser dans l'environnement.
 
-Conséquence pour l'annulation : le serveur **refuse** une annulation dont
-l'export n'est pas confirmé (`false` ou inconnu). Un refus garde la saisie à
-l'écran ; Jay réessaie quand le webhook répond. Le panneau de Saad, lui, ne
-lit l'état que pour avertir (D3).
+**La lecture est toujours en direct**, par le webhook n8n `crm-commande-lire`
+(`GET /wc/v3/orders/{id}`), **jamais depuis `evenements_woo`** : la meta n'y
+apparaît que si un webhook est arrivé après l'export, et une commande
+exportée restée en Processing peut ne pas l'avoir dans son dernier webhook.
+Si la lecture en direct échoue (n8n ou WooCommerce injoignable, commande
+inconnue), l'état est **inconnu** : une annulation est refusée avec « Réessayez
+dans un instant, votre saisie est conservée », le panneau de Saad l'écrit et
+laisse faire.
 
 ## D12. Un doublon d'uuid est un succès pour le SAV
 

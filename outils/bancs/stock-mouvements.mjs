@@ -220,8 +220,19 @@ const promo = lc.find((l) => l.produit.includes('SMALL BUD OG'));
 dit('le cadeau avec texte de promo est compte en SMALL BUD OG, 10 g',
     promo?.variete === 'SMALL BUD OG' && promo?.grammage === 10 && promo?.cadeau === true, promo);
 dit('le grinder n a pas de grammage', lc.find((l) => l.produit === 'GRINDER METAL')?.grammage === null);
-dit('sans meta d export : etat inconnu', lecture.corps?.export?.exportee === null, lecture.corps?.export);
+dit('sans meta d export : NON exportee (le plugin ne la pose qu a l export)',
+    lecture.corps?.export?.exportee === false, lecture.corps?.export);
+// La lecture est EN DIRECT : le faux n8n en panne = etat inconnu, meme si
+// un webhook stocke disait autre chose.
+await piloter('/banc/panne', { actif: true });
+dit('lecture en direct impossible : etat INCONNU',
+    (await api('GET', `/api/commandes/${COMMANDE}/export`)).corps?.exportee === null);
+await piloter('/banc/panne', { actif: false });
 dit('commande inconnue : 404', (await api('GET', '/api/stock/commande?numero=999999')).statut === 404);
+await piloter('/banc/export', { commande_id: COMMANDE, introuvable: true });
+dit('commande inconnue de WooCommerce : etat INCONNU',
+    (await api('GET', `/api/commandes/${COMMANDE}/export`)).corps?.exportee === null);
+await piloter('/banc/export', { commande_id: COMMANDE, absente: true });
 
 // =====================================================================
 // 2. Les six types
@@ -309,20 +320,25 @@ dit('retour revendable : envoye, sens +1, 20 g', r.statut === 200 && s?.sens ===
 // 2.8 Annulation d une commande exportee : la garde
 const annulation = { type: 'annulation_export', numero_commande: '457118',
                      lignes: [{ ligne_id: LIGNES['WHITE WIDOW V3 - 1 gramme'] }] };
+await piloter('/banc/panne', { actif: true });
+r = await api('POST', '/api/stock/mouvements', annulation);
+dit('annulation, export inconnu (lecture en panne) : refusee (409), rien d ecrit',
+    r.statut === 409 && /vérifier/.test(r.corps?.erreur ?? ''), r.corps?.erreur);
+await piloter('/banc/panne', { actif: false });
 await piloter('/banc/export', { commande_id: COMMANDE, absente: true });
 r = await api('POST', '/api/stock/mouvements', annulation);
-dit('annulation, export inconnu : refusee (409), rien d ecrit', r.statut === 409, r.corps?.erreur);
+dit('annulation, meta absente = non exportee : refusee (409)', r.statut === 409 && /pas exportée/.test(r.corps?.erreur ?? ''));
 await piloter('/banc/export', { commande_id: COMMANDE, statut: 'processing',
-                                meta: { _wc_customer_order_csv_export_is_exported: '0' } });
+                                meta: { woe_order_exported: '0' } });
 r = await api('POST', '/api/stock/mouvements', annulation);
-dit('annulation, non exportee : refusee (409)', r.statut === 409 && /pas exportée/.test(r.corps?.erreur ?? ''));
+dit('annulation, woe_order_exported = 0 : refusee (409)', r.statut === 409 && /pas exportée/.test(r.corps?.erreur ?? ''));
 const avant = (await adminCrm.query(`SELECT count(*)::int AS n FROM mouvements_sav`)).rows[0].n;
 await piloter('/banc/export', { commande_id: COMMANDE, statut: 'completed',
-                                meta: { _wc_customer_order_csv_export_is_exported: '1' } });
+                                meta: { woe_order_exported: '1' } });
 r = await api('POST', '/api/stock/mouvements', annulation);
 m = r.corps?.mouvements?.[0];
 s = m && await enStock(m.uuid);
-dit('annulation, exportee : envoyee, sens +1', r.statut === 200 && s?.sens === 1 && s?.grammes === 2);
+dit('annulation, woe_order_exported = 1 : envoyee, sens +1', r.statut === 200 && s?.sens === 1 && s?.grammes === 2, r.corps?.erreur);
 const apres = (await adminCrm.query(`SELECT count(*)::int AS n FROM mouvements_sav`)).rows[0].n;
 dit('  ... les refus n avaient rien ecrit', apres === avant + 1);
 dit('l etat d export se lit aussi pour le panneau',

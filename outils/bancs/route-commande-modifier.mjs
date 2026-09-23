@@ -326,7 +326,7 @@ echecTransaction = false;
 sql.length = 0;
 dernierEnvoiWebhook = null;
 etatExport = { ok: true, statut: 'completed',
-               meta: { _wc_customer_order_csv_export_is_exported: '1' } };
+               meta: { woe_order_exported: '1' } };
 reponseWebhook = {
     ok: true, total_cts: 500,
     lignes: [{ woo_line_id: '1', produit: 'X - 1 gramme', quantite: 1, prix_unitaire_cts: 500 }],
