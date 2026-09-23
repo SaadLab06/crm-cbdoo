@@ -365,3 +365,44 @@ export const ecarterColis = (commandeId, ecarte) =>
     appelerApi(`/api/colis/${encodeURIComponent(commandeId)}`, {
         methode: 'PATCH', corps: { ecarte },
     });
+
+// --- ONGLET STOCK SAV --------------------------------------------------
+//
+// Le SAV ENVOIE des mouvements de stock (par le serveur, qui les relaie a
+// n8n), il ne lit jamais le stock — sauf pour l'ecran Mouvements, un ecran
+// de controle : brief-stock.md, DECISIONS-stock.md.
+
+/**
+ * Une commande par son numero, telle que le formulaire Stock la montre :
+ * en-tete, client, lignes de fleur (variete, grammage, quantite, grammes,
+ * cadeau) et l'etat d'export { exportee: true | false | null, detail }.
+ */
+export const lireCommandePourStock = (numero) =>
+    appelerApi(`/api/stock/commande?numero=${encodeURIComponent(numero)}`);
+
+/**
+ * L'etat d'export d'une commande, seul — pour le panneau « Modifier la
+ * commande » : une commande exportee ne s'y modifie plus.
+ */
+export const lireExportCommande = (id) =>
+    appelerApi(`/api/commandes/${encodeURIComponent(id)}/export`);
+
+/** Le carnet des saisies, rapproche du stock. `q` filtre reference / produit. */
+export const lireMouvementsStock = (q = '') =>
+    appelerApi(`/api/stock/mouvements${q ? `?q=${encodeURIComponent(q)}` : ''}`);
+
+/**
+ * Une saisie : { type, numero_commande?, commentaire?, lignes: [...] }.
+ * Repond 200 MEME si l'envoi vers le stock a echoue : chaque ligne rendue
+ * porte son envoi_statut, et une ligne en echec se renvoie.
+ */
+export const saisirMouvementsStock = (corps) =>
+    appelerApi('/api/stock/mouvements', { methode: 'POST', corps });
+
+/** Renvoyer une ligne en echec (meme uuid : jamais comptee deux fois). */
+export const renvoyerMouvementStock = (id) =>
+    appelerApi(`/api/stock/mouvements/${id}/renvoyer`, { methode: 'POST' });
+
+/** La contre-passation : annule une ligne recue par le stock. */
+export const annulerMouvementStock = (id, commentaire) =>
+    appelerApi(`/api/stock/mouvements/${id}/annuler`, { methode: 'POST', corps: { commentaire } });

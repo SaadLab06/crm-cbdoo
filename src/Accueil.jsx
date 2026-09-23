@@ -28,6 +28,7 @@ import Retours from './Retours.jsx';
 import Renvois from './Renvois.jsx';
 import Avis from './Avis.jsx';
 import Transporteur from './Transporteur.jsx';
+import Stock from './Stock.jsx';
 import Fiche from './Fiche.jsx';
 
 /**
@@ -71,6 +72,9 @@ const ONGLETS = [
     // volume. Un onglet par transporteur l'obligerait a regarder a trois
     // endroits pour se faire une idee.
     { id: 'transporteur', libelle: 'Transporteur', actif: true },
+    // Stock SAV (23/09/2026) : Jay ENVOIE ses mouvements de stock a la
+    // base Stock et verifie qu'ils sont arrives. Brief : brief-stock.md.
+    { id: 'stock', libelle: 'Stock SAV', actif: true },
     // Ouvert par le Lot Avis (18/08/2026). Trois sources, rattachement a la
     // main : la collecte est automatique, le rattachement ne l'est pas et ne
     // peut pas l'etre — voir l'en-tete de Avis.jsx.
@@ -94,6 +98,7 @@ const LIBELLES_RETOUR = {
     retours: '\u2190 Retour aux retours',
     renvois: '\u2190 Retour aux renvois',
     transporteur: '\u2190 Retour au transporteur',
+    stock: '\u2190 Retour au stock SAV',
     avis: '\u2190 Retour aux avis',
     fiche: '\u2190 Retour \u00e0 la fiche pr\u00e9c\u00e9dente',
 };
@@ -253,6 +258,14 @@ export default function Accueil({
         empiler({ nom: 'fiche', clientId });
     }, [empiler]);
 
+    // L'onglet Stock, PREREMPLI : c'est ce que fait le panneau « Modifier
+    // la commande » quand la commande est deja exportee (type « Cadeau ou
+    // ajout », commande en place). L'entree porte le preremplissage ; un
+    // onglet Stock ouvert a la main n'en a pas.
+    const ouvrirStock = useCallback((prerempli) => {
+        empiler({ nom: 'stock', prerempli });
+    }, [empiler]);
+
     return (
         <div style={styles.page}>
             {/* Bandeau repris du prototype : vert fonce pleine largeur, marque
@@ -312,6 +325,7 @@ export default function Accueil({
                 {ecran.nom === 'commandes' && (
                     <Commandes
                         surOuvrirFiche={ouvrirFiche}
+                        surOuvrirStock={ouvrirStock}
                         surErreurDonnees={surErreurDonnees}
                     />
                 )}
@@ -331,6 +345,12 @@ export default function Accueil({
                 )}
                 {ecran.nom === 'retours' && (
                     <Retours surErreurDonnees={surErreurDonnees} />
+                )}
+                {ecran.nom === 'stock' && (
+                    <Stock
+                        prerempli={ecran.prerempli ?? null}
+                        surErreurDonnees={surErreurDonnees}
+                    />
                 )}
                 {ecran.nom === 'renvois' && (
                     <Renvois

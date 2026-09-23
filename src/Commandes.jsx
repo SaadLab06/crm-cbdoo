@@ -11,7 +11,7 @@
 
 import { useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
-import { lireCommandes, lireProduits, modifierCommande } from './api.js';
+import { lireCommandes, lireProduits, modifierCommande, lireExportCommande } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide } from './composants.jsx';
 import { dateCourte, euros, statutCommande } from './format.js';
 import { ancrage, memoriserDepart, useRetourEnPlace } from './navigation.js';
@@ -26,7 +26,7 @@ import {
 // protege rien.
 const MAX_GRAMMES_AJOUT = 50;
 
-export default function Commandes({ surOuvrirFiche, surErreurDonnees }) {
+export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(false);
     const [catalogue, setCatalogue] = useState(null);
@@ -110,6 +110,7 @@ export default function Commandes({ surOuvrirFiche, surErreurDonnees }) {
                                             commande={o}
                                             rang={rang}
                                             surOuvrirFiche={surOuvrirFiche}
+                                            surOuvrirStock={surOuvrirStock}
                                             catalogue={catalogue}
                                             ouvert={ouvert === o.id}
                                             surBasculer={() =>
@@ -129,7 +130,7 @@ export default function Commandes({ surOuvrirFiche, surErreurDonnees }) {
     );
 }
 
-function LigneCommande({ commande, surOuvrirFiche, rang, catalogue, ouvert,
+function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalogue, ouvert,
                          surBasculer, surEnregistre, surErreurDonnees }) {
     // Un statut inconnu s'affiche BRUT en ton neutre. Les statuts du prototype
     // « Retour transporteur » et « En attente relais » viennent du Lot 5, non
@@ -206,6 +207,7 @@ function LigneCommande({ commande, surOuvrirFiche, rang, catalogue, ouvert,
                         <PanneauModification
                             commande={commande}
                             catalogue={catalogue}
+                            surOuvrirStock={surOuvrirStock}
                             surAnnuler={surBasculer}
                             surEnregistre={surEnregistre}
                             surErreurDonnees={surErreurDonnees}
@@ -234,9 +236,23 @@ function LigneCommande({ commande, surOuvrirFiche, rang, catalogue, ouvert,
  * avec les grammages en place. Regle generale du projet : un doublon
  * visible vaut mieux qu'une perte invisible.
  */
-function PanneauModification({ commande, catalogue, surAnnuler, surEnregistre,
+function PanneauModification({ commande, catalogue, surOuvrirStock, surAnnuler, surEnregistre,
                                surErreurDonnees }) {
     const lignes = commande.lignes ?? [];
+
+    // GARDE STOCK (chantier Stock SAV, 23/09/2026 — DECISIONS-stock.md, D3).
+    // Une commande deja EXPORTEE par les preparateurs ne se modifie plus
+    // ici : l'export l'a comptee, un ajout se saisit dans l'onglet Stock
+    // SAV. Le serveur refuse de toute facon (409) ; ce bloc evite a Jay de
+    // remplir un panneau pour rien. `null` = pas encore lu, ou inconnu.
+    const [exportation, setExportation] = useState(null);
+    useEffect(() => {
+        let vivant = true;
+        lireExportCommande(commande.id)
+            .then((e) => { if (vivant) setExportation(e); })
+            .catch(() => { if (vivant) setExportation({ exportee: null, detail: 'illisible' }); });
+        return () => { vivant = false; };
+    }, [commande.id]);
 
     // SEULE LA SAISIE DE JAY EST UN ETAT. Le reste se deduit du catalogue a
     // chaque rendu : le panneau peut s'ouvrir avant que le catalogue soit
@@ -381,6 +397,29 @@ function PanneauModification({ commande, catalogue, surAnnuler, surEnregistre,
     return (
         <form onSubmit={valider} style={styles.panneau}>
             <div style={styles.panneauTitre}>Je suis en train de modifier la commande</div>
+
+            {exportation?.exportee === true && (
+                <div style={styles.exportee}>
+                    <strong>Cette commande est déjà exportée</strong> : elle ne se modifie
+                    plus ici. Un cadeau ou un ajout se saisit dans l’onglet Stock SAV.
+                    <div>
+                        <button type="button" style={styles.boutonStock}
+                            onClick={() => surOuvrirStock?.({
+                                type: 'cadeau_ajout',
+                                numero_commande: commande.numero_affiche ?? commande.id,
+                            })}>
+                            Saisir dans Stock SAV, « Cadeau ou ajout »
+                        </button>
+                    </div>
+                </div>
+            )}
+            {exportation && exportation.exportee === null && (
+                <div style={styles.exportInconnu}>
+                    L’état d’export de la commande n’a pas pu être vérifié
+                    ({exportation.detail}). Si elle est déjà exportée, l’ajout doit
+                    passer par l’onglet Stock SAV.
+                </div>
+            )}
 
             {catalogue === null && (
                 <div style={styles.attentePanneau}>Chargement du catalogue…</div>
@@ -635,6 +674,16 @@ const styles = {
     celluleP: { padding: 0, borderBottom: `1px solid ${C.line}` },
     panneau: { padding: '18px 20px', background: '#FBFCFA', borderTop: `1px solid ${C.sageLine}` },
     panneauTitre: { font: `700 19px ${font}`, color: C.ink, marginBottom: 14 },
+    // Garde Stock (23/09/2026) : commande exportee, ou etat d'export inconnu.
+    exportee: {
+        padding: '10px 12px', borderRadius: 8, background: C.amberBg, color: C.amber,
+        border: '1px solid #E8D3AE', fontSize: 13.5, marginBottom: 12, lineHeight: 1.45,
+    },
+    exportInconnu: { fontSize: 12.5, color: C.soft, fontStyle: 'italic', marginBottom: 12 },
+    boutonStock: {
+        font: `600 13px ${font}`, color: '#FFFFFF', background: C.forest,
+        border: 'none', borderRadius: 8, padding: '7px 13px', cursor: 'pointer', marginTop: 8,
+    },
     etiquette: {
         display: 'block', fontSize: 13, textTransform: 'uppercase',
         letterSpacing: '0.05em', fontWeight: 700, color: C.soft,
