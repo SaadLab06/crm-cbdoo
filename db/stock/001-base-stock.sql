@@ -255,6 +255,72 @@ CREATE VIEW vue_stock AS
 COMMENT ON VIEW vue_stock IS
     'Somme des grammes signes par variete. ATTENTION : seuls les mouvements du SAV sont ecrits aujourd''hui (source = sav). Sans les sorties par vente (source = export), ce n''est PAS l''etat du rayon.';
 
+-- ---------------------------------------------------------------------
+-- 6. La porte d'entree de n8n : inserer_mouvement(jsonb).
+--    Le webhook (infra/n8n-stock-mouvement.md) ne fait qu'un
+--        SELECT * FROM inserer_mouvement('{...}'::jsonb)
+--    et rend ce que la fonction repond. Elle REND TOUJOURS UNE LIGNE :
+--        ok = true,  code = 'ok'       -> inseree, id et uuid
+--        ok = false, code = 'doublon'  -> uuid deja recu, RIEN n'est ecrit
+--        ok = false, code = 'refus'    -> la base a refuse (type inconnu,
+--                                          contre-passation impossible,
+--                                          grammes <= 0, champ manquant)
+--    Une erreur levee dans n8n serait un 500 muet pour le CRM ; une ligne
+--    de reponse, il sait la lire (envoye / doublon = deja la-bas / echec
+--    avec le motif). Tout autre incident (base injoignable, JSON illisible)
+--    se propage : c'est bien un 500.
+--
+--    Le `sens` n'est PAS lu du JSON, deliberement : le trigger le pose.
+-- ---------------------------------------------------------------------
+CREATE FUNCTION inserer_mouvement(p jsonb)
+    RETURNS TABLE (ok boolean, code text, erreur text, id bigint, uuid uuid)
+    LANGUAGE plpgsql AS $$
+DECLARE
+    v_id   bigint;
+    v_uuid uuid;
+BEGIN
+    BEGIN
+        INSERT INTO mouvements
+               (uuid, source, type, variete, produit, product_id, variation_id,
+                grammage, quantite, grammes, reference, commande_id,
+                saisi_par, saisi_le, annule_uuid, commentaire)
+        VALUES ((p->>'uuid')::uuid,
+                coalesce(nullif(p->>'source', ''), 'sav'),
+                p->>'type',
+                p->>'variete',
+                p->>'produit',
+                (p->>'product_id')::integer,
+                (p->>'variation_id')::integer,
+                (p->>'grammage')::integer,
+                coalesce((p->>'quantite')::integer, 1),
+                (p->>'grammes')::integer,
+                p->>'reference',
+                p->>'commande_id',
+                p->>'saisi_par',
+                coalesce((p->>'saisi_le')::timestamptz, now()),
+                (p->>'annule_uuid')::uuid,
+                nullif(p->>'commentaire', ''))
+        RETURNING mouvements.id, mouvements.uuid INTO v_id, v_uuid;
+        RETURN QUERY SELECT true, 'ok'::text, NULL::text, v_id, v_uuid;
+    EXCEPTION
+        WHEN unique_violation THEN
+            IF SQLERRM LIKE '%mouvements_uuid_unique%' THEN
+                RETURN QUERY SELECT false, 'doublon'::text,
+                                    'uuid déjà reçu'::text, NULL::bigint, (p->>'uuid')::uuid;
+            ELSE
+                RETURN QUERY SELECT false, 'refus'::text,
+                                    'cette ligne est déjà contre-passée'::text, NULL::bigint, NULL::uuid;
+            END IF;
+        WHEN foreign_key_violation OR check_violation OR not_null_violation
+             OR invalid_text_representation OR invalid_datetime_format THEN
+            RETURN QUERY SELECT false, 'refus'::text, SQLERRM, NULL::bigint, NULL::uuid;
+    END;
+END;
+$$;
+
+COMMENT ON FUNCTION inserer_mouvement(jsonb) IS
+    'La porte d''entree de n8n. Rend toujours une ligne : ok/code/erreur/id/uuid. doublon = uuid deja recu, rien n''est ecrit. refus = la base a dit non, et pourquoi.';
+
 COMMIT;
 
 -- ---------------------------------------------------------------------

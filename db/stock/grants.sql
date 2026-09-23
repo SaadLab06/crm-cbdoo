@@ -96,10 +96,19 @@ GRANT SELECT ON TABLE
 TO stock_lecture;
 
 -- ---------------------------------------------------------------------
--- 6. Les fonctions des triggers : EXECUTE est accorde a PUBLIC par defaut
---    et un trigger s'execute de toute facon avec les droits du
---    proprietaire de la table. Rien a accorder, rien a retirer.
+-- 6. Les fonctions.
+--    inserer_mouvement(jsonb) est la porte d'entree de n8n : EXECUTE a
+--    stock_app, explicitement (la section 2 l'a retire). Elle n'est PAS
+--    SECURITY DEFINER : elle insere avec les droits de stock_app, qui a
+--    INSERT — rien de plus que ce que le role peut deja faire a la main.
+--    Les fonctions des triggers n'ont besoin de rien : un trigger
+--    s'execute avec les droits du proprietaire de la table.
 -- ---------------------------------------------------------------------
+-- PostgreSQL accorde EXECUTE a PUBLIC par defaut : on le retire, pour que
+-- la porte n'ait qu'un seul utilisateur nomme. (Sans SECURITY DEFINER, un
+-- appel par stock_lecture echouerait de toute facon sur l'INSERT.)
+REVOKE EXECUTE ON FUNCTION public.inserer_mouvement(jsonb) FROM PUBLIC;
+GRANT  EXECUTE ON FUNCTION public.inserer_mouvement(jsonb) TO stock_app;
 
 -- ---------------------------------------------------------------------
 -- 7. Rappel final.

@@ -66,3 +66,8 @@ SELECT tgname, tgenabled
   FROM pg_trigger
  WHERE tgrelid = 'public.mouvements'::regclass AND NOT tgisinternal
  ORDER BY tgname;
+
+-- 6. La porte d'entree de n8n : stock_app doit pouvoir l'appeler,
+--    stock_lecture non.
+SELECT has_function_privilege('stock_app',     'public.inserer_mouvement(jsonb)', 'EXECUTE') AS stock_app_insere,
+       has_function_privilege('stock_lecture', 'public.inserer_mouvement(jsonb)', 'EXECUTE') AS stock_lecture_ne_doit_pas;
