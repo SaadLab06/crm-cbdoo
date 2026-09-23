@@ -63,6 +63,9 @@ process.env.CRM_WEBHOOK_RENVOI_SUPPRIMER ??= 'https://controle.invalid/webhook-r
 // Onglet Commandes, « Modifier la commande » : le webhook n8n qui applique
 // la modification dans WooCommerce. Factice comme les autres.
 process.env.CRM_WEBHOOK_COMMANDE_MODIFIER ??= 'https://controle.invalid/webhook-commande-modifier';
+process.env.CRM_WEBHOOK_COMMANDE_LIRE ??= 'https://controle.invalid/webhook-commande-lire';
+process.env.CRM_WEBHOOK_STOCK_MOUVEMENT ??= 'https://controle.invalid/webhook-stock-mouvement';
+process.env.CRM_STOCK_DATABASE_URL ??= 'postgres://controle@127.0.0.1:1/stock';
 // L'adresse de la boutique, pour lire le catalogue. Factice ici : le
 // catalogue est charge a la PREMIERE REQUETE, pas au chargement du module,
 // donc ce controle ne sort jamais sur le reseau.

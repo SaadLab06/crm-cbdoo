@@ -32,6 +32,12 @@ import {
     classerLignes, composerGrammage, decouperProduit, nommerProduit, redigerNote,
 } from './composition-commande.js';
 import { catalogueBoutique, normaliserNom } from './catalogue-boutique.js';
+// Partage avec src/Stock.jsx : les six types de mouvement de stock, leurs
+// libelles et ce que chacun exige. Une seule liste des deux cotes.
+import {
+    TYPES_MOUVEMENT, TYPE_CONTRE_PASSATION, typeMouvement, libelleType,
+    grammesLigne, referenceTicket, sansMarqueCadeau,
+} from './mouvements-stock.js';
 
 const RACINE = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(RACINE, 'dist');
@@ -87,6 +93,47 @@ const URL_BOUTIQUE = process.env.CRM_BOUTIQUE_URL;
 const MAX_GRAMMES_AJOUT = 50;          // cahier des charges du 21/09/2026
 const LIMITE_LIGNES_MODIFICATION = 40; // garde-fou contre une saisie aberrante
 const DELAI_WEBHOOK_COMMANDE_MS = 20000;
+// --- STOCK SAV ------------------------------------------------------
+// La base STOCK (stock_cbdoo, dans le meme crm-postgres), en LECTURE
+// SEULE, role stock_lecture. C'est la seule exception a « le SAV ne lit
+// jamais le stock » : l'ecran Mouvements est un ecran de controle, pas
+// une logique metier. Aucune route n'ecrit dans cette base : tout ce qui
+// y entre passe par le webhook n8n ci-dessous. DECISIONS-stock.md, D2.
+const URL_STOCK = process.env.CRM_STOCK_DATABASE_URL;
+// Le webhook n8n qui INSERE un mouvement dans stock_cbdoo. Memes regles
+// que les mails, les renvois et la commande : POST, x-crm-secret, meme
+// secret. Le CRM recoit un accuse (200 / 409 doublon / 4xx refus), il ne
+// lit rien d'autre par ce canal.
+const URL_WEBHOOK_STOCK = process.env.CRM_WEBHOOK_STOCK_MOUVEMENT;
+// Le webhook n8n qui LIT une commande chez WooCommerce (statut + meta),
+// pour savoir si elle est EXPORTEE. Meme raison que pour la modification
+// de commande : l'appli n'a pas WOO_CK/WOO_CS et ne doit pas les avoir.
+const URL_WEBHOOK_COMMANDE_LIRE = process.env.CRM_WEBHOOK_COMMANDE_LIRE;
+// Les noms possibles de la meta « Export Status », dans l'ordre d'essai.
+// NON VERIFIE SUR LA BOUTIQUE (aucun acces WooCommerce depuis le Mac) :
+// le defaut est la meta du plugin SkyVerge « Customer/Order CSV Export »,
+// qui ajoute exactement la colonne et le filtre decrits dans le brief,
+// puis sa variante v5. A confirmer avec la requete de infra/stock.md.
+const CLES_META_EXPORT = String(process.env.CRM_EXPORT_META_CLES
+    ?? '_wc_customer_order_csv_export_is_exported,_wc_customer_order_export_csv_is_exported')
+    .split(',').map((s) => s.trim()).filter((s) => s.length > 0);
+// Ce que veut dire l'ABSENCE de la meta sur une commande :
+//   'inconnue'     (defaut) — on ne sait pas, et on le dit. Une annulation
+//                  est refusee, le panneau de Saad avertit mais laisse faire.
+//   'non_exportee' — le plugin ne pose la meta qu'a l'export : absente
+//                  veut dire pas encore exportee.
+// A regler UNE FOIS, quand la meta aura ete vue en vrai.
+const META_EXPORT_ABSENTE = process.env.CRM_EXPORT_META_ABSENTE ?? 'inconnue';
+// « Saisi par » : l'appli n'a qu'un utilisateur et la session ne porte
+// aucun nom. DECISIONS-stock.md, D8.
+const UTILISATEUR_SAV = String(process.env.CRM_UTILISATEUR_SAV ?? 'Jay').trim() || 'Jay';
+// Plafonds et delais du chantier Stock, cote serveur.
+const LIMITE_LIGNES_MOUVEMENT = 40;       // meme garde-fou que la modification
+const LIMITE_MOUVEMENTS_AFFICHES = 300;   // l'ecran Mouvements, sans pagination
+const LONGUEUR_COMMENTAIRE_MAX = 500;
+const DELAI_WEBHOOK_STOCK_MS = 15000;
+const DELAI_WEBHOOK_LECTURE_MS = 10000;
+const ETATS_ENVOI_STOCK = new Set(['en_attente', 'envoye', 'echec']);
 // --- ONGLET AVIS -----------------------------------------------------
 // La cle publique d'Avis Garantis. Elle N'EST PAS SECRETE : l'API publique
 // n'a aucune authentification et sa documentation invite a l'appeler en ajax
@@ -236,6 +283,52 @@ if (!URL_WEBHOOK_COMMANDE || !URL_WEBHOOK_COMMANDE.startsWith('https://')) {
     );
 }
 
+// Le chantier Stock SAV, meme politique : un conteneur qui refuse de
+// demarrer plutot qu'une saisie qui part nulle part.
+if (!URL_STOCK) {
+    refuser(
+        "CRM_STOCK_DATABASE_URL est absente ou vide.\n" +
+        "         C'est l'URL de la base STOCK (stock_cbdoo, role stock_lecture, lecture\n" +
+        "         seule), pour l'ecran Mouvements. Meme conteneur crm-postgres que la\n" +
+        "         base du CRM, autre base, autre role. Procedure : infra/stock.md"
+    );
+}
+
+for (const [nom, url, role] of [
+    ['CRM_WEBHOOK_STOCK_MOUVEMENT', URL_WEBHOOK_STOCK,
+        'insere un mouvement de stock dans stock_cbdoo'],
+    ['CRM_WEBHOOK_COMMANDE_LIRE', URL_WEBHOOK_COMMANDE_LIRE,
+        "lit une commande chez WooCommerce pour connaitre son etat d'export"],
+]) {
+    if (!url || !url.startsWith('https://')) {
+        refuser(
+            `${nom} est absente, vide, ou ne commence pas par https://.\n` +
+            `         C'est l'URL du webhook n8n qui ${role}.\n` +
+            "         Ajouter la variable dans /root/.env sur le VPS, puis la ligne\n" +
+            "         correspondante au bloc environment: du service crm dans\n" +
+            "         /root/docker-compose.yml. Le secret est le meme que les mails.\n" +
+            "         Procedure : infra/stock.md"
+        );
+    }
+}
+
+if (CLES_META_EXPORT.length === 0) {
+    refuser(
+        "CRM_EXPORT_META_CLES est vide.\n" +
+        "         C'est la liste (separee par des virgules) des noms de meta WooCommerce\n" +
+        "         qui portent l'etat d'export d'une commande. Laisser la variable\n" +
+        "         absente pour prendre le defaut, ou y mettre le nom releve : infra/stock.md"
+    );
+}
+
+if (!['inconnue', 'non_exportee'].includes(META_EXPORT_ABSENTE)) {
+    refuser(
+        "CRM_EXPORT_META_ABSENTE doit valoir 'inconnue' ou 'non_exportee'.\n" +
+        "         Elle dit ce que signifie l'ABSENCE de la meta d'export sur une\n" +
+        "         commande. Laisser la variable absente pour prendre 'inconnue'."
+    );
+}
+
 // L'onglet Avis, meme politique que tout le reste de cette section : plutot
 // un conteneur qui refuse de demarrer, visible dans le journal, qu'une
 // collecte qui ne part jamais ou une file qui se remplit d'un coup.
@@ -305,6 +398,22 @@ const pool = new Pool({
 // cause d'une requete, mais d'une connexion inactive coupee pendant la nuit.
 pool.on('error', (err) => {
     console.error('[base] client inactif perdu :', err.message);
+});
+
+// Le second pool : la base STOCK, lecture seule (stock_lecture). Deux
+// connexions suffisent a un ecran de controle ; le plafond du role est a
+// 5 (db/stock/grants.sql), la marge est pour DBeaver. Meme reseau Docker,
+// meme absence de ssl. Une panne de CETTE base ne doit jamais toucher le
+// reste de l'appli : aucune route hors /api/stock ne l'interroge.
+const poolStock = new Pool({
+    connectionString: URL_STOCK,
+    max: 2,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 5_000,
+});
+
+poolStock.on('error', (err) => {
+    console.error('[stock] client inactif perdu :', err.message);
 });
 
 // ---------------------------------------------------------------------
@@ -3652,6 +3761,24 @@ app.post('/api/commandes/:id/modifier', exigerSession,
             return res.status(404).json({ erreur: 'commande introuvable' });
         }
 
+        // GARDE STOCK (chantier Stock SAV, 23/09/2026). Une commande deja
+        // EXPORTEE par les preparateurs ne se modifie plus ici : ce qu'on
+        // y ajouterait serait compte deux fois le jour ou les ventes
+        // entreront dans le stock (l'export l'a deja comptee), et le
+        // panneau n'enverrait aucune ligne SAV. Apres l'export, un ajout
+        // se saisit dans l'onglet Stock SAV, « Cadeau ou ajout ». Etat
+        // INCONNU (webhook de lecture en panne) : on laisse faire — c'est
+        // le cas courant d'une commande fraiche, et bloquer Jay sur une
+        // panne annexe serait pire. DECISIONS-stock.md, D3.
+        const exportation = await lireExportCommande(commandeId);
+        if (exportation.exportee === true) {
+            return res.status(409).json({
+                erreur: 'Cette commande est déjà exportée : elle ne se modifie plus ici. '
+                    + 'Saisissez l’ajout dans l’onglet Stock SAV, « Cadeau ou ajout ».',
+                exportee: true,
+            });
+        }
+
         const { rows: lignes } = await pool.query(
             `SELECT id, woo_line_id, produit, quantite, prix_unitaire_cts
                FROM lignes_commande WHERE commande_id = $1 ORDER BY id`,
@@ -3868,6 +3995,610 @@ app.post('/api/commandes/:id/modifier', exigerSession,
         }
     } catch (err) {
         console.error('[commandes] modification impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+// =====================================================================
+// STOCK SAV — les mouvements de stock, envoyes a la base stock_cbdoo
+// =====================================================================
+//
+// LE PRINCIPE (brief-stock.md, DECISIONS-stock.md)
+//   La base Stock ne calcule rien : elle additionne des lignes. Chaque
+//   geste de Jay qui touche a la fleur envoie une ligne. LE SAV ENVOIE,
+//   IL NE LIT JAMAIS LE STOCK ET NE LE MODIFIE JAMAIS DIRECTEMENT — a une
+//   exception pres, l'ecran Mouvements, qui LIT stock_cbdoo pour montrer
+//   a Jay que ses lignes sont bien arrivees.
+//
+// L'ORDRE DES ECRITURES, NON NEGOCIABLE
+//   1. mouvements_sav, en transaction, statut en_attente ;
+//   2. COMMIT ;
+//   3. le webhook n8n, ligne par ligne ;
+//   4. UPDATE du statut : envoye, ou echec avec l'erreur.
+//   Jamais de rollback apres un echec d'envoi : la saisie de Jay reste
+//   visible en echec, avec un bouton « Renvoyer ». Meme regle que les
+//   renvois vers le Sheet. Un doublon visible vaut mieux qu'une perte
+//   invisible.
+//
+// L'IDEMPOTENCE
+//   L'uuid nait dans mouvements_sav et voyage dans le webhook. Un renvoi
+//   porte le MEME uuid. Si la premiere tentative etait passee sans que
+//   l'accuse revienne, la base Stock refuse le doublon et n8n repond 409 :
+//   le CRM en deduit que la ligne est la-bas et la marque envoyee. Rien ne
+//   peut etre compte deux fois.
+//
+// LES GRAMMES SONT TOUJOURS POSITIFS. Le sens vient du type, et il est
+//   pose COTE STOCK par un trigger. Ce serveur ne l'envoie pas.
+
+/** Les colonnes de mouvements_sav rendues a l'ecran, avec le type de la
+ *  ligne annulee (pour le sens d'une contre-passation) et l'uuid de la
+ *  contre-passation qui annule cette ligne, s'il y en a une. */
+const SQL_MOUVEMENTS_SAV = `
+    SELECT m.id, m.uuid, m.type, m.variete, m.produit, m.product_id,
+           m.variation_id, m.grammage, m.quantite, m.grammes, m.reference,
+           m.commande_id, m.saisi_par, m.cree_le, m.annule_uuid, m.commentaire,
+           m.envoi_statut, m.envoi_tentatives, m.envoye_le, m.envoi_erreur,
+           o.type AS type_annule,
+           cp.uuid AS annule_par_uuid
+      FROM mouvements_sav m
+      LEFT JOIN mouvements_sav o  ON o.uuid = m.annule_uuid
+      LEFT JOIN mouvements_sav cp ON cp.annule_uuid = m.uuid`;
+
+/** Le sens d'une ligne locale, pour l'AFFICHAGE seulement. */
+function sensLocal(ligne) {
+    if (ligne.type === TYPE_CONTRE_PASSATION) {
+        const orig = typeMouvement(ligne.type_annule);
+        return orig ? -orig.sens : null;
+    }
+    return typeMouvement(ligne.type)?.sens ?? null;
+}
+
+/** La forme rendue au front pour une ligne de mouvements_sav. */
+function presenterMouvement(ligne, stock = null) {
+    return {
+        id: ligne.id,
+        uuid: ligne.uuid,
+        type: ligne.type,
+        type_libelle: libelleType(ligne.type),
+        sens: sensLocal(ligne),
+        variete: ligne.variete,
+        produit: ligne.produit,
+        grammage: ligne.grammage,
+        quantite: ligne.quantite,
+        grammes: ligne.grammes,
+        reference: ligne.reference,
+        commande_id: ligne.commande_id,
+        saisi_par: ligne.saisi_par,
+        cree_le: ligne.cree_le,
+        commentaire: ligne.commentaire,
+        annule_uuid: ligne.annule_uuid,
+        annule_par_uuid: ligne.annule_par_uuid ?? null,
+        envoi_statut: ligne.envoi_statut,
+        envoi_tentatives: ligne.envoi_tentatives,
+        envoye_le: ligne.envoye_le,
+        envoi_erreur: ligne.envoi_erreur,
+        // Ce que la base STOCK en dit, quand on a pu la lire : { id, recu_le }
+        // ou null si elle ne connait pas l'uuid.
+        stock,
+    };
+}
+
+/**
+ * L'etat d'export d'une commande, lu EN DIRECT chez WooCommerce par le
+ * webhook n8n de lecture. Rend { exportee: true | false | null, detail }.
+ * null = INCONNU : webhook injoignable, reponse inexploitable, ou meta
+ * absente quand CRM_EXPORT_META_ABSENTE vaut 'inconnue'.
+ *
+ * C'EST LA SEULE FONCTION QUI CONNAIT LE NOM DE LA META. Il est en
+ * configuration (CRM_EXPORT_META_CLES) parce qu'il n'a pas pu etre
+ * verifie depuis le Mac : voir infra/stock.md pour le relever.
+ *
+ * Pourquoi pas evenements_woo : rien ne garantit que le plugin d'export
+ * declenche un webhook en posant sa meta, et la table est purgee a 30
+ * jours. Une lecture au moment du geste de Jay ne se perime pas.
+ */
+async function lireExportCommande(commandeId) {
+    let reponse;
+    try {
+        const r = await fetch(URL_WEBHOOK_COMMANDE_LIRE, {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                'x-crm-secret': SECRET_WEBHOOK_MAIL,
+            },
+            body: JSON.stringify({ commande_id: String(commandeId) }),
+            signal: AbortSignal.timeout(DELAI_WEBHOOK_LECTURE_MS),
+        });
+        if (!r.ok) throw new Error(`statut ${r.status}`);
+        reponse = await r.json();
+    } catch (err) {
+        console.error("[stock] etat d'export illisible :", err.message);
+        return { exportee: null, detail: 'WooCommerce injoignable pour le moment' };
+    }
+    if (reponse?.ok !== true || typeof reponse.meta !== 'object' || reponse.meta === null) {
+        return { exportee: null, detail: 'réponse WooCommerce inexploitable' };
+    }
+    for (const cle of CLES_META_EXPORT) {
+        if (!Object.hasOwn(reponse.meta, cle)) continue;
+        const valeur = String(reponse.meta[cle] ?? '').trim().toLowerCase();
+        const exportee = ['1', 'yes', 'true', 'oui', 'exported'].includes(valeur);
+        return { exportee, detail: `${cle} = ${valeur || '(vide)'}`, meta: cle };
+    }
+    if (META_EXPORT_ABSENTE === 'non_exportee') {
+        return { exportee: false, detail: "aucune meta d'export : pas encore exportée", meta: null };
+    }
+    return { exportee: null, detail: "aucune meta d'export sur la commande", meta: null };
+}
+
+/**
+ * Envoie UNE ligne de mouvements_sav au webhook et rend ce que le CRM en
+ * retient : { statut: 'envoye' | 'echec', erreur }.
+ *
+ * 200 -> envoye. 409 doublon -> envoye AUSSI : la ligne est deja dans le
+ * stock (DECISIONS-stock.md, D12). Tout le reste -> echec, avec un
+ * message que Jay peut lire ; le detail technique reste dans le journal,
+ * et le secret n'apparait nulle part.
+ */
+async function envoyerMouvementStock(ligne) {
+    const charge = {
+        uuid: ligne.uuid,
+        source: 'sav',
+        type: ligne.type,
+        variete: ligne.variete,
+        produit: ligne.produit,
+        product_id: ligne.product_id,
+        variation_id: ligne.variation_id,
+        grammage: ligne.grammage,
+        quantite: ligne.quantite,
+        grammes: ligne.grammes,
+        reference: ligne.reference,
+        commande_id: ligne.commande_id,
+        saisi_par: ligne.saisi_par,
+        saisi_le: ligne.cree_le,
+        annule_uuid: ligne.annule_uuid,
+        commentaire: ligne.commentaire,
+    };
+    let r;
+    let corps = null;
+    try {
+        r = await fetch(URL_WEBHOOK_STOCK, {
+            method: 'POST',
+            headers: {
+                'content-type': 'application/json',
+                'x-crm-secret': SECRET_WEBHOOK_MAIL,
+            },
+            body: JSON.stringify(charge),
+            signal: AbortSignal.timeout(DELAI_WEBHOOK_STOCK_MS),
+        });
+        corps = await r.json().catch(() => null);
+    } catch (err) {
+        console.error('[stock] webhook injoignable :', err.message);
+        return { statut: 'echec', erreur: 'Base Stock injoignable (n8n ne répond pas).' };
+    }
+    if (r.ok && corps?.ok === true) return { statut: 'envoye', erreur: null };
+    if (r.status === 409 && corps?.doublon === true) {
+        return { statut: 'envoye', erreur: null };
+    }
+    const detail = typeof corps?.erreur === 'string' && corps.erreur.length > 0
+        ? corps.erreur.slice(0, 200)
+        : `statut HTTP ${r.status}`;
+    console.error(`[stock] mouvement ${ligne.uuid} refuse :`, detail);
+    return { statut: 'echec', erreur: `Refusé par la base Stock : ${detail}` };
+}
+
+/**
+ * Envoie une ligne et ecrit le resultat dans mouvements_sav. Rend la ligne
+ * relue. L'UPDATE ne touche que l'etat d'envoi.
+ */
+async function envoyerEtNoter(ligne) {
+    const resultat = await envoyerMouvementStock(ligne);
+    const { rows } = await pool.query(
+        `UPDATE mouvements_sav
+            SET envoi_statut = $2,
+                envoi_tentatives = envoi_tentatives + 1,
+                envoye_le = CASE WHEN $2 = 'envoye' THEN now() ELSE envoye_le END,
+                envoi_erreur = $3
+          WHERE id = $1
+      RETURNING *`,
+        [ligne.id, resultat.statut, resultat.erreur]
+    );
+    return rows[0] ?? ligne;
+}
+
+/**
+ * Une commande par son numero (numero_affiche ou id WooCommerce), avec
+ * ses lignes decoupees en variete / grammage / quantite. Les lignes sans
+ * grammage (grinder, feuilles, box sans poids) sont rendues avec
+ * grammage null : elles ne sont pas de la fleur, l'ecran ne les propose
+ * pas a cocher. Les cadeaux sont de la fleur (D10) : variete sans le
+ * paquet-cadeau, `cadeau: true`.
+ */
+async function lireCommandePourStock(numero) {
+    const { rows } = await pool.query(
+        `SELECT o.id, o.numero_affiche, o.date_commande, o.statut, o.client_id,
+                c.nom AS client_nom,
+                COALESCE(
+                    (SELECT json_agg(json_build_object('ligne_id', l.id,
+                                                       'produit', l.produit,
+                                                       'quantite', l.quantite)
+                                     ORDER BY l.id)
+                       FROM lignes_commande l WHERE l.commande_id = o.id),
+                    '[]'::json) AS lignes
+           FROM commandes o
+           LEFT JOIN clients c ON c.id = o.client_id
+          WHERE o.id = $1 OR o.numero_affiche = $1
+          ORDER BY o.date_commande DESC
+          LIMIT 1`,
+        [numero]
+    );
+    if (rows.length === 0) return null;
+    const o = rows[0];
+    const lignes = (o.lignes ?? []).map((l) => {
+        const d = decouperProduit(l.produit);
+        if (!d) {
+            return { ligne_id: l.ligne_id, produit: l.produit, quantite: l.quantite,
+                     variete: null, grammage: null, grammes: null, cadeau: false };
+        }
+        const { nom, cadeau } = sansMarqueCadeau(d.variete);
+        const quantite = Number.isInteger(l.quantite) && l.quantite > 0 ? l.quantite : 1;
+        return { ligne_id: l.ligne_id, produit: l.produit, quantite,
+                 variete: nom, grammage: d.grammes,
+                 grammes: grammesLigne(d.grammes, quantite), cadeau };
+    });
+    return { id: o.id, numero_affiche: o.numero_affiche, date_commande: o.date_commande,
+             statut: o.statut, client_id: o.client_id, client_nom: o.client_nom, lignes };
+}
+
+/** Les identifiants boutique d'une variation, si le catalogue les connait.
+ *  Best effort : un catalogue injoignable ne bloque pas une saisie. */
+async function identifiantsBoutique(variete, grammage) {
+    try {
+        const catalogue = await lireCatalogue();
+        const entree = catalogue.get(normaliserNom(variete));
+        if (!entree) return { product_id: null, variation_id: null };
+        return { product_id: entree.product_id,
+                 variation_id: entree.poids.get(grammage) ?? null };
+    } catch {
+        return { product_id: null, variation_id: null };
+    }
+}
+
+/**
+ * GET /api/stock/commande?numero=457118
+ *
+ * La commande telle que le formulaire Stock la montre : en-tete, client,
+ * lignes de fleur, et l'etat d'export. Lecture seule.
+ */
+app.get('/api/stock/commande', exigerSession, async (req, res) => {
+    const numero = String(req.query.numero ?? '').trim();
+    if (numero.length === 0 || numero.length > 40) {
+        return res.status(400).json({ erreur: 'numéro de commande invalide' });
+    }
+    try {
+        const commande = await lireCommandePourStock(numero);
+        if (commande === null) {
+            return res.status(404).json({ erreur: `Commande ${numero} introuvable dans le CRM.` });
+        }
+        const exportation = await lireExportCommande(commande.id);
+        res.json({ commande, export: exportation });
+    } catch (err) {
+        console.error('[stock] lecture commande impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * GET /api/commandes/:id/export — l'etat d'export seul, pour le panneau
+ * « Modifier la commande » (garde d'affichage, DECISIONS-stock.md D3).
+ */
+app.get('/api/commandes/:id/export', exigerSession, async (req, res) => {
+    const commandeId = String(req.params.id ?? '').trim();
+    if (commandeId.length === 0) return res.status(400).json({ erreur: 'commande invalide' });
+    res.json(await lireExportCommande(commandeId));
+});
+
+/**
+ * GET /api/stock/mouvements?q=
+ *
+ * Le carnet de Jay (mouvements_sav, les 300 dernieres lignes), rapproche
+ * de la base STOCK par uuid : pour chaque ligne, `stock` dit si
+ * stock_cbdoo la connait. Si stock_cbdoo ne repond pas, le carnet est
+ * rendu quand meme avec stock_joignable: false — l'ecran le dit.
+ * `q` filtre sur la reference, la variete et le produit.
+ */
+app.get('/api/stock/mouvements', exigerSession, async (req, res) => {
+    const q = String(req.query.q ?? '').trim();
+    try {
+        const params = [LIMITE_MOUVEMENTS_AFFICHES];
+        let ou = '';
+        if (q.length > 0) {
+            const motif = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+            params.push(motif);
+            ou = ` WHERE m.reference ILIKE $2 ESCAPE '\\'
+                  OR m.variete ILIKE $2 ESCAPE '\\'
+                  OR m.produit ILIKE $2 ESCAPE '\\'`;
+        }
+        const { rows } = await pool.query(
+            `${SQL_MOUVEMENTS_SAV}${ou} ORDER BY m.cree_le DESC, m.id DESC LIMIT $1`,
+            params
+        );
+
+        // Le rapprochement avec le STOCK, en lecture seule, source = sav.
+        let stockJoignable = true;
+        const connus = new Map();
+        if (rows.length > 0) {
+            try {
+                const { rows: stock } = await poolStock.query(
+                    `SELECT uuid, id, recu_le, sens, grammes_signes
+                       FROM vue_mouvements
+                      WHERE source = 'sav' AND uuid = ANY($1::uuid[])`,
+                    [rows.map((m) => m.uuid)]
+                );
+                for (const s of stock) connus.set(s.uuid, s);
+            } catch (err) {
+                console.error('[stock] base stock injoignable :', err.message);
+                stockJoignable = false;
+            }
+        }
+
+        res.json({
+            mouvements: rows.map((m) => {
+                const s = connus.get(m.uuid);
+                return presenterMouvement(m, s
+                    ? { id: s.id, recu_le: s.recu_le, sens: s.sens, grammes_signes: s.grammes_signes }
+                    : null);
+            }),
+            stock_joignable: stockJoignable,
+            tronque: rows.length >= LIMITE_MOUVEMENTS_AFFICHES,
+            utilisateur: UTILISATEUR_SAV,
+        });
+    } catch (err) {
+        console.error('[stock] lecture des mouvements impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * POST /api/stock/mouvements — une saisie, une ou plusieurs lignes.
+ *
+ * Corps :
+ *   {
+ *     type: 'echantillon',                   // un des six codes
+ *     numero_commande: '457118',             // selon le type : obligatoire, facultatif
+ *     commentaire: '...',                    // facultatif
+ *     lignes: [
+ *       { ligne_id: 8412 },                             // produits: 'commande'
+ *       { variete: 'WHITE WIDOW V3', grammage: 4, quantite: 1 }  // produits: 'catalogue'
+ *     ]
+ *   }
+ *
+ * Reponse 200 : { ok: true, mouvements: [ ... ] } avec l'etat d'envoi de
+ * chaque ligne — 200 MEME si l'envoi a echoue : la saisie est en base,
+ * c'est l'accuse qui manque, et l'ecran le montre ligne par ligne.
+ */
+app.post('/api/stock/mouvements', exigerSession, express.json({ limit: '32kb' }),
+    async (req, res) => {
+
+    const corps = req.body ?? {};
+    const type = typeMouvement(corps.type);
+    if (!type) return res.status(400).json({ erreur: 'type de mouvement inconnu' });
+
+    const lignes = Array.isArray(corps.lignes) ? corps.lignes : null;
+    if (!lignes || lignes.length === 0) {
+        return res.status(400).json({ erreur: 'aucune ligne à saisir' });
+    }
+    if (lignes.length > LIMITE_LIGNES_MOUVEMENT) {
+        return res.status(400).json({ erreur: 'trop de lignes' });
+    }
+    const commentaire = typeof corps.commentaire === 'string' && corps.commentaire.trim()
+        ? corps.commentaire.trim().slice(0, LONGUEUR_COMMENTAIRE_MAX)
+        : null;
+    const numero = typeof corps.numero_commande === 'string' ? corps.numero_commande.trim() : '';
+    if (numero.length === 0 && type.commande === 'obligatoire') {
+        return res.status(400).json({ erreur: `Un n° de commande est obligatoire pour « ${type.court} ».` });
+    }
+
+    try {
+        // --- La commande, si elle est nommee --------------------------
+        let commande = null;
+        if (numero.length > 0) {
+            commande = await lireCommandePourStock(numero);
+            if (commande === null) {
+                return res.status(404).json({ erreur: `Commande ${numero} introuvable dans le CRM.` });
+            }
+        }
+
+        // --- Les lignes, dans la forme qui part -----------------------
+        const aEcrire = [];
+        if (type.produits === 'commande') {
+            const parId = new Map(commande.lignes.map((l) => [l.ligne_id, l]));
+            const vues = new Set();
+            for (const l of lignes) {
+                const id = l?.ligne_id;
+                if (!Number.isInteger(id) || !parId.has(id)) {
+                    return res.status(400).json({ erreur: 'ligne absente de cette commande' });
+                }
+                if (vues.has(id)) return res.status(400).json({ erreur: 'ligne cochée deux fois' });
+                vues.add(id);
+                const src = parId.get(id);
+                if (src.grammage === null) {
+                    return res.status(400).json({
+                        erreur: `« ${src.produit} » n'a pas de grammage : ce n'est pas de la fleur, rien à saisir.`,
+                    });
+                }
+                const ids = await identifiantsBoutique(src.variete, src.grammage);
+                aEcrire.push({
+                    variete: src.variete, produit: src.produit, ...ids,
+                    grammage: src.grammage, quantite: src.quantite, grammes: src.grammes,
+                });
+            }
+        } else {
+            const catalogue = await lireCatalogue();
+            for (const l of lignes) {
+                const nom = typeof l?.variete === 'string' ? l.variete.trim() : '';
+                const grammage = l?.grammage;
+                const quantite = l?.quantite ?? 1;
+                if (nom.length === 0) return res.status(400).json({ erreur: 'variété manquante' });
+                const entree = catalogue.get(normaliserNom(nom));
+                if (!entree) return res.status(400).json({ erreur: `variété inconnue : ${nom}` });
+                if (!entree.poids.has(grammage)) {
+                    return res.status(400).json({
+                        erreur: `${grammage} g n'existe pas pour ${entree.nom}, cette variété existe `
+                            + `en ${[...entree.poids.keys()].sort((a, b) => a - b).join(', ')} g.`,
+                    });
+                }
+                const grammes = grammesLigne(grammage, quantite);
+                if (grammes === null) {
+                    return res.status(400).json({ erreur: `quantité invalide pour ${entree.nom}` });
+                }
+                aEcrire.push({
+                    variete: entree.nom, produit: nommerProduit(entree.nom, grammage),
+                    product_id: entree.product_id, variation_id: entree.poids.get(grammage),
+                    grammage, quantite, grammes,
+                });
+            }
+        }
+
+        // --- L'annulation exige une commande EXPORTEE, confirmee -------
+        // Avant l'export, la commande n'a jamais quitte le stock : rien a
+        // saisir. Inconnu = refuse aussi : Jay reessaie quand WooCommerce
+        // repond, sa saisie reste a l'ecran. DECISIONS-stock.md, D11.
+        if (type.code === 'annulation_export') {
+            const exportation = await lireExportCommande(commande.id);
+            if (exportation.exportee !== true) {
+                return res.status(409).json({
+                    erreur: exportation.exportee === false
+                        ? `La commande ${commande.numero_affiche ?? commande.id} n'est pas exportée : `
+                            + 'avant l’export, il n’y a rien à saisir.'
+                        : `Impossible de vérifier l’export de la commande (${exportation.detail}). `
+                            + 'Réessayez dans un instant, votre saisie est conservée.',
+                    export: exportation,
+                });
+            }
+        }
+
+        // --- La base d'abord, en transaction ----------------------------
+        const client = await pool.connect();
+        let ecrites;
+        try {
+            await client.query('BEGIN');
+            ecrites = [];
+            // La reference : le n° de commande, sinon UN ticket pour toute
+            // la saisie, numerote d'apres la premiere ligne (D7).
+            let reference = commande ? (commande.numero_affiche ?? commande.id) : null;
+            for (const l of aEcrire) {
+                const { rows: [{ nextval }] } = await client.query(
+                    `SELECT nextval('mouvements_sav_id_seq') AS nextval`
+                );
+                const id = Number(nextval);
+                if (reference === null) reference = referenceTicket(id);
+                const { rows } = await client.query(
+                    `INSERT INTO mouvements_sav
+                            (id, type, variete, produit, product_id, variation_id,
+                             grammage, quantite, grammes, reference, commande_id,
+                             saisi_par, commentaire)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                  RETURNING *`,
+                    [id, type.code, l.variete, l.produit, l.product_id, l.variation_id,
+                     l.grammage, l.quantite, l.grammes, reference, commande?.id ?? null,
+                     UTILISATEUR_SAV, commentaire]
+                );
+                ecrites.push(rows[0]);
+            }
+            await client.query('COMMIT');
+        } catch (err) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw err;
+        } finally {
+            client.release();
+        }
+
+        // --- Le webhook ensuite, ligne par ligne, jamais de rollback ----
+        const resultats = [];
+        for (const l of ecrites) resultats.push(await envoyerEtNoter(l));
+
+        res.json({ ok: true, mouvements: resultats.map((m) => presenterMouvement(m)) });
+    } catch (err) {
+        console.error('[stock] saisie impossible :', err.message);
+        res.status(503).json({ erreur: 'La saisie n’a pas pu être enregistrée. Votre saisie est conservée.' });
+    }
+});
+
+/**
+ * POST /api/stock/mouvements/:id/renvoyer — une ligne en echec repart,
+ * avec le meme uuid. Une ligne deja envoyee n'a rien a renvoyer.
+ */
+app.post('/api/stock/mouvements/:id/renvoyer', exigerSession, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ erreur: 'mouvement invalide' });
+    try {
+        const { rows } = await pool.query(`SELECT * FROM mouvements_sav WHERE id = $1`, [id]);
+        if (rows.length === 0) return res.status(404).json({ erreur: 'mouvement introuvable' });
+        if (rows[0].envoi_statut === 'envoye') {
+            return res.status(400).json({ erreur: 'Cette ligne est déjà reçue par le stock.' });
+        }
+        const ligne = await envoyerEtNoter(rows[0]);
+        res.json({ ok: true, mouvement: presenterMouvement(ligne) });
+    } catch (err) {
+        console.error('[stock] renvoi impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * POST /api/stock/mouvements/:id/annuler — la CONTRE-PASSATION.
+ *
+ * Une nouvelle ligne, type technique contre_passation, annule_uuid = la
+ * ligne fautive. La base Stock recopie produit et grammes et pose le sens
+ * oppose ; ici on recopie aussi, pour que le carnet se lise sans le
+ * stock. Refusee si la ligne n'est pas encore recue (renvoyez-la, ou
+ * attendez), si c'est deja une contre-passation, ou si elle est deja
+ * contre-passee. DECISIONS-stock.md, D4.
+ */
+app.post('/api/stock/mouvements/:id/annuler', exigerSession, express.json({ limit: '4kb' }),
+    async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ erreur: 'mouvement invalide' });
+    const commentaire = typeof req.body?.commentaire === 'string' && req.body.commentaire.trim()
+        ? req.body.commentaire.trim().slice(0, LONGUEUR_COMMENTAIRE_MAX)
+        : null;
+    try {
+        const { rows } = await pool.query(
+            `${SQL_MOUVEMENTS_SAV} WHERE m.id = $1`, [id]
+        );
+        if (rows.length === 0) return res.status(404).json({ erreur: 'mouvement introuvable' });
+        const orig = rows[0];
+        if (orig.type === TYPE_CONTRE_PASSATION) {
+            return res.status(409).json({ erreur: 'Une contre-passation ne s’annule pas.' });
+        }
+        if (orig.annule_par_uuid) {
+            return res.status(409).json({ erreur: 'Cette ligne est déjà annulée.' });
+        }
+        if (orig.envoi_statut !== 'envoye') {
+            return res.status(409).json({
+                erreur: 'Cette ligne n’est pas encore reçue par le stock : renvoyez-la d’abord, '
+                    + 'ou attendez qu’elle le soit.',
+            });
+        }
+
+        const { rows: nouvelles } = await pool.query(
+            `INSERT INTO mouvements_sav
+                    (type, variete, produit, product_id, variation_id, grammage, quantite,
+                     grammes, reference, commande_id, saisi_par, annule_uuid, commentaire)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+          RETURNING *`,
+            [TYPE_CONTRE_PASSATION, orig.variete, orig.produit, orig.product_id,
+             orig.variation_id, orig.grammage, orig.quantite, orig.grammes, orig.reference,
+             orig.commande_id, UTILISATEUR_SAV, orig.uuid, commentaire]
+        );
+        const ligne = await envoyerEtNoter(nouvelles[0]);
+        res.json({ ok: true, mouvement: presenterMouvement({ ...ligne, type_annule: orig.type }) });
+    } catch (err) {
+        // L'index unique partiel : deux clics simultanes sur « Annuler ».
+        if (err.code === '23505') {
+            return res.status(409).json({ erreur: 'Cette ligne est déjà annulée.' });
+        }
+        console.error('[stock] contre-passation impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });

@@ -1,0 +1,154 @@
+// Les mouvements de stock du SAV : les types, et ce que chacun exige.
+//
+// PARTAGE ENTRE LE SERVEUR ET L'APPLI, sur le modele de
+// composition-commande.js : server.js l'importe pour valider ce qui part
+// vers la base Stock, src/Stock.jsx pour construire le formulaire. Une
+// seule liste, donc l'ecran ne peut pas proposer un type que le serveur
+// refuserait, ni l'inverse.
+//
+// =====================================================================
+// LE PRINCIPE (brief-stock.md)
+//
+// La base Stock ne calcule rien : elle additionne des lignes. Chaque geste
+// de Jay qui touche a la fleur envoie une ligne. LE SAV ENVOIE, IL NE LIT
+// JAMAIS LE STOCK ET NE LE MODIFIE JAMAIS DIRECTEMENT.
+//
+// LES GRAMMES SONT TOUJOURS POSITIFS. Le sens (+ entree, - sortie) est une
+// propriete du TYPE, ecrite une fois dans la table types_mouvement de la
+// base Stock, et posee la-bas par un trigger. Le `sens` ci-dessous ne
+// sert qu'a l'AFFICHAGE : il n'est jamais envoye dans le webhook, et un
+// emetteur qui l'enverrait serait ignore.
+// =====================================================================
+
+/**
+ * Les six types que Jay peut saisir, dans l'ordre du brief.
+ *
+ *   commande : 'obligatoire' | 'facultatif' — faut-il un n° de commande.
+ *   produits : d'ou viennent les lignes :
+ *       'commande'  -> les lignes de la commande, cochees une par une
+ *                      (annulation, renvoi, retour : c'est ce colis-la)
+ *       'catalogue' -> une variete, un palier et une quantite choisis
+ *                      dans le catalogue de la boutique (ce qui PART)
+ *   rappel : la phrase affichee sous le type, pour les cas composes
+ *       (brief, point 6) — l'interface doit les rendre clairs a Jay.
+ */
+export const TYPES_MOUVEMENT = [
+    {
+        code: 'annulation_export',
+        libelle: 'Annulation d’une commande déjà exportée',
+        court: 'Annulation',
+        sens: 1,
+        commande: 'obligatoire',
+        produits: 'commande',
+        rappel: 'Uniquement si la commande est exportée. Avant l’export : rien à saisir. '
+            + 'Décochez ce qui est bien parti : un produit non envoyé est une annulation '
+            + 'partielle.',
+    },
+    {
+        code: 'echantillon',
+        libelle: 'Échantillon envoyé à un client',
+        court: 'Échantillon',
+        sens: -1,
+        commande: 'facultatif',
+        produits: 'catalogue',
+        rappel: 'Sans n° de commande, le CRM donne un n° de ticket SAV à la saisie.',
+    },
+    {
+        code: 'cadeau_ajout',
+        libelle: 'Cadeau ou ajout dans une commande',
+        court: 'Cadeau / ajout',
+        sens: -1,
+        commande: 'obligatoire',
+        produits: 'catalogue',
+        rappel: 'Plus jamais en note de commande WooCommerce : c’est ici que ça se saisit.',
+    },
+    {
+        code: 'echange_envoi',
+        libelle: 'Échange : produit envoyé en remplacement',
+        court: 'Échange',
+        sens: -1,
+        commande: 'obligatoire',
+        produits: 'catalogue',
+        rappel: 'Saisissez le produit ENVOYÉ. Si l’ancien produit revient revendable, '
+            + 'saisissez ensuite un « Retour d’un colis revendable ».',
+    },
+    {
+        code: 'renvoi_colis_perdu',
+        libelle: 'Renvoi d’un colis perdu',
+        court: 'Renvoi colis perdu',
+        sens: -1,
+        commande: 'obligatoire',
+        produits: 'commande',
+        rappel: 'Une ligne par produit renvoyé. Si le colis perdu revient finalement à '
+            + 'l’expéditeur, saisissez ensuite un « Retour d’un colis revendable ».',
+    },
+    {
+        code: 'retour_revendable',
+        libelle: 'Retour d’un colis revendable',
+        court: 'Retour revendable',
+        sens: 1,
+        commande: 'obligatoire',
+        produits: 'commande',
+        rappel: 'Non revendable : rien à saisir. Décochez ce qui ne revient pas en rayon.',
+    },
+];
+
+/** Le septieme type, TECHNIQUE : il annule une saisie par son uuid. */
+export const TYPE_CONTRE_PASSATION = 'contre_passation';
+
+const PAR_CODE = new Map(TYPES_MOUVEMENT.map((t) => [t.code, t]));
+
+/** Le type, ou null. Ne connait pas la contre-passation : elle n'est pas saisie. */
+export function typeMouvement(code) {
+    return PAR_CODE.get(code) ?? null;
+}
+
+/** Le libelle court d'un type, contre-passation comprise. Jamais vide. */
+export function libelleType(code) {
+    if (code === TYPE_CONTRE_PASSATION) return 'Contre-passation';
+    return PAR_CODE.get(code)?.court ?? String(code);
+}
+
+/**
+ * Les grammes d'une ligne : le grammage de la variation fois la quantite.
+ * Brief, point 8. Rend null si l'un des deux n'est pas un entier > 0 :
+ * refuser vaut mieux qu'arrondir, ici comme dans la composition.
+ */
+export function grammesLigne(grammage, quantite) {
+    if (!Number.isInteger(grammage) || grammage <= 0) return null;
+    if (!Number.isInteger(quantite) || quantite <= 0) return null;
+    return grammage * quantite;
+}
+
+/**
+ * Le n° de ticket SAV d'un echantillon sans commande : SAV-<id de la
+ * saisie>. Aucun ticket n'existe dans le CRM aujourd'hui (verifie le
+ * 23/09/2026) ; le numero de la saisie est unique et croissant, Jay peut
+ * le donner au client. DECISIONS-stock.md, D7.
+ */
+export function referenceTicket(id) {
+    return `SAV-${id}`;
+}
+
+// Le paquet-cadeau qui prefixe les produits offerts sur la boutique
+// (« 🎁 – GORILLA GLUE - 10 grammes »). Meme marque que catalogue-boutique.js.
+const MARQUE_CADEAU = '\u{1F381}';
+
+/**
+ * Retire le paquet-cadeau et le tiret qui le suit : « 🎁 – GORILLA GLUE »
+ * devient « GORILLA GLUE ». Dix grammes offerts sont dix grammes de fleur
+ * de la meme variete (DECISIONS-stock.md, D10). Rend { nom, cadeau }.
+ */
+export function sansMarqueCadeau(nom) {
+    const brut = String(nom ?? '').trim();
+    if (!brut.startsWith(MARQUE_CADEAU)) return { nom: brut, cadeau: false };
+    const nettoye = brut.slice(MARQUE_CADEAU.length).replace(/^[\s‐-―−-]+/, '').trim();
+    return { nom: nettoye, cadeau: true };
+}
+
+/** Les etats d'envoi d'une saisie vers la base Stock, et leurs libelles. */
+export const ETATS_ENVOI = {
+    en_attente: 'En attente d’envoi',
+    envoye: 'Reçu par le stock',
+    echec: 'Échec d’envoi',
+};

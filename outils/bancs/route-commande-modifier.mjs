@@ -42,6 +42,11 @@ const PORT = 3987;
 const MOT_DE_PASSE = 'banc-essai-mot-de-passe';
 const URL_BOUTIQUE = 'https://boutique.invalid';
 const URL_WEBHOOK = 'https://n8n.invalid/webhook/crm-commande-modifier';
+// Le webhook de LECTURE d'une commande (chantier Stock SAV, 23/09/2026) :
+// la route le consulte avant toute modification pour refuser une commande
+// deja exportee. `etatExport` est fixe par chaque essai.
+const URL_WEBHOOK_LIRE = 'https://n8n.invalid/webhook/crm-commande-lire';
+let etatExport = { ok: true, statut: 'processing', meta: {} };
 
 // --- Les lignes de la commande d'essai, telles qu'en base ------------
 // `id` est lignes_commande.id, `woo_line_id` est la ligne chez
@@ -109,6 +114,10 @@ globalThis.fetch = async (url, options = {}) => {
         const page = Number(new URL(u).searchParams.get('page'));
         return { ok: true, status: 200, json: async () => (page === 1 ? CATALOGUE : []) };
     }
+    if (u === URL_WEBHOOK_LIRE) {
+        if (etatExport === 'panne') throw new Error('injoignable (simule)');
+        return { ok: true, status: 200, json: async () => etatExport };
+    }
     if (u === URL_WEBHOOK) {
         dernierEnvoiWebhook = {
             secret: options.headers?.['x-crm-secret'],
@@ -131,6 +140,9 @@ process.env.CRM_WEBHOOK_RENVOI_CREER = 'https://banc.invalid/w3';
 process.env.CRM_WEBHOOK_RENVOI_MODIFIER = 'https://banc.invalid/w4';
 process.env.CRM_WEBHOOK_RENVOI_SUPPRIMER = 'https://banc.invalid/w5';
 process.env.CRM_WEBHOOK_COMMANDE_MODIFIER = URL_WEBHOOK;
+process.env.CRM_WEBHOOK_COMMANDE_LIRE = URL_WEBHOOK_LIRE;
+process.env.CRM_WEBHOOK_STOCK_MOUVEMENT = 'https://banc.invalid/w6';
+process.env.CRM_STOCK_DATABASE_URL = 'postgres://banc@127.0.0.1:1/stock';
 process.env.CRM_BOUTIQUE_URL = URL_BOUTIQUE;
 process.env.CRM_AVIS_GARANTIS_CLE = 'cle-factice-de-banc';
 process.env.CRM_SECRET_INGESTION_AVIS = 'banc-ingestion-avis-sans-valeur-reelle';
@@ -305,6 +317,33 @@ dit('base en panne apres WooCommerce : 500 explicite',
     ecart.statut === 500 && /WooCommerce/.test(ecart.corps?.erreur ?? ''), ecart.corps?.erreur);
 dit('et la transaction est annulee', sql.some((s) => /ROLLBACK/.test(s.texte)));
 echecTransaction = false;
+
+// --- 5 bis. Commande EXPORTEE : la garde Stock refuse avant tout -------
+// Chantier Stock SAV (DECISIONS-stock.md, D3). Rien ne part chez
+// WooCommerce, rien ne s'ecrit : Jay est renvoye vers l'onglet Stock.
+sql.length = 0;
+dernierEnvoiWebhook = null;
+etatExport = { ok: true, statut: 'completed',
+               meta: { _wc_customer_order_csv_export_is_exported: '1' } };
+const exportee = await appeler('/api/commandes/457118/modifier', {
+    varietes: [{ nom: 'WHITE WIDOW V3', grammes: 4 }], retirer_lignes: [],
+});
+dit('commande exportee : 409 qui renvoie vers Stock SAV',
+    exportee.statut === 409 && exportee.corps?.exportee === true
+        && /Stock SAV/.test(exportee.corps?.erreur ?? ''), exportee.corps);
+dit('et rien ne part chez WooCommerce', dernierEnvoiWebhook === null);
+dit('et rien ne s ecrit', !sql.some((s) => /INSERT|UPDATE|DELETE/.test(s.texte)));
+// Etat d'export INCONNU (webhook en panne) : le panneau reste utilisable.
+etatExport = 'panne';
+reponseWebhook = {
+    ok: true, total_cts: 500,
+    lignes: [{ woo_line_id: '1', produit: 'X - 1 gramme', quantite: 1, prix_unitaire_cts: 500 }],
+};
+const inconnu = await appeler('/api/commandes/457118/modifier', {
+    varietes: [{ nom: 'WHITE WIDOW V3', grammes: 4 }], retirer_lignes: [],
+});
+dit('export inconnu : la modification passe quand meme', inconnu.statut === 200, inconnu.corps);
+etatExport = { ok: true, statut: 'processing', meta: {} };
 
 // --- 6. Sans session, rien ne passe ----------------------------------
 const memoire = cookie;
