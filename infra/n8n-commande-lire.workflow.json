@@ -1,0 +1,120 @@
+{
+  "name": "CRM → WooCommerce : lire une commande (statut, meta)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "crm-commande-lire",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0002-4000-8000-000000000001",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "crm-commande-lire",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "A-SELECTIONNER",
+          "name": "x-crm-secret — le secret sortant du CRM"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "=https://cbdoo.fr/wp-json/wc/v3/orders/{{ $json.body.commande_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0002-4000-8000-000000000002",
+      "name": "Lire la commande",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        240,
+        0
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "A-SELECTIONNER",
+          "name": "CBdooo — cle API WooCommerce en Basic Auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const o = $input.first().json ?? {};\nconst demande = $('Webhook').first().json.body?.commande_id ?? null;\n\n// Une commande a toujours un id numerique chez WooCommerce. Sans lui,\n// c'est une erreur (404, 401...) passee par « Continue on error ».\nif (!Number.isInteger(o.id)) {\n  return [{ json: { ok: false, commande_id: demande,\n                    erreur: 'commande introuvable chez WooCommerce' } }];\n}\n\n// LES META, A PLAT. Une meta WooCommerce est { id, key, value }. On ne\n// garde que les valeurs scalaires : les plugins rangent parfois des objets\n// entiers dans meta_data, ils ne servent a rien ici et pesent lourd.\nconst meta = {};\nfor (const m of o.meta_data ?? []) {\n  if (typeof m?.key !== 'string') continue;\n  if (['string', 'number', 'boolean'].includes(typeof m.value)) meta[m.key] = m.value;\n}\n\nreturn [{ json: { ok: true, commande_id: String(o.id), statut: o.status ?? null, meta } }];"
+      },
+      "id": "a1b2c3d4-0002-4000-8000-000000000003",
+      "name": "Mettre en forme la réponse",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json) }}",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0002-4000-8000-000000000004",
+      "name": "Répondre au CRM",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Lire la commande",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lire la commande": {
+      "main": [
+        [
+          {
+            "node": "Mettre en forme la réponse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mettre en forme la réponse": {
+      "main": [
+        [
+          {
+            "node": "Répondre au CRM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Paris"
+  },
+  "pinData": {}
+}

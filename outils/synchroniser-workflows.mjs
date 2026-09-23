@@ -61,6 +61,30 @@ import { readFileSync, writeFileSync } from 'node:fs';
 // ---------------------------------------------------------------------
 const CARTE = [
     {
+        // Chantier Stock SAV (23/09/2026) : le webhook qui insere un
+        // mouvement dans stock_cbdoo. Deux noeuds Code, secret en Header
+        // Auth sur le Webhook, SQL reduit a un SELECT sur la fonction
+        // inserer_mouvement(jsonb) de la base Stock.
+        json: 'infra/n8n-stock-mouvement.workflow.json',
+        spec: 'infra/n8n-stock-mouvement.md',
+        noeuds: {
+            "Préparer l'appel":
+                ['javascript', '### 3.2 — Préparer l\'appel', '### 3.3 —'],
+            'Mettre en forme la réponse':
+                ['javascript', '### 3.4 — Mettre en forme la réponse', '### 3.5 —'],
+        },
+    },
+    {
+        // Chantier Stock SAV : la lecture d'une commande chez WooCommerce
+        // (statut + meta), pour l'etat d'export. Un seul noeud Code.
+        json: 'infra/n8n-commande-lire.workflow.json',
+        spec: 'infra/n8n-commande-lire.md',
+        noeuds: {
+            'Mettre en forme la réponse':
+                ['javascript', '### 3.3 — Mettre en forme la réponse', '### 3.4 —'],
+        },
+    },
+    {
         // Ajoute le 21/09/2026. Ce workflow manquait a la carte : l'outil
         // rendait « 0 ecart » sans jamais le regarder, ce qui est pire
         // qu'une absence de controle puisque ca ressemble a un controle.

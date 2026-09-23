@@ -1,0 +1,144 @@
+{
+  "name": "CRM → Stock : insérer un mouvement",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "crm-stock-mouvement",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "crm-stock-mouvement",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "A-SELECTIONNER",
+          "name": "x-crm-secret — le secret sortant du CRM"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const corps = $('Webhook').first().json.body ?? {};\n\n// LISTE BLANCHE. Ce qui n'est pas ici n'entre pas dans la base, meme si\n// le CRM l'envoie un jour par erreur. Et surtout : AUCUN `sens`. Le sens\n// est une propriete du type, pose par le trigger de la base Stock.\nconst CHAMPS = [\n  'uuid', 'source', 'type', 'variete', 'produit', 'product_id', 'variation_id',\n  'grammage', 'quantite', 'grammes', 'reference', 'commande_id',\n  'saisi_par', 'saisi_le', 'annule_uuid', 'commentaire',\n];\nconst ligne = {};\nfor (const c of CHAMPS) {\n  if (corps[c] !== undefined) ligne[c] = corps[c];\n}\n\n// Un seul litteral SQL, echappe. standard_conforming_strings est a on\n// (defaut PostgreSQL) : seule l'apostrophe se double, le reste passe tel\n// quel. JSON.stringify n'emet jamais de retour a la ligne brut.\nconst litteral = JSON.stringify(ligne).replace(/'/g, \"''\");\n\nreturn [{ json: {\n  uuid: ligne.uuid ?? null,\n  sql: `SELECT ok, code, erreur, id, uuid FROM inserer_mouvement('${litteral}'::jsonb)`,\n} }];"
+      },
+      "id": "a1b2c3d4-0001-4000-8000-000000000002",
+      "name": "Préparer l'appel",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "id": "a1b2c3d4-0001-4000-8000-000000000003",
+      "name": "Insérer le mouvement",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        480,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "A-SELECTIONNER",
+          "name": "Postgres Stock — stock_cbdoo / stock_app (A CREER)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const r = $input.first().json ?? {};\nconst uuid = $('Préparer l\\'appel').first().json.uuid;\n\n// La fonction rend TOUJOURS une ligne : ok / code / erreur / id / uuid.\n// Trois codes, trois reponses HTTP. Rien d'autre a interpreter ici.\nif (r.ok === true) {\n  return [{ json: { http: 200, corps: { ok: true, uuid: r.uuid ?? uuid, id: r.id } } }];\n}\nif (r.code === 'doublon') {\n  return [{ json: { http: 409, corps: { ok: false, doublon: true, uuid: r.uuid ?? uuid,\n                                         erreur: r.erreur ?? 'uuid déjà reçu' } } }];\n}\nreturn [{ json: { http: 400, corps: { ok: false, uuid,\n                                       erreur: r.erreur ?? 'refusé par la base Stock' } } }];"
+      },
+      "id": "a1b2c3d4-0001-4000-8000-000000000004",
+      "name": "Mettre en forme la réponse",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.corps) }}",
+        "options": {
+          "responseCode": "={{ $json.http }}"
+        }
+      },
+      "id": "a1b2c3d4-0001-4000-8000-000000000005",
+      "name": "Répondre au CRM",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        960,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Préparer l'appel",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Préparer l'appel": {
+      "main": [
+        [
+          {
+            "node": "Insérer le mouvement",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insérer le mouvement": {
+      "main": [
+        [
+          {
+            "node": "Mettre en forme la réponse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mettre en forme la réponse": {
+      "main": [
+        [
+          {
+            "node": "Répondre au CRM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Paris"
+  },
+  "pinData": {}
+}

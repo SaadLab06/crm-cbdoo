@@ -4179,6 +4179,12 @@ async function envoyerMouvementStock(ligne) {
     if (r.status === 409 && corps?.doublon === true) {
         return { statut: 'envoye', erreur: null };
     }
+    // Un 5xx n'est pas un refus : n8n ou la base est a terre, la ligne
+    // n'est pas arrivee, « Renvoyer » suffira. Un 4xx est un refus motive.
+    if (r.status >= 500) {
+        console.error(`[stock] mouvement ${ligne.uuid} : n8n a repondu ${r.status}`);
+        return { statut: 'echec', erreur: `Base Stock indisponible (n8n a répondu ${r.status}). À renvoyer.` };
+    }
     const detail = typeof corps?.erreur === 'string' && corps.erreur.length > 0
         ? corps.erreur.slice(0, 200)
         : `statut HTTP ${r.status}`;
