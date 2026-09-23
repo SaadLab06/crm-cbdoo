@@ -368,7 +368,135 @@ en double), un échec d'envoi (faux n8n arrêté) puis le renvoi.
 
 ---
 
-## 6. Résumé de fin de chantier
+## 6. Résumé de fin de chantier — 23/09/2026
 
-*(rempli en fin de travail : fait, testé, pas fait, et la liste de ce que
-Karol doit faire à la main pour mettre en production)*
+Branche `stock-sav`, 10 commits, rien sur `main`. Rien n'a été fait sur le
+VPS, la base de production, WooCommerce ni l'instance n8n. Le code de Saad
+n'est ni supprimé ni réécrit : deux gardes ajoutées (une route, un panneau),
+un banc étendu.
+
+### Fait
+
+| Quoi | Où |
+|---|---|
+| Base Stock : schéma, 7 types, trigger de sens et de contre-passation, journal non réinscriptible, vues, fonction `inserer_mouvement(jsonb)` | `db/stock/001-base-stock.sql` |
+| Rôles `stock_app` / `stock_lecture`, sans mot de passe, convergents ; verdict | `db/stock/grants.sql`, `db/stock/verif-stock.sql` |
+| Carnet local des saisies avec état d'envoi (migration 017), droits, verdict | `db/migrations/017-mouvements-sav.sql`, `db/grants.sql`, `db/verif-crm-web.sql` |
+| Module partagé : les six types, libellés, exigences, ticket, cadeau | `mouvements-stock.js` |
+| Serveur : second pool lecture seule, `lireExportCommande()` (meta en configuration), 6 routes Stock, garde 409 sur `POST /api/commandes/:id/modifier` | `server.js` |
+| Configuration : 3 variables obligatoires, 3 facultatives, documentées | `.env.example`, `outils/verifier-chargement.mjs` |
+| Onglet **Stock SAV** : saisie des six types, tableau Mouvements rapproché du stock, Renvoyer, Annuler (contre-passation) en deux temps | `src/Stock.jsx`, `src/api.js`, `src/Accueil.jsx` |
+| Panneau de Saad : message + bouton vers Stock SAV sur commande exportée, avertissement si inconnu | `src/Commandes.jsx` |
+| Workflows n8n en fichiers, spec qui fait foi, JSON dérivé, dans la carte de synchronisation | `infra/n8n-stock-mouvement.*`, `infra/n8n-commande-lire.*`, `outils/synchroniser-workflows.mjs` |
+| Procédure de mise en place pas à pas | `infra/stock.md` |
+| Décisions par défaut, D1 à D15 | `DECISIONS-stock.md` |
+
+### Testé
+
+Dans un conteneur de travail, Postgres 16, `crm_cbdoo` recréée depuis
+`db/schema.sql` + migrations 012–017 + `grants.sql`, `stock_cbdoo` depuis
+`db/stock/`. Le Mac n'a ni Docker ni Postgres : c'est pour ça, et c'est le
+seul écart avec « en local ».
+
+- **Base Stock, en `stock_app`** (13 cas) : les deux sens, type inconnu, uuid
+  en double, grammes ≤ 0, contre-passation (sens opposé, grammes recopiés),
+  double contre-passation, contre-passation d'une contre-passation, d'un
+  uuid inconnu, `annule_uuid` sur un type métier, UPDATE, DELETE, un `sens`
+  envoyé par l'émetteur (ignoré). `inserer_mouvement()` : 9 cas, ok /
+  doublon / refus avec motif.
+- **De bout en bout, `npm run banc:stock`** (60 contrôles, tout passe) — le
+  serveur sur de vraies bases, un faux n8n qui exécute **le code des specs**
+  : les six types, ticket `SAV-<id>`, cadeau compté en fleur, ligne sans
+  grammage refusée, annulation refusée si export inconnu ou `0`, acceptée si
+  `1`, type inconnu refusé par le serveur puis par la base, uuid en double →
+  409 doublon → une seule ligne, sans secret → 403, contre-passation et ses
+  trois refus, **panne puis renvoi** (même uuid, 2 tentatives), **accusé
+  perdu puis renvoi** (le doublon vaut succès), le tableau rapproché, sans
+  session → 401.
+- **Le banc de Saad**, `npm run bancs` : les cas d'origine plus deux —
+  commande exportée → 409 sans rien envoyer ni écrire ; export inconnu → la
+  modification passe.
+- **`npm run verifier`** : chargement, composition, Dockerfile, build.
+  **`npm run workflows`** : 21 blocs, 0 écart.
+- **À l'œil, dans Chromium** : connexion, onglet Stock SAV, renvoi d'un colis
+  perdu sur la commande d'essai (4 lignes reçues), échantillon depuis le
+  catalogue, contre-passation en deux temps (ligne barrée), panneau
+  « Modifier la commande » sur commande exportée → bouton → onglet Stock
+  prérempli. Aucune erreur de page.
+
+### Pas fait, et pourquoi
+
+- **La meta « Export Status » n'est pas relevée.** Aucun accès WooCommerce
+  depuis le Mac. Défaut SkyVerge + variante, en configuration ; requête
+  DBeaver et `curl` fournis (`infra/stock.md`, § 3). Tant que ce n'est pas
+  confirmé, une annulation est refusée (état inconnu) et le panneau de Saad
+  avertit sans bloquer.
+- **Les workflows ne sont pas importés** dans n8n (point d'arrêt). Les
+  réglages de nœuds qui ne sont pas du code — *On Error* du HTTP Request,
+  *Response Code* du Respond — sont dans les JSON et rappelés dans la
+  procédure, mais n'ont pas tourné dans un vrai n8n.
+- **Aucun déploiement, aucune migration en production.**
+- **`CLAUDE.md` n'est pas modifié** : c'est le fichier de Karol. Le paragraphe
+  à y ajouter, s'il le souhaite, est ci-dessous.
+- **Les ventes** (`source = 'export'`) : hors périmètre, schéma prêt, rien ne
+  les écrit. **Le stock est faux tant qu'elles n'y sont pas** (D1).
+
+### Un constat hors chantier, à trancher par Karol
+
+La migration 016 de Saad accorde `GRANT UPDATE ON TABLE commandes` (toutes
+colonnes). La migration 014 avait posé la doctrine inverse — `UPDATE` au
+niveau **colonne** seulement (`suivi_ecarte_le`) — et `db/verif-crm-web.sql`
+le signale depuis le 21/09 : `update_de_table_NE_DOIT_PAS = t`. Je n'ai pas
+touché à ce GRANT (code de Saad). Le geste minimal serait
+`REVOKE UPDATE ON TABLE commandes FROM crm_web; GRANT UPDATE (total_cts, maj_le, suivi_ecarte_le) ON commandes TO crm_web;`
+dans `grants.sql` et une migration 018 — à valider avec Saad.
+
+### Ce que Karol doit faire à la main — dans l'ordre
+
+Détail, commandes et « où taper » : **`infra/stock.md`**.
+
+1. **[MAC]** relire `DECISIONS-stock.md` — surtout D6 (produit non envoyé =
+   annulation partielle), D10 (les cadeaux sont de la fleur), D11 (la meta) —
+   et barrer ce qui ne va pas. Puis `npm run verifier`, `npm run bancs`,
+   `npm run workflows` ; et `git push -u origin stock-sav` si ce n'est pas
+   déjà fait (autorisé par le brief, pas de push sur `main`).
+2. **[VPS]** `CREATE DATABASE stock_cbdoo`, puis `db/stock/001-base-stock.sql`
+   et `db/stock/grants.sql` ; **[DBeaver]** `db/stock/verif-stock.sql`, 0 écart.
+3. **[VPS]** `\password stock_app` et `\password stock_lecture`.
+4. **[DBeaver]** relever la meta d'export (`infra/stock.md` § 3) ; décider
+   `CRM_EXPORT_META_CLES` et `CRM_EXPORT_META_ABSENTE`.
+5. **[n8n]** créer la credential **Postgres Stock** (`stock_cbdoo` /
+   `stock_app`).
+6. **[n8n]** importer `infra/n8n-commande-lire.workflow.json` puis
+   `infra/n8n-stock-mouvement.workflow.json`, rattacher les credentials,
+   vérifier *On Error* et *Response Code*, activer ; **[VPS]** l'essai à
+   blanc en `curl` (200 puis 409, puis 400 sur un type inconnu).
+7. **[VPS]** migration 017 puis rejeu de `db/grants.sql` ; **[DBeaver]**
+   `db/verif-crm-web.sql` requête 3 sans ligne.
+8. **[VPS]** `/root/.env` : `CRM_STOCK_DATABASE_URL`,
+   `CRM_WEBHOOK_STOCK_MOUVEMENT`, `CRM_WEBHOOK_COMMANDE_LIRE` (+ les
+   facultatives selon l'étape 4) ; les mêmes noms, une ligne chacun, dans le
+   bloc `environment:` du service `crm` du compose. **Ne pas toucher aux
+   blocs `traefik` et `n8n`.**
+9. **[VPS]** déploiement habituel (`infra/build-et-deploiement.md`) ; le
+   conteneur doit démarrer sans message `[config]`.
+10. **[navigateur]** la recette avec Jay (`infra/stock.md` § 8), y compris
+    l'échec puis le renvoi (workflow désactivé puis réactivé).
+11. Plus tard, hors chantier : les ventes dans `mouvements` (`source =
+    'export'`), et les rôles de lecture du CRM Stock de Lukasz.
+
+### Paragraphe pour `CLAUDE.md`, si Karol veut l'y mettre
+
+> **Stock SAV** (23/09/2026, `brief-stock.md`). Une deuxième base
+> `stock_cbdoo` dans `crm-postgres`, journal `mouvements` en ajout seul,
+> sept types dans `types_mouvement`, le sens posé par trigger, grammes
+> toujours positifs, `inserer_mouvement(jsonb)` comme porte d'entrée de n8n.
+> Rôles `stock_app` (n8n, INSERT) et `stock_lecture` (l'appli, SELECT) —
+> `db/stock/`. Côté CRM : `mouvements_sav` (migration 017) est le carnet de
+> Jay avec l'état d'envoi ; l'appli écrit là, envoie au webhook
+> `CRM_WEBHOOK_STOCK_MOUVEMENT`, ne lit `stock_cbdoo` que pour l'écran
+> Mouvements. Routes `/api/stock/*`, `GET /api/commandes/:id/export`
+> (`lireExportCommande()`, meta en configuration `CRM_EXPORT_META_CLES`).
+> « Modifier la commande » refuse (409) une commande exportée. Une erreur
+> se contre-passe, ne s'efface pas. **Le stock est faux tant que les ventes
+> (`source = 'export'`) n'y sont pas.** Procédure : `infra/stock.md`.
