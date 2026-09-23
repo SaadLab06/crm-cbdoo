@@ -202,7 +202,11 @@ GRANT SELECT ON TABLE
     public.evenements_tasker,
     public.sms_sortants,
     public.avis,
-    public.colis
+    public.colis,
+    -- mouvements_sav (migration 017) : le carnet des saisies Stock du
+    -- SAV et leur etat d'envoi. Quatorzieme table. Ecrite par l'appli
+    -- seule (section 7 ter), jamais par n8n.
+    public.mouvements_sav
 TO crm_web;
 
 
@@ -368,7 +372,20 @@ GRANT UPDATE ON TABLE public.commandes TO crm_web;
 
 
 -- ---------------------------------------------------------------------
--- 8. Sequences : USAGE sur les huit tables ou l'appli insere.
+-- 7 ter. mouvements_sav : INSERT, UPDATE. Pas de DELETE.
+--    Ouvert par la migration 017 (chantier Stock SAV). Chaque mouvement
+--    de stock saisi par Jay est ecrit ici AVANT d'etre envoye a la base
+--    stock_cbdoo par le webhook n8n ; UPDATE ne sert qu'a l'etat d'envoi
+--    (envoye / echec, tentatives, erreur). Une saisie fausse se
+--    CONTRE-PASSE — une nouvelle ligne — parce qu'elle est peut-etre deja
+--    dans le stock : un DELETE ici ne l'en retirerait pas et cacherait
+--    l'ecart. La regle « aucun DELETE » ne recoit donc aucune exception.
+-- ---------------------------------------------------------------------
+GRANT INSERT, UPDATE ON TABLE public.mouvements_sav TO crm_web;
+
+
+-- ---------------------------------------------------------------------
+-- 8. Sequences : USAGE sur les neuf tables ou l'appli insere.
 --    Sans USAGE, un INSERT sur une colonne id en DEFAULT nextval(...) echoue
 --    avec « permission denied for sequence », alors meme que l'INSERT sur la
 --    table est accorde. Piege classique, message peu parlant.
@@ -386,7 +403,8 @@ GRANT USAGE ON SEQUENCE
     public.retours_id_seq,
     public.renvois_id_seq,
     public.avis_id_seq,
-    public.lignes_commande_id_seq
+    public.lignes_commande_id_seq,
+    public.mouvements_sav_id_seq
 TO crm_web;
 
 

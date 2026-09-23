@@ -42,7 +42,7 @@ ORDER BY type, objet;
 
 -- ---------------------------------------------------------------------
 -- 2. Matrice lisible — sequences
---    usage attendu sur 4 sequences seulement.
+--    usage attendu sur 9 sequences.
 --    update doit etre false partout : il autoriserait setval(), donc la
 --    reecriture du compteur.
 -- ---------------------------------------------------------------------
@@ -93,7 +93,17 @@ WITH attendu (objet, priv) AS (
     -- db/grants.sql, sections 6 bis et 6 ter. Elles etaient absentes de
     -- cette liste, qui les signalait donc en « EN TROP » a chaque controle.
         ('retours','INSERT'), ('retours','UPDATE'), ('retours','DELETE'),
-        ('renvois','INSERT'), ('renvois','UPDATE'), ('renvois','DELETE')
+        ('renvois','INSERT'), ('renvois','UPDATE'), ('renvois','DELETE'),
+    -- Migration 016 (« Modifier la commande ») : la TROISIEME exception
+    -- DELETE, sur lignes_commande, et UPDATE sur commandes. Elles
+    -- manquaient ici depuis le 21/09/2026 : le verdict les signalait
+    -- « EN TROP ».
+        ('lignes_commande','INSERT'), ('lignes_commande','UPDATE'),
+        ('lignes_commande','DELETE'), ('commandes','UPDATE'),
+    -- Migration 017 (Stock SAV) : le carnet des saisies. INSERT et
+    -- UPDATE (l'etat d'envoi), jamais DELETE — une erreur se contre-passe.
+        ('mouvements_sav','SELECT'), ('mouvements_sav','INSERT'),
+        ('mouvements_sav','UPDATE')
 ),
 reel (objet, priv) AS (
     SELECT c.relname::text, p.priv
@@ -152,7 +162,8 @@ WITH attendu (seq, priv) AS (
     VALUES ('clients_id_seq','USAGE'), ('taches_id_seq','USAGE'),
            ('interactions_id_seq','USAGE'), ('sms_sortants_id_seq','USAGE'),
            ('retours_id_seq','USAGE'), ('renvois_id_seq','USAGE'),
-           ('avis_id_seq','USAGE')
+           ('avis_id_seq','USAGE'), ('lignes_commande_id_seq','USAGE'),
+           ('mouvements_sav_id_seq','USAGE')
 ),
 reel (seq, priv) AS (
     SELECT c.relname::text, p.priv
