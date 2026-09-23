@@ -318,33 +318,32 @@ dit('base en panne apres WooCommerce : 500 explicite',
 dit('et la transaction est annulee', sql.some((s) => /ROLLBACK/.test(s.texte)));
 echecTransaction = false;
 
-// --- 5 bis. Commande EXPORTEE : la garde Stock refuse avant tout -------
-// Chantier Stock SAV (DECISIONS-stock.md, D3). Rien ne part chez
-// WooCommerce, rien ne s'ecrit : Jay est renvoye vers l'onglet Stock.
+// --- 5 bis. Commande EXPORTEE : la modification PASSE, rien ne bloque ----
+// Chantier Stock SAV, decision de Karol du 23/09/2026 (DECISIONS-stock.md,
+// D3) : l'avertissement et la saisie SAV preremplie sont cote panneau ;
+// le serveur ne refuse rien. Une garde 409 avait existe le temps d'une
+// matinee, ce cas garantit qu'elle ne revient pas.
 sql.length = 0;
 dernierEnvoiWebhook = null;
 etatExport = { ok: true, statut: 'completed',
                meta: { _wc_customer_order_csv_export_is_exported: '1' } };
-const exportee = await appeler('/api/commandes/457118/modifier', {
-    varietes: [{ nom: 'WHITE WIDOW V3', grammes: 4 }], retirer_lignes: [],
-});
-dit('commande exportee : 409 qui renvoie vers Stock SAV',
-    exportee.statut === 409 && exportee.corps?.exportee === true
-        && /Stock SAV/.test(exportee.corps?.erreur ?? ''), exportee.corps);
-dit('et rien ne part chez WooCommerce', dernierEnvoiWebhook === null);
-dit('et rien ne s ecrit', !sql.some((s) => /INSERT|UPDATE|DELETE/.test(s.texte)));
-// Etat d'export INCONNU (webhook en panne) : le panneau reste utilisable.
-etatExport = 'panne';
 reponseWebhook = {
     ok: true, total_cts: 500,
     lignes: [{ woo_line_id: '1', produit: 'X - 1 gramme', quantite: 1, prix_unitaire_cts: 500 }],
 };
+const exportee = await appeler('/api/commandes/457118/modifier', {
+    varietes: [{ nom: 'WHITE WIDOW V3', grammes: 4 }], retirer_lignes: [],
+});
+dit('commande exportee : la modification passe (200), pas de blocage serveur',
+    exportee.statut === 200 && exportee.corps?.ok === true, exportee.corps);
+dit('et WooCommerce est bien appele', dernierEnvoiWebhook !== null);
+// Etat d'export INCONNU (webhook en panne) : pareil, la route ne le lit plus.
+etatExport = 'panne';
 const inconnu = await appeler('/api/commandes/457118/modifier', {
     varietes: [{ nom: 'WHITE WIDOW V3', grammes: 4 }], retirer_lignes: [],
 });
-dit('export inconnu : la modification passe quand meme', inconnu.statut === 200, inconnu.corps);
+dit('export inconnu : la modification passe aussi', inconnu.statut === 200, inconnu.corps);
 etatExport = { ok: true, statut: 'processing', meta: {} };
-
 // --- 6. Sans session, rien ne passe ----------------------------------
 const memoire = cookie;
 cookie = '';

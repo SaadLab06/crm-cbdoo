@@ -345,7 +345,7 @@ GRANT INSERT ON TABLE public.sms_sortants TO crm_web;
 
 
 -- ---------------------------------------------------------------------
--- 7 bis. lignes_commande : INSERT, UPDATE, DELETE. commandes : UPDATE seul.
+-- 7 bis. lignes_commande : INSERT, UPDATE, DELETE. commandes : UPDATE de colonnes.
 --    Ouvert par la migration 016 pour « Modifier la commande » (onglet
 --    Commandes). Ces deux tables etaient en lecture seule pour l'appli.
 --
@@ -365,10 +365,17 @@ GRANT INSERT ON TABLE public.sms_sortants TO crm_web;
 --    commandes n'a ni INSERT ni DELETE : une commande nait chez
 --    WooCommerce, et l'effacer orphelinerait ses retours et ses renvois
 --    (ON DELETE SET NULL) sans que personne le voie. UPDATE couvre
---    total_cts et maj_le, qui doivent suivre les lignes.
+--    total_cts et maj_le, qui doivent suivre les lignes — et RIEN
+--    d'autre : la 016 accordait l'UPDATE de toute la table, la 018 le
+--    ramene aux colonnes, comme la 014 le demandait.
 -- ---------------------------------------------------------------------
 GRANT INSERT, UPDATE, DELETE ON TABLE public.lignes_commande TO crm_web;
-GRANT UPDATE ON TABLE public.commandes TO crm_web;
+--    commandes : UPDATE AU NIVEAU COLONNE, pas de table (migration 018,
+--    23/09/2026, en coherence avec la section 6 quater). Le panneau n'ecrit
+--    que total_cts et maj_le ; suivi_ecarte_le est celle de la 014. Tout le
+--    reste — statut, primo, client_id, tracking, pays — reste a n8n, et
+--    c'est PostgreSQL qui le garantit.
+GRANT UPDATE (total_cts, maj_le, suivi_ecarte_le) ON TABLE public.commandes TO crm_web;
 
 
 -- ---------------------------------------------------------------------

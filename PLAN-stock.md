@@ -382,11 +382,12 @@ un banc étendu.
 | Base Stock : schéma, 7 types, trigger de sens et de contre-passation, journal non réinscriptible, vues, fonction `inserer_mouvement(jsonb)` | `db/stock/001-base-stock.sql` |
 | Rôles `stock_app` / `stock_lecture`, sans mot de passe, convergents ; verdict | `db/stock/grants.sql`, `db/stock/verif-stock.sql` |
 | Carnet local des saisies avec état d'envoi (migration 017), droits, verdict | `db/migrations/017-mouvements-sav.sql`, `db/grants.sql`, `db/verif-crm-web.sql` |
+| `UPDATE` de `commandes` ramené aux colonnes `total_cts, maj_le, suivi_ecarte_le` (migration 018, D16) | `db/migrations/018-commandes-update-colonnes.sql` |
 | Module partagé : les six types, libellés, exigences, ticket, cadeau | `mouvements-stock.js` |
-| Serveur : second pool lecture seule, `lireExportCommande()` (meta en configuration), 6 routes Stock, garde 409 sur `POST /api/commandes/:id/modifier` | `server.js` |
+| Serveur : second pool lecture seule, `lireExportCommande()` (meta en configuration), 6 routes Stock ; lignes de commande et lignes catalogue mélangeables ; aucune garde sur le panneau (D3) | `server.js` |
 | Configuration : 3 variables obligatoires, 3 facultatives, documentées | `.env.example`, `outils/verifier-chargement.mjs` |
 | Onglet **Stock SAV** : saisie des six types, tableau Mouvements rapproché du stock, Renvoyer, Annuler (contre-passation) en deux temps | `src/Stock.jsx`, `src/api.js`, `src/Accueil.jsx` |
-| Panneau de Saad : message + bouton vers Stock SAV sur commande exportée, avertissement si inconnu | `src/Commandes.jsx` |
+| Panneau de Saad : avertissement non bloquant sur commande exportée ; après Valider, saisies Stock SAV préremplies (« Cadeau ou ajout » −, « Annulation partielle » +), validées par Jay | `src/Commandes.jsx` |
 | Workflows n8n en fichiers, spec qui fait foi, JSON dérivé, dans la carte de synchronisation | `infra/n8n-stock-mouvement.*`, `infra/n8n-commande-lire.*`, `outils/synchroniser-workflows.mjs` |
 | Procédure de mise en place pas à pas | `infra/stock.md` |
 | Décisions par défaut, D1 à D15 | `DECISIONS-stock.md` |
@@ -441,15 +442,11 @@ seul écart avec « en local ».
 - **Les ventes** (`source = 'export'`) : hors périmètre, schéma prêt, rien ne
   les écrit. **Le stock est faux tant qu'elles n'y sont pas** (D1).
 
-### Un constat hors chantier, à trancher par Karol
+### Le constat de la 016, réglé par la 018
 
-La migration 016 de Saad accorde `GRANT UPDATE ON TABLE commandes` (toutes
-colonnes). La migration 014 avait posé la doctrine inverse — `UPDATE` au
-niveau **colonne** seulement (`suivi_ecarte_le`) — et `db/verif-crm-web.sql`
-le signale depuis le 21/09 : `update_de_table_NE_DOIT_PAS = t`. Je n'ai pas
-touché à ce GRANT (code de Saad). Le geste minimal serait
-`REVOKE UPDATE ON TABLE commandes FROM crm_web; GRANT UPDATE (total_cts, maj_le, suivi_ecarte_le) ON commandes TO crm_web;`
-dans `grants.sql` et une migration 018 — à valider avec Saad.
+La 016 accordait `UPDATE` de table sur `commandes` ; la 018 le ramène aux
+colonnes (D16). `verif-crm-web.sql` rend désormais `update_de_table_NE_DOIT_PAS
+= f`.
 
 ### Ce que Karol doit faire à la main — dans l'ordre
 
@@ -471,7 +468,7 @@ Détail, commandes et « où taper » : **`infra/stock.md`**.
    `infra/n8n-stock-mouvement.workflow.json`, rattacher les credentials,
    vérifier *On Error* et *Response Code*, activer ; **[VPS]** l'essai à
    blanc en `curl` (200 puis 409, puis 400 sur un type inconnu).
-7. **[VPS]** migration 017 puis rejeu de `db/grants.sql` ; **[DBeaver]**
+7. **[VPS]** migrations 017 et 018 puis rejeu de `db/grants.sql` ; **[DBeaver]**
    `db/verif-crm-web.sql` requête 3 sans ligne.
 8. **[VPS]** `/root/.env` : `CRM_STOCK_DATABASE_URL`,
    `CRM_WEBHOOK_STOCK_MOUVEMENT`, `CRM_WEBHOOK_COMMANDE_LIRE` (+ les
@@ -497,6 +494,6 @@ Détail, commandes et « où taper » : **`infra/stock.md`**.
 > `CRM_WEBHOOK_STOCK_MOUVEMENT`, ne lit `stock_cbdoo` que pour l'écran
 > Mouvements. Routes `/api/stock/*`, `GET /api/commandes/:id/export`
 > (`lireExportCommande()`, meta en configuration `CRM_EXPORT_META_CLES`).
-> « Modifier la commande » refuse (409) une commande exportée. Une erreur
-> se contre-passe, ne s'efface pas. **Le stock est faux tant que les ventes
+> « Modifier la commande » avertit sur une commande exportée et propose la
+> saisie Stock préremplie. Une erreur se contre-passe, ne s'efface pas. **Le stock est faux tant que les ventes
 > (`source = 'export'`) n'y sont pas.** Procédure : `infra/stock.md`.

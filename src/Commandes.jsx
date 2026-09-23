@@ -18,8 +18,11 @@ import { ancrage, memoriserDepart, useRetourEnPlace } from './navigation.js';
 // MEME code que le serveur, sur le modele de sms-segments.js : l'apercu
 // montre exactement ce qui sera construit, il ne peut pas en diverger.
 import {
-    classerLignes, composerGrammage, redigerNote,
+    classerLignes, composerGrammage, decouperProduit, redigerNote,
 } from '../composition-commande.js';
+// La variete de stock d'un cadeau, pour preremplir la saisie SAV apres une
+// modification sur commande exportee (chantier Stock SAV).
+import { sansMarqueCadeau } from '../mouvements-stock.js';
 
 // Plafond d'ajout, cahier des charges du 21/09/2026. Le serveur l'applique
 // aussi, et c'est LUI qui fait foi : celui-ci evite un aller-retour, il ne
@@ -116,6 +119,7 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
                                             surBasculer={() =>
                                                 setOuvert(ouvert === o.id ? null : o.id)}
                                             surEnregistre={() => { setOuvert(null); charger(); }}
+                                            surRecharger={charger}
                                             surErreurDonnees={surErreurDonnees}
                                         />
                                     ))}
@@ -131,7 +135,7 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
 }
 
 function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalogue, ouvert,
-                         surBasculer, surEnregistre, surErreurDonnees }) {
+                         surBasculer, surEnregistre, surRecharger, surErreurDonnees }) {
     // Un statut inconnu s'affiche BRUT en ton neutre. Les statuts du prototype
     // « Retour transporteur » et « En attente relais » viennent du Lot 5, non
     // livre : on n'invente aucune valeur absente de la base.
@@ -210,6 +214,7 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
                             surOuvrirStock={surOuvrirStock}
                             surAnnuler={surBasculer}
                             surEnregistre={surEnregistre}
+                            surRecharger={surRecharger}
                             surErreurDonnees={surErreurDonnees}
                         />
                     </td>
@@ -237,15 +242,22 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
  * visible vaut mieux qu'une perte invisible.
  */
 function PanneauModification({ commande, catalogue, surOuvrirStock, surAnnuler, surEnregistre,
-                               surErreurDonnees }) {
+                               surRecharger, surErreurDonnees }) {
     const lignes = commande.lignes ?? [];
 
-    // GARDE STOCK (chantier Stock SAV, 23/09/2026 — DECISIONS-stock.md, D3).
-    // Une commande deja EXPORTEE par les preparateurs ne se modifie plus
-    // ici : l'export l'a comptee, un ajout se saisit dans l'onglet Stock
-    // SAV. Le serveur refuse de toute facon (409) ; ce bloc evite a Jay de
-    // remplir un panneau pour rien. `null` = pas encore lu, ou inconnu.
+    // COMMANDE EXPORTEE : AVERTISSEMENT, PAS DE BLOCAGE (Karol, 23/09/2026 —
+    // DECISIONS-stock.md, D3). Le colis est peut-etre deja prepare, et
+    // l'export a deja compte la commande : ce que Jay ajoute ici doit AUSSI
+    // etre saisi dans Stock SAV en « Cadeau ou ajout » (-), ce qu'il retire
+    // en « Annulation partielle » (+). Sinon le stock sera faux. Apres la
+    // validation, le panneau reste ouvert et propose ces saisies
+    // PREREMPLIES ; c'est Jay qui les valide, dans l'onglet Stock.
+    // `null` = pas encore lu, ou inconnu. Non exportee : rien de tout ca.
     const [exportation, setExportation] = useState(null);
+    // Ce qu'il reste a saisir dans Stock SAV apres une modification sur
+    // commande exportee : { ajouts: [...], retraits: [...] } en lignes
+    // { variete, grammage, quantite }, ou null.
+    const [suite, setSuite] = useState(null);
     useEffect(() => {
         let vivant = true;
         lireExportCommande(commande.id)
@@ -374,9 +386,23 @@ function PanneauModification({ commande, catalogue, surOuvrirStock, surAnnuler, 
                 .map((l) => l.ligne_id)
                 .filter((id) => Number.isInteger(id));
 
+            // Ce qui part / revient, en lignes de stock, pour la suite SAV
+            // (commande exportee seulement). Calcule AVANT la modification :
+            // apres, la commande ne porte plus les lignes retirees.
+            const suiteSav = exportation?.exportee === true
+                ? preparerSuiteSav(groupes, grammesDe, ajouts, horsPoids, retires, entreeDe)
+                : null;
+
             await modifierCommande(commande.id,
                 { varietes, retirer_lignes: retirerLignes });
-            surEnregistre();
+            if (suiteSav && (suiteSav.ajouts.length > 0 || suiteSav.retraits.length > 0)) {
+                // Le panneau reste ouvert, la liste se recharge derriere :
+                // Jay doit encore faire la saisie Stock.
+                setSuite(suiteSav);
+                surRecharger?.();
+            } else {
+                surEnregistre();
+            }
         } catch (err) {
             if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
             setErreur(err.message
@@ -394,30 +420,68 @@ function PanneauModification({ commande, catalogue, surOuvrirStock, surAnnuler, 
             .slice(0, 30);
     };
 
+    // Modification faite sur une commande exportee : le panneau ne montre
+    // plus que la suite a donner dans Stock SAV. Le formulaire a fait son
+    // travail, le laisser affiche inviterait a re-valider la meme chose.
+    if (suite !== null) {
+        return (
+            <div style={styles.panneau}>
+                <div style={styles.panneauTitre}>Commande modifiée</div>
+                <div style={styles.exportee}>
+                    <strong>Modification enregistrée.</strong> La commande était déjà
+                    exportée : pour que le stock reste juste, faites maintenant la saisie
+                    Stock SAV correspondante — c’est vous qui la validez.
+                    <div style={styles.boutonsSuite}>
+                        {suite.ajouts.length > 0 && (
+                            <button type="button" style={styles.boutonStock}
+                                onClick={() => surOuvrirStock?.({
+                                    type: 'cadeau_ajout',
+                                    numero_commande: commande.numero_affiche ?? commande.id,
+                                    lignes_catalogue: suite.ajouts,
+                                })}>
+                                Saisir « Cadeau ou ajout » (− {totalGrammes(suite.ajouts)} g)
+                            </button>
+                        )}
+                        {suite.retraits.length > 0 && (
+                            <button type="button" style={styles.boutonStock}
+                                onClick={() => surOuvrirStock?.({
+                                    type: 'annulation_export',
+                                    numero_commande: commande.numero_affiche ?? commande.id,
+                                    lignes_catalogue: suite.retraits,
+                                })}>
+                                Saisir « Annulation partielle » (+ {totalGrammes(suite.retraits)} g)
+                            </button>
+                        )}
+                        <button type="button" style={styles.boutonFermerSuite} onClick={surEnregistre}>
+                            Fermer sans saisir
+                        </button>
+                    </div>
+                </div>
+                        </div>
+        );
+    }
+
     return (
         <form onSubmit={valider} style={styles.panneau}>
             <div style={styles.panneauTitre}>Je suis en train de modifier la commande</div>
 
-            {exportation?.exportee === true && (
+            {suite === null && exportation?.exportee === true && (
                 <div style={styles.exportee}>
-                    <strong>Cette commande est déjà exportée</strong> : elle ne se modifie
-                    plus ici. Un cadeau ou un ajout se saisit dans l’onglet Stock SAV.
-                    <div>
-                        <button type="button" style={styles.boutonStock}
-                            onClick={() => surOuvrirStock?.({
-                                type: 'cadeau_ajout',
-                                numero_commande: commande.numero_affiche ?? commande.id,
-                            })}>
-                            Saisir dans Stock SAV, « Cadeau ou ajout »
-                        </button>
-                    </div>
+                    <strong>Commande déjà exportée</strong> — le colis est peut-être déjà
+                    préparé. Vous pouvez modifier, mais le stock ne le saura pas tout seul :
+                    si vous <strong>ajoutez</strong> un produit, faites aussi la saisie Stock
+                    SAV « Cadeau ou ajout » (−) ; si vous <strong>retirez</strong> un produit
+                    qui ne partira pas, faites aussi « Annulation partielle » (+). Sinon le
+                    stock sera faux. Les deux vous seront proposées, préremplies, après
+                    Valider.
                 </div>
             )}
-            {exportation && exportation.exportee === null && (
+            {suite === null && exportation && exportation.exportee === null && (
                 <div style={styles.exportInconnu}>
                     L’état d’export de la commande n’a pas pu être vérifié
-                    ({exportation.detail}). Si elle est déjà exportée, l’ajout doit
-                    passer par l’onglet Stock SAV.
+                    ({exportation.detail}). Si elle est déjà exportée, un ajout se saisit
+                    aussi en Stock SAV « Cadeau ou ajout », un retrait en « Annulation
+                    partielle ».
                 </div>
             )}
 
@@ -645,6 +709,59 @@ function PanneauModification({ commande, catalogue, surOuvrirStock, surAnnuler, 
     );
 }
 
+/**
+ * Ce que la modification fait PARTIR ou REVENIR, en lignes de stock
+ * { variete, grammage, quantite }, pour preremplir la saisie SAV apres une
+ * modification sur commande exportee. Les grammes ajoutes ou retires d'une
+ * variete sont decoupes en paliers reels (composerGrammage), un palier par
+ * ligne ; une ligne sans grammage retiree (cadeau, box) part telle quelle,
+ * la variete sans le paquet-cadeau. Une variete introuvable au catalogue
+ * n'est pas devinee : elle est laissee de cote, Jay la saisira a la main.
+ */
+function preparerSuiteSav(groupes, grammesDe, ajouts, horsPoids, retires, entreeDe) {
+    const suite = { ajouts: [], retraits: [] };
+    const paliers = (nom, grammes) => {
+        const e = entreeDe(nom);
+        const compo = e ? composerGrammage(e.poids, grammes) : null;
+        if (compo) return compo.paliers.map((p) => ({ variete: nom, grammage: p, quantite: 1 }));
+        // Variete absente du catalogue (produit retire de la vente) : une
+        // seule ligne, les grammes tels quels, marquee hors catalogue — le
+        // serveur l'accepte sans identifiant boutique.
+        return [{ variete: nom, grammage: grammes, quantite: 1, hors_catalogue: true }];
+    };
+    // Les varietes deja dans la commande : moins ou plus qu'avant.
+    const cibles = new Map();
+    for (const gr of groupes) {
+        const g = grammesDe(gr);
+        if (g !== null) cibles.set(gr.nom, { avant: gr.commande, apres: g });
+    }
+    for (const a of ajouts) {
+        const n = parseInt(a.saisie, 10);
+        if (!a.nom || !Number.isInteger(n) || n <= 0) continue;
+        const c = cibles.get(a.nom) ?? { avant: 0, apres: 0 };
+        cibles.set(a.nom, { avant: c.avant, apres: c.apres + n });
+    }
+    for (const [nom, { avant, apres }] of cibles) {
+        if (apres > avant) suite.ajouts.push(...paliers(nom, apres - avant));
+        else if (apres < avant) suite.retraits.push(...paliers(nom, avant - apres));
+    }
+    // Les lignes sans grammage retirees d'un bloc : un cadeau est de la fleur.
+    for (const l of horsPoids) {
+        if (!retires.includes(l.cle)) continue;
+        const d = decouperProduit(l.produit);
+        if (!d) continue;
+        const { nom } = sansMarqueCadeau(d.variete);
+        // Un cadeau n'est jamais au catalogue sous ce nom : hors catalogue,
+        // le serveur retrouvera les identifiants de la vraie variete s'il
+        // peut, sinon la ligne part sans.
+        suite.retraits.push({ variete: nom, grammage: d.grammes, quantite: l.quantite || 1,
+                              hors_catalogue: !entreeDe(nom) });
+    }
+    return suite;
+}
+
+const totalGrammes = (lignes) => lignes.reduce((s, l) => s + l.grammage * l.quantite, 0);
+
 const styles = {
     page: { maxWidth: 1120, margin: '0 auto', padding: '28px 24px 48px' },
     attente: { color: C.soft, padding: 40, textAlign: 'center' },
@@ -680,6 +797,11 @@ const styles = {
         border: '1px solid #E8D3AE', fontSize: 13.5, marginBottom: 12, lineHeight: 1.45,
     },
     exportInconnu: { fontSize: 12.5, color: C.soft, fontStyle: 'italic', marginBottom: 12 },
+    boutonsSuite: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 4 },
+    boutonFermerSuite: {
+        font: `600 13px ${font}`, color: C.soft, background: 'transparent',
+        border: `1px solid ${C.line}`, borderRadius: 8, padding: '7px 13px', cursor: 'pointer', marginTop: 8,
+    },
     boutonStock: {
         font: `600 13px ${font}`, color: '#FFFFFF', background: C.forest,
         border: 'none', borderRadius: 8, padding: '7px 13px', cursor: 'pointer', marginTop: 8,

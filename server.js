@@ -3761,23 +3761,12 @@ app.post('/api/commandes/:id/modifier', exigerSession,
             return res.status(404).json({ erreur: 'commande introuvable' });
         }
 
-        // GARDE STOCK (chantier Stock SAV, 23/09/2026). Une commande deja
-        // EXPORTEE par les preparateurs ne se modifie plus ici : ce qu'on
-        // y ajouterait serait compte deux fois le jour ou les ventes
-        // entreront dans le stock (l'export l'a deja comptee), et le
-        // panneau n'enverrait aucune ligne SAV. Apres l'export, un ajout
-        // se saisit dans l'onglet Stock SAV, « Cadeau ou ajout ». Etat
-        // INCONNU (webhook de lecture en panne) : on laisse faire — c'est
-        // le cas courant d'une commande fraiche, et bloquer Jay sur une
-        // panne annexe serait pire. DECISIONS-stock.md, D3.
-        const exportation = await lireExportCommande(commandeId);
-        if (exportation.exportee === true) {
-            return res.status(409).json({
-                erreur: 'Cette commande est déjà exportée : elle ne se modifie plus ici. '
-                    + 'Saisissez l’ajout dans l’onglet Stock SAV, « Cadeau ou ajout ».',
-                exportee: true,
-            });
-        }
+        // COMMANDE EXPORTEE : PAS DE BLOCAGE, un avertissement a l'ecran
+        // (decision de Karol du 23/09/2026, DECISIONS-stock.md D3). Le
+        // panneau lit GET /api/commandes/:id/export a l'ouverture et dit a
+        // Jay quelle saisie Stock SAV doit accompagner sa modification :
+        // « Cadeau ou ajout » (-) pour un ajout, « Annulation partielle »
+        // (+) pour un retrait. C'est Jay qui la valide, dans l'onglet Stock.
 
         const { rows: lignes } = await pool.query(
             `SELECT id, woo_line_id, produit, quantite, prix_unitaire_cts
@@ -4415,13 +4404,21 @@ app.post('/api/stock/mouvements', exigerSession, express.json({ limit: '32kb' })
         }
 
         // --- Les lignes, dans la forme qui part -----------------------
+        // DEUX FORMES, MELANGEABLES : { ligne_id } designe une ligne de la
+        // commande (annulation, renvoi, retour : c'est ce colis-la) ;
+        // { variete, grammage, quantite } designe un produit du catalogue.
+        // La seconde sert aux types « depuis le catalogue » (echantillon,
+        // cadeau, echange), ET aux autres pour un produit qui n'est PLUS
+        // dans la commande — retire via « Modifier la commande » apres
+        // l'export, donc a annuler partiellement (Karol, 23/09/2026).
         const aEcrire = [];
-        if (type.produits === 'commande') {
-            const parId = new Map(commande.lignes.map((l) => [l.ligne_id, l]));
-            const vues = new Set();
-            for (const l of lignes) {
-                const id = l?.ligne_id;
-                if (!Number.isInteger(id) || !parId.has(id)) {
+        const parId = new Map((commande?.lignes ?? []).map((l) => [l.ligne_id, l]));
+        const vues = new Set();
+        let catalogue = null;
+        for (const l of lignes) {
+            if (l?.ligne_id !== undefined) {
+                const id = l.ligne_id;
+                if (!commande || !Number.isInteger(id) || !parId.has(id)) {
                     return res.status(400).json({ erreur: 'ligne absente de cette commande' });
                 }
                 if (vues.has(id)) return res.status(400).json({ erreur: 'ligne cochée deux fois' });
@@ -4437,16 +4434,34 @@ app.post('/api/stock/mouvements', exigerSession, express.json({ limit: '32kb' })
                     variete: src.variete, produit: src.produit, ...ids,
                     grammage: src.grammage, quantite: src.quantite, grammes: src.grammes,
                 });
-            }
-        } else {
-            const catalogue = await lireCatalogue();
-            for (const l of lignes) {
+            } else {
+                if (catalogue === null) catalogue = await lireCatalogue();
                 const nom = typeof l?.variete === 'string' ? l.variete.trim() : '';
                 const grammage = l?.grammage;
                 const quantite = l?.quantite ?? 1;
                 if (nom.length === 0) return res.status(400).json({ erreur: 'variété manquante' });
                 const entree = catalogue.get(normaliserNom(nom));
-                if (!entree) return res.status(400).json({ erreur: `variété inconnue : ${nom}` });
+                if (!entree) {
+                    // HORS CATALOGUE, accepte dans UN cas : la ligne vient du
+                    // panneau « Modifier la commande » (produit retire d'une
+                    // commande exportee, grammage lu dans le nom du produit,
+                    // comme pour une ligne de commande). Un produit retire de
+                    // la vente ou un cadeau simple n'est pas au catalogue, et
+                    // il faut pourtant pouvoir l'annuler. Sans identifiants
+                    // boutique, comme identifiantsBoutique() quand il seche.
+                    if (l?.hors_catalogue !== true) {
+                        return res.status(400).json({ erreur: `variété inconnue : ${nom}` });
+                    }
+                    const grammes = grammesLigne(grammage, quantite);
+                    if (grammes === null) {
+                        return res.status(400).json({ erreur: `quantité ou grammage invalide pour ${nom}` });
+                    }
+                    aEcrire.push({
+                        variete: nom, produit: nommerProduit(nom, grammage),
+                        product_id: null, variation_id: null, grammage, quantite, grammes,
+                    });
+                    continue;
+                }
                 if (!entree.poids.has(grammage)) {
                     return res.status(400).json({
                         erreur: `${grammage} g n'existe pas pour ${entree.nom}, cette variété existe `

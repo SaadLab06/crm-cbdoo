@@ -99,7 +99,11 @@ WITH attendu (objet, priv) AS (
     -- manquaient ici depuis le 21/09/2026 : le verdict les signalait
     -- « EN TROP ».
         ('lignes_commande','INSERT'), ('lignes_commande','UPDATE'),
-        ('lignes_commande','DELETE'), ('commandes','UPDATE'),
+        ('lignes_commande','DELETE'),
+    -- commandes : PAS de ('commandes','UPDATE') ici. Depuis la migration
+    -- 018, l'UPDATE est au niveau colonne (total_cts, maj_le,
+    -- suivi_ecarte_le) et has_table_privilege doit rendre false — c'est
+    -- la requete 3 bis qui le verifie colonne par colonne.
     -- Migration 017 (Stock SAV) : le carnet des saisies. INSERT et
     -- UPDATE (l'etat d'envoi), jamais DELETE — une erreur se contre-passe.
         ('mouvements_sav','SELECT'), ('mouvements_sav','INSERT'),
@@ -145,6 +149,11 @@ ORDER BY ecart, objet, privilege;
 SELECT
     has_column_privilege('crm_web','public.commandes','suivi_ecarte_le','UPDATE')
         AS ecrit_suivi_ecarte_le,
+    -- Migration 018 : les deux colonnes que « Modifier la commande » ecrit.
+    has_column_privilege('crm_web','public.commandes','total_cts','UPDATE')
+        AS ecrit_total_cts,
+    has_column_privilege('crm_web','public.commandes','maj_le','UPDATE')
+        AS ecrit_maj_le,
     has_column_privilege('crm_web','public.commandes','statut','UPDATE')
         AS ecrit_statut_NE_DOIT_PAS,
     has_column_privilege('crm_web','public.commandes','primo','UPDATE')

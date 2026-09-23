@@ -81,6 +81,9 @@ async function semer() {
         ['428258', 'WHITE WIDOW V3 - 1 gramme', 2, 347],
         ['428261', 'BOX SIGNATURE - 5 grammes', 1, 1890],
         ['428262', 'GRINDER METAL', 1, 990],
+        // Le cadeau avec le texte de promo, tel que la boutique le nomme
+        // (Store API, releve du 23/09/2026).
+        ['428263', '🎁 – SMALL BUD OG (2 grammes achetés = 1 gramme offert ; 15 g max) - 10 grammes', 1, 0],
     ];
     const ids = {};
     for (const [woo, produit, qte, prix] of lignes) {
@@ -102,6 +105,8 @@ const CATALOGUE = [
     produit(197722, 'LA CRÈME', [[10, 197726], [20, 197727]]),
     produit(60941, 'GORILLA GLUE', [[4, 60943], [10, 60944]]),
     produit(156101, '🎁 - GORILLA GLUE', [[10, 156104]]),
+    produit(60950, 'SMALL BUD OG', [[1, 60951], [4, 60952], [10, 60953]]),
+    produit(445562, '🎁 – SMALL BUD OG (2 grammes achetés = 1 gramme offert ; 15 g max)', [[10, 445570]]),
 ];
 
 // Le faux reseau : la boutique est simulee, et les webhooks « https » du
@@ -211,6 +216,9 @@ dit('le cadeau est de la fleur, sans le paquet-cadeau',
     lc.find((l) => l.produit.startsWith('🎁'))?.variete === 'GORILLA GLUE'
         && lc.find((l) => l.produit.startsWith('🎁'))?.cadeau === true);
 dit('2 x 1 g font 2 grammes', lc.find((l) => l.produit.startsWith('WHITE'))?.grammes === 2);
+const promo = lc.find((l) => l.produit.includes('SMALL BUD OG'));
+dit('le cadeau avec texte de promo est compte en SMALL BUD OG, 10 g',
+    promo?.variete === 'SMALL BUD OG' && promo?.grammage === 10 && promo?.cadeau === true, promo);
 dit('le grinder n a pas de grammage', lc.find((l) => l.produit === 'GRINDER METAL')?.grammage === null);
 dit('sans meta d export : etat inconnu', lecture.corps?.export?.exportee === null, lecture.corps?.export);
 dit('commande inconnue : 404', (await api('GET', '/api/stock/commande?numero=999999')).statut === 404);
@@ -319,6 +327,47 @@ const apres = (await adminCrm.query(`SELECT count(*)::int AS n FROM mouvements_s
 dit('  ... les refus n avaient rien ecrit', apres === avant + 1);
 dit('l etat d export se lit aussi pour le panneau',
     (await api('GET', `/api/commandes/${COMMANDE}/export`)).corps?.exportee === true);
+// 2.9 Annulation partielle d'un produit qui n'est PLUS dans la commande
+// (retire via « Modifier la commande » apres l'export) : une ligne
+// catalogue, avec ou sans lignes de la commande. Karol, 23/09/2026.
+r = await api('POST', '/api/stock/mouvements', {
+    type: 'annulation_export', numero_commande: '457118',
+    lignes: [{ variete: 'WHITE WIDOW V3', grammage: 4, quantite: 1 }],
+});
+m = r.corps?.mouvements?.[0];
+s = m && await enStock(m.uuid);
+dit('annulation d un produit hors commande (catalogue) : +4 g', r.statut === 200 && s?.sens === 1 && s?.grammes === 4, r.corps?.erreur);
+r = await api('POST', '/api/stock/mouvements', {
+    type: 'annulation_export', numero_commande: '457118',
+    lignes: [{ ligne_id: LIGNES['LA CRÈME - 20 grammes'] }, { variete: 'SMALL BUD OG', grammage: 10, quantite: 1 }],
+});
+dit('annulation mixte (ligne de commande + catalogue) : deux lignes envoyees',
+    r.statut === 200 && r.corps?.mouvements?.length === 2
+        && r.corps.mouvements.every((x) => x.envoi_statut === 'envoye'), r.corps?.erreur);
+r = await api('POST', '/api/stock/mouvements', {
+    type: 'renvoi_colis_perdu', numero_commande: '457118',
+    lignes: [{ ligne_id: LIGNES['🎁 – SMALL BUD OG (2 grammes achetés = 1 gramme offert ; 15 g max) - 10 grammes'] }],
+});
+m = r.corps?.mouvements?.[0];
+s = m && await enStock(m.uuid);
+dit('le cadeau promo part en SMALL BUD OG avec les identifiants du vrai produit',
+    s?.variete === 'SMALL BUD OG' && s?.grammes === 10 && s?.product_id === 60950 && s?.variation_id === 60953, s && { v: s.variete, p: s.product_id });
+
+// 2.10 Un produit retire de la commande et ABSENT du catalogue (retire de la
+// vente) : accepte seulement avec hors_catalogue, sans identifiant boutique.
+r = await api('POST', '/api/stock/mouvements', {
+    type: 'annulation_export', numero_commande: '457118',
+    lignes: [{ variete: 'VARIETE RETIREE DE LA VENTE', grammage: 5, quantite: 1 }],
+});
+dit('hors catalogue sans le drapeau : refuse', r.statut === 400 && /inconnue/.test(r.corps?.erreur ?? ''));
+r = await api('POST', '/api/stock/mouvements', {
+    type: 'annulation_export', numero_commande: '457118',
+    lignes: [{ variete: 'VARIETE RETIREE DE LA VENTE', grammage: 5, quantite: 1, hors_catalogue: true }],
+});
+m = r.corps?.mouvements?.[0];
+s = m && await enStock(m.uuid);
+dit('hors catalogue avec le drapeau (prerempli depuis le panneau) : +5 g, sans identifiants',
+    r.statut === 200 && s?.sens === 1 && s?.grammes === 5 && s?.product_id === null, r.corps?.erreur);
 
 // =====================================================================
 // 3. Ce que la base Stock refuse d elle-meme (par le webhook, code des specs)

@@ -135,14 +135,30 @@ export function referenceTicket(id) {
 const MARQUE_CADEAU = '\u{1F381}';
 
 /**
- * Retire le paquet-cadeau et le tiret qui le suit : « 🎁 – GORILLA GLUE »
- * devient « GORILLA GLUE ». Dix grammes offerts sont dix grammes de fleur
- * de la meme variete (DECISIONS-stock.md, D10). Rend { nom, cadeau }.
+ * La VARIETE DE STOCK d'un nom de cadeau : sans le paquet-cadeau, et sans
+ * le texte de la promotion. Rend { nom, cadeau }.
+ *
+ *   « 🎁 – GORILLA GLUE »                                       -> GORILLA GLUE
+ *   « 🎁 – SMALL BUD OG (2 grammes achetés = 1 gramme offert ;
+ *      15 g max) »                                              -> SMALL BUD OG
+ *   « 🎁 – SMALL BUD EXTRA – (2 grammes achetés = 1 gramme offert) »
+ *                                                               -> SMALL BUD EXTRA
+ *
+ * Dix grammes offerts sont dix grammes de fleur de la meme variete
+ * (DECISIONS-stock.md, D10). Le texte de promo est un habillage du site,
+ * pas une variete : sans ce nettoyage, le stock compterait « SMALL BUD OG »
+ * et « SMALL BUD OG (2 grammes achetés...) » comme deux varietes.
+ * Releve du 23/09/2026 sur la Store API : cinq cadeaux portent cette
+ * parenthese, toujours EN FIN de nom.
  */
 export function sansMarqueCadeau(nom) {
     const brut = String(nom ?? '').trim();
     if (!brut.startsWith(MARQUE_CADEAU)) return { nom: brut, cadeau: false };
-    const nettoye = brut.slice(MARQUE_CADEAU.length).replace(/^[\s‐-―−-]+/, '').trim();
+    const nettoye = brut.slice(MARQUE_CADEAU.length)
+        .replace(/\s*\([^()]*\)\s*$/, '')          // la promo entre parentheses, a la fin
+        .replace(/^[\s\u2010-\u2015\u2212-]+/, '')   // le tiret apres le paquet-cadeau
+        .replace(/[\s\u2010-\u2015\u2212-]+$/, '')   // un tiret orphelin avant la promo
+        .trim();
     return { nom: nettoye, cadeau: true };
 }
 

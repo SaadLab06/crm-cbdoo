@@ -289,7 +289,29 @@ function FormulaireSaisie({ prerempli, catalogue, surSaisi, surErreurDonnees }) 
     const [commandeErreur, setCommandeErreur] = useState(null);
     const [commandeEnCours, setCommandeEnCours] = useState(false);
     const [cochees, setCochees] = useState(new Set());
-    const [lignesCatalogue, setLignesCatalogue] = useState([LIGNE_CATALOGUE_VIDE()]);
+    // Preremplissage depuis « Modifier la commande » (commande exportee) :
+    // les lignes de stock que la modification fait partir ou revenir. Dans
+    // ce cas, AUCUNE ligne de la commande n'est cochee d'office : ce qui
+    // reste dans la commande part bien, seul ce qui a bouge se saisit.
+    const prerempliLignes = Array.isArray(prerempli?.lignes_catalogue)
+        && prerempli.lignes_catalogue.length > 0
+        ? prerempli.lignes_catalogue.map((l) => ({
+            variete: l.variete, recherche: l.variete,
+            grammage: String(l.grammage), quantite: String(l.quantite ?? 1),
+            // Grammage lu dans le nom du produit retire : accepte meme si
+            // la variete n'est pas au catalogue (le serveur le sait par ce
+            // drapeau, et n'exige alors pas d'identifiant boutique).
+            hors_catalogue: l.hors_catalogue === true,
+        }))
+        : null;
+    const [lignesCatalogue, setLignesCatalogue] = useState(prerempliLignes ?? [LIGNE_CATALOGUE_VIDE()]);
+    // Pour les types « depuis la commande », le bloc catalogue sert aux
+    // produits qui ne sont PLUS dans la commande (retires via le panneau).
+    const [horsCommandeOuvert, setHorsCommandeOuvert] = useState(prerempliLignes !== null);
+    // ... et seulement pour LA commande preremplie : si Jay en tape une
+    // autre, le comportement normal reprend.
+    const numeroPrerempli = String(prerempli?.numero_commande ?? '').trim();
+    const cocherDOffice = prerempliLignes === null || numero.trim() !== numeroPrerempli;
     const [commentaire, setCommentaire] = useState('');
     const [enCours, setEnCours] = useState(false);
     const [erreur, setErreur] = useState(null);
@@ -313,8 +335,11 @@ function FormulaireSaisie({ prerempli, catalogue, surSaisi, surErreurDonnees }) 
                 if (!vivant) return;
                 setCommande(d);
                 // Tout ce qui est de la fleur est coche d'office : c'est ce
-                // colis-la. Jay DECOCHE ce qui n'est pas concerne.
-                setCochees(new Set(d.commande.lignes.filter((l) => l.grammage !== null).map((l) => l.ligne_id)));
+                // colis-la. Jay DECOCHE ce qui n'est pas concerne. Sauf en
+                // preremplissage depuis le panneau : ce qui reste part bien.
+                setCochees(cocherDOffice
+                    ? new Set(d.commande.lignes.filter((l) => l.grammage !== null).map((l) => l.ligne_id))
+                    : new Set());
             } catch (err) {
                 if (!vivant) return;
                 if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
@@ -324,7 +349,7 @@ function FormulaireSaisie({ prerempli, catalogue, surSaisi, surErreurDonnees }) 
             }
         }, 250);
         return () => { vivant = false; clearTimeout(minuteur); };
-    }, [numeroSaisi, surErreurDonnees]);
+    }, [numeroSaisi, surErreurDonnees, cocherDOffice]);
 
     const entreeDe = (nom) => (catalogue ?? []).find((p) => p.variete === nom) ?? null;
     const resultatsCatalogue = (q) => {
@@ -352,29 +377,38 @@ function FormulaireSaisie({ prerempli, catalogue, surSaisi, surErreurDonnees }) 
             if (e?.exportee === false) return 'Cette commande n’est pas exportée : avant l’export, rien à saisir.';
             if (e?.exportee !== true) return `Impossible de vérifier l’export de la commande (${e?.detail ?? 'inconnu'}). Réessayez dans un instant.`;
         }
+        const utiliseCatalogue = def.produits === 'catalogue' || horsCommandeOuvert;
+        if (utiliseCatalogue && catalogue !== null && catalogue.length === 0
+            && lignesCatalogueRemplies.length > 0) {
+            return 'Le catalogue des produits n’a pas pu être lu.';
+        }
+        for (const l of lignesCatalogueRemplies) {
+            const g = parseInt(l.grammage, 10);
+            const q = parseInt(l.quantite, 10);
+            if (!Number.isInteger(g) || g <= 0) return `Choisissez un grammage pour ${l.variete}.`;
+            if (!Number.isInteger(q) || q <= 0) return `Indiquez une quantité pour ${l.variete}.`;
+        }
         if (def.produits === 'commande') {
-            if (lignesFleur.length === 0) return 'Cette commande ne contient pas de fleur.';
-            if (cochees.size === 0) return 'Cochez au moins un produit.';
-        } else {
-            if (catalogue !== null && catalogue.length === 0) return 'Le catalogue des produits n’a pas pu être lu.';
-            if (lignesCatalogueRemplies.length === 0) return 'Ajoutez au moins un produit.';
-            for (const l of lignesCatalogueRemplies) {
-                const g = parseInt(l.grammage, 10);
-                const q = parseInt(l.quantite, 10);
-                if (!Number.isInteger(g) || g <= 0) return `Choisissez un grammage pour ${l.variete}.`;
-                if (!Number.isInteger(q) || q <= 0) return `Indiquez une quantité pour ${l.variete}.`;
+            if (cochees.size === 0 && lignesCatalogueRemplies.length === 0) {
+                return lignesFleur.length === 0 && !horsCommandeOuvert
+                    ? 'Cette commande ne contient pas de fleur.'
+                    : 'Cochez au moins un produit.';
             }
+        } else if (lignesCatalogueRemplies.length === 0) {
+            return 'Ajoutez au moins un produit.';
         }
         return null;
     }
     const blocage = raisonBlocage();
 
-    const totalGrammes = def?.produits === 'commande'
+    const grammesCoches = def?.produits === 'commande'
         ? lignesFleur.filter((l) => cochees.has(l.ligne_id)).reduce((s, l) => s + (l.grammes ?? 0), 0)
-        : lignesCatalogueRemplies.reduce((s, l) => {
-            const g = parseInt(l.grammage, 10); const q = parseInt(l.quantite, 10);
-            return s + (Number.isInteger(g) && Number.isInteger(q) && g > 0 && q > 0 ? g * q : 0);
-        }, 0);
+        : 0;
+    const grammesCatalogue = lignesCatalogueRemplies.reduce((s, l) => {
+        const g = parseInt(l.grammage, 10); const q = parseInt(l.quantite, 10);
+        return s + (Number.isInteger(g) && Number.isInteger(q) && g > 0 && q > 0 ? g * q : 0);
+    }, 0);
+    const totalGrammes = grammesCoches + grammesCatalogue;
 
     async function valider(ev) {
         ev.preventDefault();
@@ -383,11 +417,18 @@ function FormulaireSaisie({ prerempli, catalogue, surSaisi, surErreurDonnees }) 
         setErreur(null);
         setResultat(null);
         try {
-            const lignes = def.produits === 'commande'
-                ? lignesFleur.filter((l) => cochees.has(l.ligne_id)).map((l) => ({ ligne_id: l.ligne_id }))
-                : lignesCatalogueRemplies.map((l) => ({
+            // Les deux formes se cumulent : les lignes cochees de la
+            // commande, et les produits du catalogue (le serveur accepte
+            // les deux, pour tous les types).
+            const lignes = [
+                ...(def.produits === 'commande'
+                    ? lignesFleur.filter((l) => cochees.has(l.ligne_id)).map((l) => ({ ligne_id: l.ligne_id }))
+                    : []),
+                ...lignesCatalogueRemplies.map((l) => ({
                     variete: l.variete, grammage: parseInt(l.grammage, 10), quantite: parseInt(l.quantite, 10),
-                }));
+                    ...(l.hors_catalogue ? { hors_catalogue: true } : {}),
+                })),
+            ];
             const d = await saisirMouvementsStock({
                 type: def.code,
                 numero_commande: numeroSaisi.length > 0 ? numeroSaisi : undefined,
@@ -401,6 +442,7 @@ function FormulaireSaisie({ prerempli, catalogue, surSaisi, surErreurDonnees }) 
             setCommande(null);
             setCochees(new Set());
             setLignesCatalogue([LIGNE_CATALOGUE_VIDE()]);
+            setHorsCommandeOuvert(false);
             setCommentaire('');
             await surSaisi();
         } catch (err) {
@@ -512,10 +554,19 @@ function FormulaireSaisie({ prerempli, catalogue, surSaisi, surErreurDonnees }) 
                     </div>
                 )}
 
-                {def && def.produits === 'catalogue' && (
+                {def && def.produits === 'commande' && commande && !horsCommandeOuvert && (
+                    <button type="button" style={{ ...styles.boutonSecondaire, marginTop: 8 }}
+                        onClick={() => setHorsCommandeOuvert(true)}>
+                        + Un produit qui n’est plus dans la commande (retiré via « Modifier la commande »)
+                    </button>
+                )}
+
+                {def && (def.produits === 'catalogue' || (horsCommandeOuvert && commande)) && (
                     <div style={styles.blocProduits}>
                         <div style={styles.etiquette}>
-                            {def.code === 'echange_envoi' ? 'Produit envoyé en remplacement' : 'Produit'}
+                            {def.produits === 'commande'
+                                ? 'Produits qui ne sont plus dans la commande'
+                                : def.code === 'echange_envoi' ? 'Produit envoyé en remplacement' : 'Produit'}
                             {catalogue === null && <span style={styles.indice}> — chargement du catalogue…</span>}
                         </div>
                         {lignesCatalogue.map((l, i) => {
@@ -550,12 +601,13 @@ function FormulaireSaisie({ prerempli, catalogue, surSaisi, surErreurDonnees }) 
                                     </div>
                                     <select
                                         value={l.grammage}
-                                        disabled={!e}
+                                        disabled={!e && !l.hors_catalogue}
                                         onChange={(ev) => changerLigne(i, 'grammage', ev.target.value)}
                                         style={styles.champ}
                                     >
                                         <option value="">grammage</option>
-                                        {(e?.poids ?? []).map((g) => <option key={g} value={g}>{g} g</option>)}
+                                        {(e?.poids ?? (l.hors_catalogue && l.grammage ? [Number(l.grammage)] : []))
+                                            .map((g) => <option key={g} value={g}>{g} g</option>)}
                                     </select>
                                     <input
                                         type="number" min="1" step="1"

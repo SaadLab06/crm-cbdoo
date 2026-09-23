@@ -14,7 +14,7 @@ Ce que ça pose :
 - deux rôles, `stock_app` (n8n écrit) et `stock_lecture` (l'appli lit) ;
 - deux workflows n8n, `crm-stock-mouvement` et `crm-commande-lire` ;
 - cinq variables d'environnement du CRM (deux facultatives) ;
-- la migration 017 sur `crm_cbdoo`.
+- les migrations 017 et 018 sur `crm_cbdoo`.
 
 Aucune de ces étapes ne touche aux blocs `traefik` et `n8n` du compose, ni ne
 redémarre n8n. Le CRM, lui, est redéployé à la fin (étape 7), comme pour
@@ -184,13 +184,15 @@ uuid, et `"annule_uuid":"00000000-0000-4000-8000-000000000001"`.
 
 ---
 
-## 6. La migration 017 et les variables — [VPS]
+## 6. Les migrations 017 et 018 et les variables — [VPS]
 
-La migration, puis le rejeu des droits, comme pour toute migration :
+Les migrations, puis le rejeu des droits, comme pour toute migration :
 
 ```
 docker exec -i crm-postgres psql -U postgres -d crm_cbdoo -v ON_ERROR_STOP=1 \
     < /root/crm-cbdoo/db/migrations/017-mouvements-sav.sql
+docker exec -i crm-postgres psql -U postgres -d crm_cbdoo -v ON_ERROR_STOP=1 \
+    < /root/crm-cbdoo/db/migrations/018-commandes-update-colonnes.sql
 docker exec -i crm-postgres psql -U postgres -d crm_cbdoo -v ON_ERROR_STOP=1 \
     < /root/crm-cbdoo/db/grants.sql
 ```
@@ -221,14 +223,34 @@ dire qu'une ligne manque dans l'un des deux fichiers.
 
 ## 7. Le déploiement — [VPS]
 
-La procédure habituelle, `infra/build-et-deploiement.md` : `npm run verifier`
-sur le Mac avant le push, puis pull et build sur le VPS. Ce chantier n'a
-rien de particulier côté image : `mouvements-stock.js` est dans les deux
-`COPY` du Dockerfile, `verifier-dockerfile.mjs` le contrôle.
+La procédure habituelle, `infra/build-et-deploiement.md` § 3, avec **une
+différence de dépôt** : sur le VPS, `/root/crm-cbdoo` a deux distants,
+`origin` (`karol2508/crm-cbdoo`, l'ancien, plus à jour) et `saad`
+(`SaadLab06/crm-cbdoo`, la référence). **Le déploiement tire depuis `saad`.**
 
-Après le démarrage, dans le journal : `[base] connexion etablie :
-crm_web@crm_cbdoo` comme d'habitude. Le pool stock ne se connecte qu'à la
-première ouverture de l'onglet : un mot de passe faux se verra à ce
+```
+git -C /root/crm-cbdoo fetch saad
+git -C /root/crm-cbdoo checkout main
+git -C /root/crm-cbdoo merge --ff-only saad/main
+```
+
+`--ff-only` : si ça refuse, c'est que `main` du VPS a divergé de `saad/main`,
+et il faut regarder avant de forcer quoi que ce soit (`git -C /root/crm-cbdoo
+log --oneline -5 main saad/main`). Puis, depuis `/root` :
+
+```
+docker compose build crm
+docker compose up -d crm
+docker compose logs crm --tail=40
+```
+
+Construire puis démarrer, jamais `up --build`, jamais `up -d` sans nom de
+service. Ce chantier n'a rien de particulier côté image : `mouvements-stock.js`
+est dans les deux `COPY` du Dockerfile, `verifier-dockerfile.mjs` le contrôle.
+
+Dans le journal : `[base] connexion etablie : crm_web@crm_cbdoo` comme
+d'habitude, et **aucun message `[config]`**. Le pool stock ne se connecte
+qu'à la première ouverture de l'onglet : un mot de passe faux se verra à ce
 moment-là, par le bandeau « La base Stock ne répond pas ».
 
 ---
@@ -245,8 +267,10 @@ est faite pour ça) :
 3. **Annuler** sur l'une d'elles, confirmer → une ligne Contre-passation
    `+`, l'origine barrée.
 4. Onglet **Commandes**, « Modifier la commande » sur 457118 : si elle est
-   exportée, le panneau le dit et renvoie vers Stock SAV. Sinon, il
-   fonctionne comme avant.
+   exportée, le panneau avertit, laisse modifier, puis propose la saisie
+   Stock SAV préremplie (« Cadeau ou ajout » pour un ajout, « Annulation
+   partielle » pour un retrait) — à valider dans l'onglet Stock. Sinon, il
+   fonctionne comme avant, sans rien dire.
 5. **[DBeaver]** sur `stock_cbdoo` : `SELECT * FROM vue_mouvements ORDER BY
    id` montre les mêmes lignes, sens compris. `vue_stock` additionne — et
    ce total est faux tant que les ventes n'y sont pas (DECISIONS, D1).
@@ -268,4 +292,5 @@ réactiver, Renvoyer → Reçu. Une seule ligne dans le stock.
 - **Le CRM Stock de Lukasz** lira `stock_cbdoo` avec ses propres rôles, à
   créer dans `db/stock/grants.sql` le moment venu.
 - **La meta d'export** : tant que l'étape 3 n'est pas faite, une annulation
-  est refusée (état inconnu) et le panneau de Saad avertit sans bloquer.
+  est refusée (état inconnu) et le panneau de Saad ne sait pas dire si la
+  commande est exportée (il l'écrit).

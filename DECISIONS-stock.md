@@ -23,15 +23,18 @@ le stock » : un écran de contrôle, pas une logique métier. L'appli reçoit u
 rôle `stock_lecture` avec `SELECT` seul. Aucune route d'écriture n'existe vers
 `stock_cbdoo` depuis l'appli, tout passe par le webhook n8n.
 
-## D3. Le panneau de Saad est bloqué sur une commande exportée
+## D3. Le panneau de Saad AVERTIT sur une commande exportée, il ne bloque pas
 
-**Défaut du brief, appliqué.** Garde serveur (409) et garde d'affichage, avec
-un message qui renvoie vers la saisie Stock « Cadeau ou ajout ». Le reste du
-panneau n'est pas touché. Quand l'état d'export est **inconnu** (webhook de
-lecture injoignable, meta introuvable), le panneau reste utilisable avec un
-avertissement : un webhook en panne ne doit pas empêcher Jay de modifier une
-commande fraîche, qui est le cas courant, et le double comptage n'a pas
-d'effet tant que les ventes ne sont pas dans le stock (D1).
+**Décision de Karol, 23/09/2026** (remplace le défaut « bloquer » du brief,
+appliqué une matinée puis retiré). Sur une commande exportée, le panneau
+« Modifier la commande » affiche un avertissement — colis peut-être déjà
+préparé ; un **ajout** doit être accompagné d'une saisie Stock SAV « Cadeau
+ou ajout » (−), un **retrait** d'une « Annulation partielle » (+), sinon le
+stock sera faux — et laisse Jay modifier. Après Valider, le panneau propose
+ces saisies **préremplies** (variété, palier, quantité, déduits de ce qui a
+bougé) ; c'est Jay qui les valide dans l'onglet Stock SAV. Sur une commande
+non exportée : aucun avertissement, aucune saisie. État d'export inconnu :
+une ligne d'avertissement, rien de plus. Aucune garde côté serveur.
 
 ## D4. La contre-passation est implémentée : type technique `contre_passation` + `annule_uuid`
 
@@ -64,9 +67,11 @@ d'annulation propose donc les lignes de la commande **une par une, cochées**,
 et Jay décoche ce qui est bien parti. Une annulation totale est le cas où il ne
 décoche rien.
 
-**Ceci ne change le sens d'aucun mouvement** (le produit non envoyé revient au
-stock, comme dans l'annulation), mais c'est une lecture du brief, pas une
-règle écrite par le boss : à confirmer.
+**Validé par Karol le 23/09/2026** : « produit non envoyé » = annulation
+partielle d'une commande exportée, sens **+** (le produit est remis en stock).
+Depuis le même jour, le formulaire d'annulation accepte aussi un produit qui
+n'est **plus** dans la commande (retiré via le panneau de Saad après l'export),
+choisi au catalogue ou prérempli depuis le panneau.
 
 ## D7. Pas de ticket SAV aujourd'hui : le CRM génère `SAV-<n°>` pour un échantillon sans commande
 
@@ -105,6 +110,14 @@ Sur une annulation, un renvoi ou un retour, une ligne « 🎁 - GORILLA GLUE - 1
 grammes » est proposée comme les autres, avec la variété **débarrassée du
 paquet-cadeau** (`GORILLA GLUE`) : dix grammes de fleur sont partis ou revenus,
 peu importe qu'ils aient été facturés zéro. Cochée par défaut, décochable.
+
+**Le texte de promotion est retiré aussi** (relevé Store API du 23/09/2026) :
+« 🎁 – SMALL BUD OG (2 grammes achetés = 1 gramme offert ; 15 g max) - 10
+grammes » est compté en **SMALL BUD OG, 10 g**, avec les identifiants boutique
+du vrai produit SMALL BUD OG. Sans ce nettoyage, le stock aurait deux variétés
+pour une seule fleur. Cinq cadeaux portent cette parenthèse sur la boutique,
+toujours en fin de nom ; les autres noms à plusieurs nombres (gummies
+« 60MG – POT DE 6 ») sont des produits simples sans grammage, jamais comptés.
 À confirmer par Karol : si le stock cadeau est tenu à part chez Lukasz, il
 faudra garder le préfixe.
 
@@ -122,8 +135,8 @@ boutique** — aucun accès WooCommerce d'ici. Requête de vérification dans
 
 Conséquence pour l'annulation : le serveur **refuse** une annulation dont
 l'export n'est pas confirmé (`false` ou inconnu). Un refus garde la saisie à
-l'écran ; Jay réessaie quand le webhook répond. Pour le panneau de Saad, c'est
-l'inverse (D3) : l'inconnu laisse passer.
+l'écran ; Jay réessaie quand le webhook répond. Le panneau de Saad, lui, ne
+lit l'état que pour avertir (D3).
 
 ## D12. Un doublon d'uuid est un succès pour le SAV
 
@@ -151,3 +164,23 @@ Le brief suggérait `infra/n8n/`. Le dépôt range déjà chaque workflow en
 `infra/n8n-<nom>.md` + `infra/n8n-<nom>.workflow.json`, avec
 `outils/synchroniser-workflows.mjs` qui vérifie que le JSON dérive de la spec.
 Les nouveaux suivent cette convention pour être vérifiés par le même outil.
+
+## D16. Migration 018 : `UPDATE` sur `commandes` ramené aux colonnes
+
+Demande de Karol du 23/09/2026. La migration 016 accordait `UPDATE` de toute
+la table `commandes` ; la 014 avait posé la doctrine inverse (colonne par
+colonne, pour que n8n reste seul écrivain de `statut`, `primo`, `client_id`,
+`tracking`, `pays`). La 018 fait `REVOKE UPDATE ON TABLE commandes` puis
+`GRANT UPDATE (total_cts, maj_le, suivi_ecarte_le)` — les deux colonnes que
+le panneau écrit, plus celle de la 014. `grants.sql` et `verif-crm-web.sql`
+suivent. Vérifié : l'UPDATE du panneau passe en `crm_web`, un UPDATE de
+`statut` est refusé, le banc de Saad passe.
+
+## D17. Un produit hors catalogue s'annule seulement s'il vient du panneau
+
+Un produit retiré d'une commande exportée via le panneau peut ne plus être
+au catalogue (retiré de la vente, cadeau simple). La ligne préremplie porte
+alors `hors_catalogue: true` et le grammage lu dans le nom du produit ; le
+serveur l'accepte sans identifiant boutique, comme il le fait pour une ligne
+de commande. Tapée à la main sans ce drapeau, une variété inconnue reste
+refusée : le catalogue protège de la faute de frappe, pas du produit disparu.
