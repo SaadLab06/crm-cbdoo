@@ -1,0 +1,573 @@
+{
+  "name": "CRM CBDOO - Bienvenue - Verification primo et archivage",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "pb01-0001",
+      "name": "Lancement manuel",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "7,22,37,52 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "pb01-0002",
+      "name": "Toutes les 15 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "disabled": true,
+      "notes": "DESACTIVE A L'IMPORT. A activer a la derniere etape de la mise en service. Force mode = ecriture, portee = recentes. Decale de 7 min par rapport au rattrapage des statuts pour ne pas tourner en meme temps."
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================================\n// PARAMETRES DU PASSAGE — les quatre lignes a editer avant un lancement\n// manuel. Le declencheur planifie les IGNORE : il force mode = 'ecriture'\n// et portee = 'recentes', sans ids ni limite.\n// ======================================================================\nconst MODE   = 'blanc';       // 'blanc'    : lit, compare, N'ECRIT RIEN\n                              // 'ecriture' : corrige primo, archive les taches, journalise\nconst PORTEE = 'recentes';    // 'recentes'       : commandes non verifiees de moins de 30 jours\n                              // 'taches_ouvertes' : les commandes qui portent une tache de\n                              //                     bienvenue ouverte (nettoyage)\nconst IDS    = '';            // '' = selon la portee ; sinon des ids Woo SEPARES PAR DES\n                              // ESPACES, ex. '453474 453341'\nconst LIMITE = 0;             // 0 = tout ; sinon les n premieres (les plus anciennes d'abord)\n// ======================================================================\n\nconst declencheur = $prevNode.name;\nlet mode = MODE;\nlet portee = PORTEE;\nlet ids = String(IDS).trim().replace(/\\s+/g, ' ');\nlet limite = Number(LIMITE) || 0;\nif (declencheur.startsWith('Toutes les')) { mode = 'ecriture'; portee = 'recentes'; ids = ''; limite = 0; }\n\nif (!['blanc', 'ecriture'].includes(mode)) throw new Error(`MODE invalide : ${mode}`);\nif (!['recentes', 'taches_ouvertes'].includes(portee)) throw new Error(`PORTEE invalide : ${portee}`);\nif (ids !== '' && !/^\\d+( \\d+)*$/.test(ids)) throw new Error(`IDS invalide : des ids numeriques separes par des espaces`);\nif (!Number.isInteger(limite) || limite < 0) throw new Error(`LIMITE invalide : ${LIMITE}`);\n\nconst maintenant = new Date();\nconst passage_id = maintenant.toISOString().replace(/[-:]/g, '').replace(/\\.\\d+Z$/, 'Z')\n    + '-' + (ids ? 'ids' : portee) + '-' + mode;\nreturn [{ json: { passage_id, mode, portee, ids, limite, declencheur, lance_le: maintenant.toISOString() } }];"
+      },
+      "id": "pb01-0003",
+      "name": "Parametres",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT count(*)::int AS sms_n, max(id)::int AS sms_max FROM sms_sortants;",
+        "options": {}
+      },
+      "id": "pb01-0004",
+      "name": "SMS avant",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        520,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "MARQUEUR-A-REMPLIR",
+          "name": "MARQUEUR-A-REMPLIR : credential Postgres CRM (role crm_app), le meme que les workflows colis"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- $1 portee ('recentes' | 'taches_ouvertes'), $2 ids (separes par des\n-- espaces, ou ''), $3 limite (0 = tout)\nWITH statuts (s) AS (\n    -- Ce qui vaut « commande » pour l'anteriorite (decision de Karol,\n    -- 24/09/2026) : paye, ou virement en attente, ou rembourse (un\n    -- rembourse a paye : client connu). Exclus : failed, cancelled,\n    -- pending, on-hold (panier non paye) et tout statut inconnu.\n    VALUES ('processing'), ('completed'), ('lpc_transit'), ('lpc_delivered'),\n           ('lpc_anomaly'), ('wait-transfert'), ('refunded')\n),\ntel_internes AS (SELECT valeur FROM exclusions_bienvenue WHERE type = 'telephone'),\ndom_internes AS (SELECT lower(valeur) AS valeur FROM exclusions_bienvenue WHERE type = 'domaine_email'),\ncibles AS (\n    SELECT o.id\n      FROM commandes o\n     WHERE ($2::text <> '' AND o.id = ANY (string_to_array($2::text, ' ')))\n        OR ($2::text = '' AND $1::text = 'recentes'\n            AND o.primo_verifie_le IS NULL\n            AND o.date_commande > now() - interval '30 days')\n        OR ($2::text = '' AND $1::text = 'taches_ouvertes'\n            AND EXISTS (SELECT 1 FROM taches t\n                         WHERE t.type = 'appeler_nouveau' AND t.statut = 'a_faire'\n                           AND t.commande_id = o.id))\n)\nSELECT o.id, o.numero_affiche, o.date_commande, o.statut, o.primo, o.client_id,\n       c.email, c.telephone, c.woo_customer_id,\n       -- Commande interne : telephone ou domaine d'e-mail dans\n       -- exclusions_bienvenue.\n       (c.telephone IS NOT NULL AND c.telephone IN (SELECT valeur FROM tel_internes)) AS interne_telephone,\n       (lower(split_part(coalesce(c.email, ''), '@', 2)) IN (SELECT valeur FROM dom_internes)) AS interne_email,\n       -- Une commande ANTERIEURE dans le CRM, sur la meme fiche, sur une\n       -- fiche qui partage le telephone (hors numeros internes : une fiche\n       -- interne ne fait jamais pont entre deux clients), ou sur une fiche\n       -- qui porte le meme compte WooCommerce.\n       EXISTS (\n           SELECT 1 FROM commandes p\n            WHERE p.id <> o.id\n              AND p.date_commande < o.date_commande\n              AND p.statut IN (SELECT s FROM statuts)\n              AND (p.client_id = o.client_id\n                   OR (c.telephone IS NOT NULL\n                       AND c.telephone NOT IN (SELECT valeur FROM tel_internes)\n                       AND p.client_id IN (SELECT id FROM clients WHERE telephone = c.telephone))\n                   OR (c.woo_customer_id IS NOT NULL AND c.woo_customer_id > 0\n                       AND p.client_id IN (SELECT id FROM clients WHERE woo_customer_id = c.woo_customer_id)))\n       ) AS anterieure_crm,\n       EXISTS (SELECT 1 FROM taches t\n                WHERE t.type = 'appeler_nouveau' AND t.statut = 'a_faire'\n                  AND t.commande_id = o.id) AS tache_ouverte\n  FROM commandes o\n  JOIN cibles ON cibles.id = o.id\n  JOIN clients c ON c.id = o.client_id\n ORDER BY o.date_commande, o.id\n LIMIT NULLIF($3::int, 0);",
+        "options": {
+          "queryReplacement": "={{ [ $('Parametres').first().json.portee, $('Parametres').first().json.ids, $('Parametres').first().json.limite ] }}"
+        }
+      },
+      "id": "pb01-0005",
+      "name": "Commandes a verifier",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        780,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "MARQUEUR-A-REMPLIR",
+          "name": "MARQUEUR-A-REMPLIR : credential Postgres CRM (role crm_app), le meme que les workflows colis"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================================\n// LES REQUETES WOOCOMMERCE, une par cle et par commande a verifier.\n// Sortie : un item par requete { commande_id, cle, url } — le noeud HTTP\n// les execute une a une (1 par seconde) et rend UN item par requete\n// (reponse complete, non eclatee), dans le meme ordre.\n//\n// Trois cles, la ou le Lot 1 n'en avait qu'une (l'e-mail) :\n//   client     GET /orders?customer=<id Woo>   (comptes seulement)\n//   email      GET /orders?search=<e-mail>     (comme le Lot 1)\n//   telephone  GET /orders?search=<numero>, deux formes : le numero\n//              national sans le 0 (« 612345678 », qui retrouve par\n//              sous-chaine « 0612345678 » et « +33612345678 ») et la\n//              forme nationale espacee (« 06 12 34 56 78 »). Woo n'a pas\n//              de filtre telephone, seulement une recherche texte sur\n//              l'index d'adresse : c'est du meilleur effort, et c'est le\n//              noeud « Lire Woo » qui tranche en comparant les numeros\n//              NORMALISES des reponses.\n// Les commandes internes et celles qui ont deja une anterieure dans le\n// CRM ne coutent aucun appel : leur verdict est deja connu.\n// ======================================================================\nconst { parsePhoneNumberFromString } = require('libphonenumber-js/max');\nconst SITE = 'https://cbdoo.fr';   // MARQUEUR-A-CONFIRMER : le site, comme dans crm-commande-lire\nconst CHAMPS = 'id,status,date_created_gmt,billing';\n\nconst commandes = $input.all().map((i) => i.json).filter((j) => j && j.id !== undefined && j.id !== null);\nconst sortie = [];\nfor (const c of commandes) {\n    if (c.interne_telephone || c.interne_email || c.anterieure_crm) continue;\n    const id = encodeURIComponent(String(c.id));\n    if (Number(c.woo_customer_id) > 0) {\n        sortie.push({ json: { commande_id: String(c.id), cle: 'client',\n            url: `${SITE}/wp-json/wc/v3/orders?customer=${Number(c.woo_customer_id)}&exclude=${id}&status=any&per_page=50&_fields=${CHAMPS}` } });\n    }\n    if (c.email) {\n        sortie.push({ json: { commande_id: String(c.id), cle: 'email',\n            url: `${SITE}/wp-json/wc/v3/orders?search=${encodeURIComponent(String(c.email).trim().toLowerCase())}&status=any&per_page=50&_fields=${CHAMPS}` } });\n    }\n    if (c.telephone) {\n        let formes = [];\n        try {\n            const n = parsePhoneNumberFromString(String(c.telephone));\n            if (n) formes = [String(n.nationalNumber), n.formatNational()];\n        } catch (e) { formes = []; }\n        for (const f of [...new Set(formes.filter((f) => f && f.length >= 6))]) {\n            sortie.push({ json: { commande_id: String(c.id), cle: 'telephone',\n                url: `${SITE}/wp-json/wc/v3/orders?search=${encodeURIComponent(f)}&status=any&per_page=50&_fields=${CHAMPS}` } });\n        }\n    }\n}\n// Rien a demander a Woo : un item factice, le noeud HTTP n'appelle rien\n// d'utile (include=0) et la chaine continue jusqu'au bilan.\nif (sortie.length === 0) sortie.push({ json: { commande_id: null, cle: 'vide', url: `${SITE}/wp-json/wc/v3/orders?include=0&_fields=id` } });\nreturn sortie;"
+      },
+      "id": "pb01-0006",
+      "name": "Requetes Woo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1000
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "pb01-0007",
+      "name": "Woo",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1300,
+        100
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "MARQUEUR-A-REMPLIR",
+          "name": "MARQUEUR-A-REMPLIR : credential WooCommerce Basic Auth, le meme que « Lire la commande » de crm-commande-lire"
+        }
+      },
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "notes": "Reponse COMPLETE (statusCode + body) et jamais d'erreur levee : une reponse non-200 laisse la commande sans verdict, elle repasse au prochain passage. Un item par requete, dans l'ordre : c'est ce que « Lire Woo » suppose."
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================================\n// LE VERDICT, une ligne par commande verifiee.\n// Entree : les reponses Woo (un item par requete, reponse complete :\n// { statusCode, body }), dans l'ordre des requetes. Les verdicts CRM\n// (interne_*, anterieure_crm) viennent du noeud « Commandes a verifier ».\n// ======================================================================\nconst { parsePhoneNumberFromString } = require('libphonenumber-js/max');\nconst STATUTS_COMMANDE = new Set(['processing', 'completed', 'lpc_transit', 'lpc_delivered',\n                                  'lpc_anomaly', 'wait-transfert', 'refunded']);\n\n// UN « NOUVEAU CLIENT » DECOUVERT TROP TARD NE RECOIT PAS DE BIENVENUE.\n// Le Lot 1 a pu dire primo = false a tort (une commande anterieure\n// failed / pending / on-hold comptait). La verification peut le\n// remettre a true — mais seulement si la commande a moins de 14 jours\n// (JOURS_ARCHIVAGE_TACHES.appeler_nouveau, config-metier.js) : au-dela,\n// le filet J+7 creerait un appel de bienvenue pour une commande\n// ancienne, ce qui est exactement ce qu'on ne veut pas. Le verdict est\n// alors 'confirme_tardif' : client bien nouveau, primo laisse a false.\nconst SEUIL_BIENVENUE_MS = 14 * 24 * 3600 * 1000;\n\nconst commandes = $('Commandes a verifier').all().map((i) => i.json)\n    .filter((j) => j && j.id !== undefined && j.id !== null);\nconst requetes = $('Requetes Woo').all().map((i) => i.json);\nconst reponses = $input.all();\n\nfunction e164(brut, pays) {\n    if (!brut) return null;\n    try {\n        const n = parsePhoneNumberFromString(String(brut).trim(), pays ? String(pays).toUpperCase() : undefined);\n        return n && n.isValid() ? n.number : null;\n    } catch (e) { return null; }\n}\nfunction corps(item) {\n    const j = item && item.json;\n    if (!j) return { ok: false, liste: [] };\n    if (j.statusCode !== undefined && Number(j.statusCode) !== 200) return { ok: false, liste: [] };\n    const b = j.body !== undefined ? j.body : j;\n    if (Array.isArray(b)) return { ok: true, liste: b };\n    if (b && b.id !== undefined) return { ok: true, liste: [b] };\n    return { ok: Array.isArray(b) || b === null || (b && Object.keys(b).length === 0), liste: [] };\n}\n\n// Les resultats Woo par commande et par cle.\nconst parCommande = new Map();\nfor (const [i, r] of requetes.entries()) {\n    if (!r || !r.commande_id) continue;\n    const rep = corps(reponses[i]);\n    if (!parCommande.has(r.commande_id)) parCommande.set(r.commande_id, { erreur: false, client: [], email: [], telephone: [] });\n    const p = parCommande.get(r.commande_id);\n    if (!rep.ok) { p.erreur = true; continue; }\n    p[r.cle].push(...rep.liste);\n}\n\nconst sortie = [];\nfor (const c of commandes) {\n    const id = String(c.id);\n    const dateCommande = new Date(c.date_commande).getTime();\n    const email = String(c.email ?? '').trim().toLowerCase();\n    const tel = c.telephone ?? null;\n    // Une commande Woo compte si : autre id, statut qui vaut commande,\n    // et ANTERIEURE a la notre.\n    const compte = (o) => o && String(o.id) !== id\n        && STATUTS_COMMANDE.has(String(o.status))\n        && !Number.isNaN(dateCommande)\n        && new Date(String(o.date_created_gmt ?? '').replace(/Z?$/, 'Z')).getTime() < dateCommande;\n\n    let motif = null;\n    let erreur = false;\n    if (c.interne_telephone) motif = 'interne_telephone';\n    else if (c.interne_email) motif = 'interne_email';\n    else if (c.anterieure_crm) motif = 'anterieure_crm';\n    else {\n        const p = parCommande.get(id) ?? { erreur: false, client: [], email: [], telephone: [] };\n        erreur = p.erreur;\n        const parClient = p.client.filter(compte);\n        const parEmail = p.email.filter((o) => compte(o)\n            && String(o.billing?.email ?? '').trim().toLowerCase() === email && email !== '');\n        const parTel = p.telephone.filter((o) => compte(o)\n            && tel !== null && e164(o.billing?.phone, o.billing?.country) === tel);\n        if (parClient.length) motif = 'anterieure_woo_client';\n        else if (parEmail.length) motif = 'anterieure_woo_email';\n        else if (parTel.length) motif = 'anterieure_woo_telephone';\n        else if (!erreur) {\n            const recente = !Number.isNaN(dateCommande) && dateCommande > Date.now() - SEUIL_BIENVENUE_MS;\n            motif = (c.primo || recente) ? 'confirme' : 'confirme_tardif';\n        }\n    }\n    sortie.push({ json: {\n        commande_id: id,\n        numero_affiche: c.numero_affiche ?? null,\n        client_id: c.client_id ?? null,\n        primo_avant: Boolean(c.primo),\n        tache_ouverte: Boolean(c.tache_ouverte),\n        // Reponse Woo en erreur et rien de decisif ailleurs : pas de\n        // verdict, la commande reste non verifiee et repasse au prochain\n        // passage.\n        verdict: motif,\n        primo: motif === 'confirme',\n        erreur_woo: motif === null,\n    } });\n}\nreturn sortie.length ? sortie : [{ json: { commande_id: null, verdict: null, vide: true } }];"
+      },
+      "id": "pb01-0008",
+      "name": "Lire Woo",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "pb01-cond-1",
+              "leftValue": "={{ $('Parametres').first().json.mode === 'ecriture' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "pb01-0009",
+      "name": "Ecriture ?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1820,
+        100
+      ],
+      "notes": "Vrai = mode ecriture : Ecrire (un item par verdict) puis archivage « a recommande ». Faux = a blanc : seulement le comptage des candidats."
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- $1 commande_id, $2 primo (boolean), $3 motif\nWITH maj AS (\n    UPDATE commandes\n       SET primo            = $2::boolean,\n           primo_verifie_le = now(),\n           primo_motif      = $3::text\n     WHERE id = $1::text\n       -- Pas de verdict (reponse Woo en erreur) : rien n'est ecrit, la\n       -- commande repasse au prochain passage.\n       AND $3::text IS NOT NULL\n     RETURNING id, numero_affiche, primo\n),\n-- Plus primo : la tache de bienvenue ouverte sur CETTE commande n'a plus\n-- lieu d'etre. Archivee, jamais supprimee (Jay la retrouve dans\n-- Historique > Taches archivees, avec « Remettre dans la file »).\narch AS (\n    UPDATE taches t\n       SET statut = 'archivee'\n      FROM maj\n     WHERE t.commande_id = maj.id\n       AND t.type = 'appeler_nouveau'\n       AND t.statut = 'a_faire'\n       AND NOT maj.primo\n     RETURNING t.id AS tache_id\n),\njour AS (\n    INSERT INTO journal_actions (utilisateur, commande_id, commande_numero, action, motif, detail)\n    SELECT 'n8n', maj.id, maj.numero_affiche, 'archivage_auto', $3::text,\n           'Appel de bienvenue archivé : '\n           || CASE $3::text\n                WHEN 'interne_email'            THEN 'commande interne (e-mail)'\n                WHEN 'interne_telephone'        THEN 'commande interne (téléphone)'\n                WHEN 'anterieure_crm'           THEN 'client déjà connu (CRM)'\n                WHEN 'anterieure_woo_client'    THEN 'client déjà connu (compte WooCommerce)'\n                WHEN 'anterieure_woo_email'     THEN 'client déjà connu (e-mail WooCommerce)'\n                WHEN 'anterieure_woo_telephone' THEN 'client déjà connu (téléphone WooCommerce)'\n                WHEN 'confirme_tardif'          THEN 'nouveau client, mais commande de plus de 14 jours'\n                ELSE $3::text END\n           || ' — tâche ' || arch.tache_id\n      FROM arch, maj\n    RETURNING id\n)\nSELECT $1::text AS commande_id, $2::boolean AS primo, $3::text AS motif,\n       EXISTS (SELECT 1 FROM maj)        AS ecrit,\n       (SELECT tache_id FROM arch)       AS tache_archivee,\n       (SELECT id FROM jour)             AS journal_id;",
+        "options": {
+          "queryReplacement": "={{ [ $json.commande_id, $json.primo, $json.verdict ] }}"
+        }
+      },
+      "id": "pb01-0010",
+      "name": "Ecrire",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        2080,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "MARQUEUR-A-REMPLIR",
+          "name": "MARQUEUR-A-REMPLIR : credential Postgres CRM (role crm_app), le meme que les workflows colis"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Ramene N items a UN : le noeud suivant (une requete sans parametre)\n// doit tourner une seule fois, pas une fois par item recu.\nreturn [{ json: { n: $input.all().length } }];"
+      },
+      "id": "pb01-0016",
+      "name": "Une fois (ecriture)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2340,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH statuts (s) AS (\n    VALUES ('processing'), ('completed'), ('lpc_transit'), ('lpc_delivered'),\n           ('lpc_anomaly'), ('wait-transfert'), ('refunded')\n),\ntel_internes AS (SELECT valeur FROM exclusions_bienvenue WHERE type = 'telephone'),\n-- Une tache de bienvenue OUVERTE dont le client a passe une commande\n-- POSTERIEURE a celle de la tache : il a recommande avant d'etre appele,\n-- on ne l'appelle plus. Meme fiche, ou fiche qui partage le telephone\n-- (hors numeros internes).\ncand AS (\n    SELECT t.id AS tache_id, t.commande_id, t.client_id, cmd.numero_affiche,\n           n.id AS nouvelle_id, n.numero_affiche AS nouvelle_numero, n.date_commande AS nouvelle_le\n      FROM taches t\n      JOIN commandes cmd ON cmd.id = t.commande_id\n      JOIN clients c ON c.id = t.client_id\n      CROSS JOIN LATERAL (\n          SELECT n.id, n.numero_affiche, n.date_commande\n            FROM commandes n\n           WHERE n.id <> cmd.id\n             AND n.date_commande > cmd.date_commande\n             AND n.statut IN (SELECT s FROM statuts)\n             AND (n.client_id = t.client_id\n                  OR (c.telephone IS NOT NULL\n                      AND c.telephone NOT IN (SELECT valeur FROM tel_internes)\n                      AND n.client_id IN (SELECT id FROM clients WHERE telephone = c.telephone)))\n           ORDER BY n.date_commande\n           LIMIT 1\n      ) n\n     WHERE t.type = 'appeler_nouveau'\n       AND t.statut = 'a_faire'\n),\narch AS (\n    UPDATE taches t\n       SET statut = 'archivee'\n      FROM cand\n     WHERE t.id = cand.tache_id\n       AND t.statut = 'a_faire'\n     RETURNING t.id\n),\njour AS (\n    INSERT INTO journal_actions (utilisateur, commande_id, commande_numero, action, motif, detail)\n    SELECT 'n8n', cand.commande_id, cand.numero_affiche, 'archivage_auto', 'a_recommande',\n           'Appel de bienvenue archivé : a recommandé (commande '\n           || coalesce(cand.nouvelle_numero, cand.nouvelle_id) || ' du '\n           || to_char(cand.nouvelle_le AT TIME ZONE 'Europe/Paris', 'DD/MM')\n           || ') — tâche ' || cand.tache_id\n      FROM cand\n      JOIN arch ON arch.id = cand.tache_id\n    RETURNING id\n)\nSELECT cand.tache_id, cand.commande_id, cand.numero_affiche, cand.client_id,\n       cand.nouvelle_id, cand.nouvelle_numero, cand.nouvelle_le,\n       EXISTS (SELECT 1 FROM arch WHERE arch.id = cand.tache_id) AS archivee\n  FROM cand\n ORDER BY cand.nouvelle_le;",
+        "options": {}
+      },
+      "id": "pb01-0011",
+      "name": "A recommande - archiver",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        2600,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "MARQUEUR-A-REMPLIR",
+          "name": "MARQUEUR-A-REMPLIR : credential Postgres CRM (role crm_app), le meme que les workflows colis"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Ramene N items a UN : le noeud suivant (une requete sans parametre)\n// doit tourner une seule fois, pas une fois par item recu.\nreturn [{ json: { n: $input.all().length } }];"
+      },
+      "id": "pb01-0017",
+      "name": "Une fois (blanc)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2080,
+        220
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH statuts (s) AS (\n    VALUES ('processing'), ('completed'), ('lpc_transit'), ('lpc_delivered'),\n           ('lpc_anomaly'), ('wait-transfert'), ('refunded')\n),\ntel_internes AS (SELECT valeur FROM exclusions_bienvenue WHERE type = 'telephone'),\n-- Une tache de bienvenue OUVERTE dont le client a passe une commande\n-- POSTERIEURE a celle de la tache : il a recommande avant d'etre appele,\n-- on ne l'appelle plus. Meme fiche, ou fiche qui partage le telephone\n-- (hors numeros internes).\ncand AS (\n    SELECT t.id AS tache_id, t.commande_id, t.client_id, cmd.numero_affiche,\n           n.id AS nouvelle_id, n.numero_affiche AS nouvelle_numero, n.date_commande AS nouvelle_le\n      FROM taches t\n      JOIN commandes cmd ON cmd.id = t.commande_id\n      JOIN clients c ON c.id = t.client_id\n      CROSS JOIN LATERAL (\n          SELECT n.id, n.numero_affiche, n.date_commande\n            FROM commandes n\n           WHERE n.id <> cmd.id\n             AND n.date_commande > cmd.date_commande\n             AND n.statut IN (SELECT s FROM statuts)\n             AND (n.client_id = t.client_id\n                  OR (c.telephone IS NOT NULL\n                      AND c.telephone NOT IN (SELECT valeur FROM tel_internes)\n                      AND n.client_id IN (SELECT id FROM clients WHERE telephone = c.telephone)))\n           ORDER BY n.date_commande\n           LIMIT 1\n      ) n\n     WHERE t.type = 'appeler_nouveau'\n       AND t.statut = 'a_faire'\n)\nSELECT tache_id, commande_id, numero_affiche, client_id, nouvelle_id, nouvelle_numero, nouvelle_le\n  FROM cand\n ORDER BY nouvelle_le;",
+        "options": {}
+      },
+      "id": "pb01-0012",
+      "name": "A recommande - candidats",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        2340,
+        220
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "MARQUEUR-A-REMPLIR",
+          "name": "MARQUEUR-A-REMPLIR : credential Postgres CRM (role crm_app), le meme que les workflows colis"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Ramene N items a UN : le noeud suivant (une requete sans parametre)\n// doit tourner une seule fois, pas une fois par item recu.\nreturn [{ json: { n: $input.all().length } }];"
+      },
+      "id": "pb01-0018",
+      "name": "Une fois (fin)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2860,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT count(*)::int AS sms_n, max(id)::int AS sms_max FROM sms_sortants;",
+        "options": {}
+      },
+      "id": "pb01-0013",
+      "name": "SMS apres",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        3120,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "MARQUEUR-A-REMPLIR",
+          "name": "MARQUEUR-A-REMPLIR : credential Postgres CRM (role crm_app), le meme que les workflows colis"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const params = $('Parametres').first().json;\nconst verdicts = $('Lire Woo').all().map((i) => i.json).filter((v) => v && v.commande_id);\nlet ecrits = [];\nlet archives = [];\nlet candidats = [];\ntry { ecrits = $('Ecrire').all().map((i) => i.json).filter((e) => e && e.commande_id); } catch (e) { ecrits = []; }\ntry { candidats = $('A recommande - candidats').all().map((i) => i.json).filter((c) => c && c.tache_id); } catch (e) { candidats = []; }\ntry { archives = $('A recommande - archiver').all().map((i) => i.json).filter((c) => c && c.tache_id); } catch (e) { archives = []; }\nconst smsAvant = $('SMS avant').first().json;\nconst smsApres = $input.first().json;\n\nconst parVerdict = {};\nfor (const v of verdicts) {\n    const k = v.verdict ?? 'sans_verdict (erreur Woo)';\n    if (!parVerdict[k]) parVerdict[k] = { n: 0, exemples: [], changent: 0, taches_ouvertes: 0 };\n    parVerdict[k].n++;\n    if (parVerdict[k].exemples.length < 5) parVerdict[k].exemples.push(v.commande_id);\n    if (v.verdict && v.primo !== v.primo_avant) parVerdict[k].changent++;\n    if (v.tache_ouverte) parVerdict[k].taches_ouvertes++;\n}\nconst tachesArchiveesPrimo = ecrits.filter((e) => e.tache_archivee !== null && e.tache_archivee !== undefined);\nconst erreurs = ecrits.filter((e) => e.error);\n\nreturn [{ json: {\n    passage_id: params.passage_id, mode: params.mode, portee: params.portee,\n    verifiees_n: verdicts.length,\n    sans_verdict_n: verdicts.filter((v) => !v.verdict).length,\n    primo_qui_changent_n: verdicts.filter((v) => v.verdict && v.primo !== v.primo_avant).length,\n    taches_a_archiver_primo_n: verdicts.filter((v) => v.verdict && !v.primo && v.tache_ouverte).length,\n    ecrits_n: ecrits.filter((e) => e.ecrit).length,\n    taches_archivees_primo_n: tachesArchiveesPrimo.length,\n    recommande_candidats_n: candidats.length,\n    recommande_archivees_n: archives.filter((a) => a.archivee).length,\n    erreurs_n: erreurs.length,\n    par_verdict: parVerdict,\n    candidats,\n    archives,\n    taches_archivees_primo: tachesArchiveesPrimo.map((e) => ({ commande_id: e.commande_id, tache: e.tache_archivee, motif: e.motif })),\n    erreurs: erreurs.map((e) => String((e.error && e.error.message) || e.error)),\n    sms_avant_n: smsAvant.sms_n, sms_avant_max: smsAvant.sms_max,\n    sms_apres_n: smsApres.sms_n, sms_apres_max: smsApres.sms_max,\n    sms_ok: smsAvant.sms_n === smsApres.sms_n && (smsAvant.sms_max ?? null) === (smsApres.sms_max ?? null),\n} }];"
+      },
+      "id": "pb01-0014",
+      "name": "Bilan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3380,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Le rapport lisible : ouvrir l'execution, cliquer ce noeud, lire `texte`.\nconst b = $input.first().json;\nconst l = [];\nl.push(`PASSAGE ${b.passage_id} — mode ${String(b.mode).toUpperCase()} — portee ${b.portee}`);\nl.push(`${b.verifiees_n} commande(s) verifiee(s) | primo qui change(nt) : ${b.primo_qui_changent_n} | sans verdict (Woo en erreur, reprise au prochain passage) : ${b.sans_verdict_n}`);\nif (b.mode === 'ecriture') {\n    l.push(`ecrites ${b.ecrits_n} | taches de bienvenue archivees (primo corrige / interne) ${b.taches_archivees_primo_n} | archivees « a recommande » ${b.recommande_archivees_n} | erreurs ${b.erreurs_n}`);\n} else {\n    l.push(`A BLANC : rien n'a ete ecrit. Seraient archivees : ${b.taches_a_archiver_primo_n} tache(s) (primo corrige / interne) + ${b.recommande_candidats_n} (« a recommande »).`);\n}\nl.push(`CONTROLE SMS : sms_sortants ${b.sms_avant_n} -> ${b.sms_apres_n}, max(id) ${b.sms_avant_max ?? 'aucun'} -> ${b.sms_apres_max ?? 'aucun'} : `\n    + (b.sms_ok ? 'OK, aucun SMS parti.' : 'ATTENTION, sms_sortants a bouge pendant le passage (ce workflow n\\'y ecrit jamais : un SMS de Jay au meme moment, a verifier).'));\nl.push('');\nl.push('VERDICTS (nombre, dont primo qui change, dont tache ouverte, exemples)');\nfor (const [k, v] of Object.entries(b.par_verdict || {}).sort((a, c) => c[1].n - a[1].n)) {\n    l.push(`  ${k} : ${v.n} | change ${v.changent} | tache ouverte ${v.taches_ouvertes} | ex. ${v.exemples.join(' ')}`);\n}\nconst rec = b.mode === 'ecriture' ? b.archives : b.candidats;\nif ((rec || []).length) {\n    l.push('');\n    l.push(`« A RECOMMANDE » ${b.mode === 'ecriture' ? 'archivees' : 'qui seraient archivees'} :`);\n    const jour = (d) => { const s = d instanceof Date ? d.toISOString() : String(d ?? ''); return s.slice(8, 10) + '/' + s.slice(5, 7); };\n    for (const c of rec) l.push(`  tache ${c.tache_id} — commande ${c.numero_affiche ?? c.commande_id} — nouvelle commande ${c.nouvelle_numero ?? c.nouvelle_id} du ${jour(c.nouvelle_le)}`);\n}\nif ((b.taches_archivees_primo || []).length) {\n    l.push('');\n    l.push('TACHES ARCHIVEES (primo corrige / interne) :');\n    for (const t of b.taches_archivees_primo) l.push(`  tache ${t.tache} — commande ${t.commande_id} — ${t.motif}`);\n}\nif ((b.erreurs || []).length) { l.push(''); l.push('ERREURS :'); for (const e of b.erreurs) l.push(`  ${e}`); }\nreturn [{ json: { ...b, texte: l.join('\\n') } }];"
+      },
+      "id": "pb01-0015",
+      "name": "Rapport",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3640,
+        100
+      ]
+    }
+  ],
+  "connections": {
+    "Lancement manuel": {
+      "main": [
+        [
+          {
+            "node": "Parametres",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Toutes les 15 min": {
+      "main": [
+        [
+          {
+            "node": "Parametres",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parametres": {
+      "main": [
+        [
+          {
+            "node": "SMS avant",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMS avant": {
+      "main": [
+        [
+          {
+            "node": "Commandes a verifier",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Commandes a verifier": {
+      "main": [
+        [
+          {
+            "node": "Requetes Woo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Requetes Woo": {
+      "main": [
+        [
+          {
+            "node": "Woo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Woo": {
+      "main": [
+        [
+          {
+            "node": "Lire Woo",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lire Woo": {
+      "main": [
+        [
+          {
+            "node": "Ecriture ?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ecriture ?": {
+      "main": [
+        [
+          {
+            "node": "Ecrire",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Une fois (blanc)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ecrire": {
+      "main": [
+        [
+          {
+            "node": "Une fois (ecriture)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Une fois (ecriture)": {
+      "main": [
+        [
+          {
+            "node": "A recommande - archiver",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Une fois (blanc)": {
+      "main": [
+        [
+          {
+            "node": "A recommande - candidats",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "A recommande - archiver": {
+      "main": [
+        [
+          {
+            "node": "Une fois (fin)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "A recommande - candidats": {
+      "main": [
+        [
+          {
+            "node": "Une fois (fin)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Une fois (fin)": {
+      "main": [
+        [
+          {
+            "node": "SMS apres",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SMS apres": {
+      "main": [
+        [
+          {
+            "node": "Bilan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Bilan": {
+      "main": [
+        [
+          {
+            "node": "Rapport",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Paris",
+    "saveManualExecutions": true,
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  },
+  "pinData": {}
+}
