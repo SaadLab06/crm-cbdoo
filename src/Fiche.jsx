@@ -40,7 +40,7 @@ import {
     telephoneLisible, motifTelephone, dateCourte, dateHeure,
     badgeFidelite, libelleAncienneteClient,
     euros, statutCommande, prioriteTache, duree, typeInteraction, issueAppel, etatSms,
-    badgesQualification, sourceAvis, etoilesAvis, couleurNoteAvis,
+    badgesQualification, sourceAvis, etoilesAvis, couleurNoteAvis, lignesProduitsAffichees,
 } from './format.js';
 
 // =====================================================================
@@ -748,10 +748,10 @@ export function CarteCommande({ commande, complete }) {
             {complete && (
                 commande.lignes.length > 0
                     ? <div style={styles.lignes}>
-                        {commande.lignes.map((l) => (
-                            <div key={l.id} style={styles.ligneProduit}>
-                                <span>{l.quantite} × {l.produit}</span>
-                                <span style={styles.secondaire}>{euros(l.prix_unitaire_cts)}</span>
+                        {lignesProduitsAffichees(commande.lignes).map((x) => (
+                            <div key={x.cle} style={styles.ligneProduit}>
+                                <span>{x.libelle}</span>
+                                <span style={styles.secondaire}>{euros(x.ligne.prix_unitaire_cts)}</span>
                             </div>
                         ))}
                     </div>

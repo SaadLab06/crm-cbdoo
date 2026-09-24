@@ -22,7 +22,7 @@ import { useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
 import { validerCommande, remettreAValider, signalerProbleme } from './api.js';
 import { Badge, BoutonSecondaire } from './composants.jsx';
-import { telephoneBrutLisible, libellePays, dateHeure } from './format.js';
+import { telephoneBrutLisible, libellePays, dateHeure, lignesProduitsAffichees } from './format.js';
 import { MOTIFS_PROBLEME } from '../statut-commande.js';
 
 /** Le bandeau « Annuler » reste visible ce temps-la apres « Valider ». */
@@ -93,17 +93,14 @@ export function NoteClient({ texte }) {
     );
 }
 
-/** Les produits, une puce par ligne, quantite en gras (regle du lot A). */
+/** Les produits, une puce par UNITE (« AMNESIA HAZE 20g » deux fois pour
+ *  une quantite de 2), nom mis en forme pour l'ecran — partie 1. */
 export function ProduitsCommande({ lignes }) {
-    const l = lignes ?? [];
-    if (l.length === 0) return <span style={styles.absent}>Aucun produit.</span>;
+    const l = lignesProduitsAffichees(lignes);
+    if (l.length === 0) return <span style={styles.absent}>—</span>;
     return (
         <ul style={styles.produits}>
-            {l.map((x, i) => (
-                <li key={x.ligne_id ?? i} style={styles.produit}>
-                    <strong>{x.quantite} ×</strong> {x.produit}
-                </li>
-            ))}
+            {l.map((x) => <li key={x.cle} style={styles.produit}>{x.libelle}</li>)}
         </ul>
     );
 }

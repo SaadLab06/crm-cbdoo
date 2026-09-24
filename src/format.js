@@ -142,6 +142,59 @@ export function numeroCommandeLisible(numero) {
 }
 
 /**
+ * LE NOM D'UN PRODUIT, POUR L'AFFICHAGE SEULEMENT (partie 1 du
+ * 24/09/2026, demande de la direction : le minimum de texte a l'ecran).
+ *
+ *   « GORILLA GLUE - 4 grammes »                        -> « GORILLA GLUE 4g »
+ *   « AMNESIA HAZE - 20 grammes »                       -> « AMNESIA HAZE 20g »
+ *   « 🎁 - SMALL BUD OG (2 grammes achetes = 1 gramme
+ *      offert ; 30 g max) »                             -> « 🎁 SMALL BUD OG »
+ *
+ * Insensible a la casse. Le nom STOCKE ne change pas : lignes_commande,
+ * ce qui part vers WooCommerce (crm-commande-modifier) et le
+ * rapprochement avec le catalogue Stock SAV (catalogue-boutique.js,
+ * composition-commande.js) lisent toujours le brut. Cette fonction n'est
+ * appelee que la ou une commande LISTE ses produits en lecture — jamais
+ * dans « Modifier la commande », qui doit montrer ce que Woo connait.
+ *
+ * Les trois regles, dans cet ordre (le cadeau d'abord : sa parenthese
+ * contient elle-meme « 2 grammes ») :
+ *   1. cadeau (nom qui commence par 🎁) : plus de « - » apres l'emoji, et
+ *      la parenthese de regle promo qui termine le nom disparait ;
+ *   2. « - N grammes » ou « - N g » -> « Ng » colle, sans le tiret ;
+ *   3. « N grammes » sans tiret -> « Ng ».
+ * Les tirets typographiques (–, —) valent un tiret simple, comme dans
+ * catalogue-boutique.js.
+ */
+export function nomProduitAffiche(brut) {
+    let s = String(brut ?? '').replace(/[‐-―−]/g, '-').replace(/\s+/g, ' ').trim();
+    if (s.startsWith('🎁')) {
+        s = s.replace(/^🎁\s*(?:-\s*)?/, '🎁 ').replace(/\s*\([^()]*\)\s*$/, '');
+    }
+    s = s.replace(/\s*-\s*(\d+(?:[.,]\d+)?)\s*(?:grammes?|g)\b\.?/gi, ' $1g');
+    s = s.replace(/(\d+(?:[.,]\d+)?)\s*grammes?\b/gi, '$1g');
+    return s.trim();
+}
+
+/**
+ * Les lignes d'une commande TELLES QU'ON LES LISTE : plus de « 2 × », une
+ * quantite N donne N lignes identiques (partie 1). Chaque element garde
+ * la ligne d'origine (`ligne`) — prix unitaire, id — et porte `libelle`
+ * (nomProduitAffiche) et `cle` (stable pour React).
+ */
+export function lignesProduitsAffichees(lignes) {
+    const resultat = [];
+    for (const [i, l] of (lignes ?? []).entries()) {
+        const n = Math.max(1, Math.round(Number(l?.quantite)) || 1);
+        const libelle = nomProduitAffiche(l?.produit);
+        for (let k = 0; k < n; k += 1) {
+            resultat.push({ ligne: l, libelle, cle: `${l?.ligne_id ?? l?.id ?? i}-${k}` });
+        }
+    }
+    return resultat;
+}
+
+/**
  * commandes.statut N'A AUCUNE CONTRAINTE CHECK en base.
  *
  * Les valeurs observees sont completed, on-hold, wait-transfert, failed,

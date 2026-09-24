@@ -20,7 +20,7 @@ import {
 } from './navigation.js';
 import {
     telephoneLisible, motifTelephone, dateCourte, euros, statutCommande,
-    badgeFidelite,
+    badgeFidelite, lignesProduitsAffichees,
 } from './format.js';
 
 export default function Clients({ surOuvrirFiche, surErreurDonnees }) {
@@ -248,8 +248,8 @@ function CommandeOrpheline({ commande }) {
             </div>
             {commande.lignes?.length > 0 && (
                 <div style={styles.produits}>
-                    {commande.lignes.map((l, i) => (
-                        <div key={i}>{l.quantite} × {l.produit}</div>
+                    {lignesProduitsAffichees(commande.lignes).map((x) => (
+                        <div key={x.cle}>{x.libelle}</div>
                     ))}
                 </div>
             )}

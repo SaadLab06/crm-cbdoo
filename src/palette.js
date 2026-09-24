@@ -31,6 +31,10 @@ export const C = {
     // traiter en premier dans l'onglet Commandes.
     jaune: '#FFE45C',
     jauneLigne: '#E3C43A',
+    // GRIS FONCE — le fond des commandes « Non validee » dans l'onglet
+    // Commandes (partie 1.4, 24/09/2026) : nettement plus sombre que
+    // `paper`, pour que la ligne se lise comme close.
+    grisFonce: '#D8DDD6',
     blue: '#2C5FA8',
     blueBg: '#E4ECF7',
 };

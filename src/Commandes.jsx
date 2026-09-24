@@ -15,6 +15,7 @@ import { lireCommandes, lireProduits, modifierCommande, lireExportCommande } fro
 import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire } from './composants.jsx';
 import {
     cleJour, jourLong, heureCourte, euros, statutCommande, numeroCommandeLisible,
+    lignesProduitsAffichees,
 } from './format.js';
 import ValidationCommande, { recemmentValidee } from './ValidationCommande.jsx';
 import PanneauCommande from './PanneauCommande.jsx';
@@ -375,7 +376,8 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
                 </tr>
             )}
             <tr {...ancrage('commandes', commande.id)}
-                style={crm?.code === 'a_valider' ? styles.ligneAValider : undefined}>
+                style={crm?.code === 'a_valider' ? styles.ligneAValider
+                    : crm?.code === 'non_validee' ? styles.ligneNonValidee : undefined}>
                 {/* LA COLONNE STATUT CRM (lot C), tout a gauche : la pastille
                     coloree, le statut Woo brut au survol, et les badges qui
                     precisent (Probleme, Anomalie, non confirme, statut
@@ -438,15 +440,14 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
                 </Td>
 
                 <Td style={styles.celluleProduits}>
-                    {/* UNE PUCE PAR PRODUIT, la quantite en gras en tete :
-                        « 2 × Fleur Amnesia 5 g ». Jamais un bloc de texte. */}
+                    {/* UNE PUCE PAR UNITE : « AMNESIA HAZE 20g » deux fois
+                        pour une quantite de 2, jamais « 2 × ». Affichage
+                        seulement (lignesProduitsAffichees, partie 1). */}
                     {lignes.length === 0
                         ? <span style={styles.absent}>—</span>
                         : <ul style={styles.produits}>
-                            {lignes.map((l, i) => (
-                                <li key={i} style={styles.produit}>
-                                    <strong>{l.quantite} ×</strong> {l.produit}
-                                </li>
+                            {lignesProduitsAffichees(lignes).map((x) => (
+                                <li key={x.cle} style={styles.produit}>{x.libelle}</li>
                             ))}
                           </ul>}
                 </Td>
@@ -1166,6 +1167,10 @@ const styles = {
     celluleProduits: { minWidth: 220 },
     sousBadge: { marginTop: 5 },
     ligneAValider: { background: '#FFFDF2' },
+    // « Non validee » (annulee, echouee, remboursee) : fond gris nettement
+    // plus fonce et texte attenue — la ligne se lit comme close. « Ancienne »
+    // ne change pas (partie 1.4 du 24/09/2026).
+    ligneNonValidee: { background: C.grisFonce, color: C.soft },
     boutonVerifier: {
         font: `700 13px ${font}`, color: C.ink, background: C.jaune,
         border: `1px solid ${C.jauneLigne}`, borderRadius: 8, padding: '6px 12px', cursor: 'pointer',
