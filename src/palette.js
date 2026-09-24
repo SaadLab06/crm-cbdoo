@@ -27,6 +27,10 @@ export const C = {
     // `red`, qui dit « erreur » : ici on dit « fais ca d'abord ».
     redVif: '#D71920',
     redVifBg: '#FFF2F1',
+    // JAUNE FRANC — le statut CRM « A valider » (lot C) : ce que Jay doit
+    // traiter en premier dans l'onglet Commandes.
+    jaune: '#FFE45C',
+    jauneLigne: '#E3C43A',
     blue: '#2C5FA8',
     blueBg: '#E4ECF7',
 };

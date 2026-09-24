@@ -47,7 +47,10 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
-import { lireFileDuJour, lireTachesFaites, modifierTache, qualifierTache } from './api.js';
+import {
+    lireFileDuJour, lireTachesFaites, modifierTache, qualifierTache, lireCommandesATraiter,
+} from './api.js';
+import ValidationCommande, { recemmentValidee } from './ValidationCommande.jsx';
 import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
 import FormulaireTache from './FormulaireTache.jsx';
 import { plusRecent } from './pouls.js';
@@ -56,7 +59,7 @@ import {
 } from './navigation.js';
 import {
     telephoneLisible, dateCourte, dateHeure, detailTache, typeTache,
-    sourceAvis, etoilesAvis, couleurNoteAvis,
+    sourceAvis, etoilesAvis, couleurNoteAvis, numeroCommandeLisible,
     badgesQualification, PROBLEMES_APPEL, ISSUES_APPEL, RESSENTIS_APPEL,
 } from './format.js';
 
@@ -100,6 +103,10 @@ function ordonner(taches) {
  */
 const FILTRES = [
     { id: 'tout', texte: 'Tout', types: null },
+    // Les deux groupes de COMMANDES (lot C4) : ils n'ont pas de type de
+    // tache, `types: []` — ils se filtrent sur les donnees de commandes.
+    { id: 'commandes', texte: 'Commandes à valider', types: [] },
+    { id: 'retards', texte: 'Expéditions en retard', types: [] },
     { id: 'a_completer', texte: 'Appels à compléter', types: ['a_completer'] },
     { id: 'rappeler', texte: 'Appels manqués', types: ['rappeler'] },
     { id: 'appeler_nouveau', texte: 'Appels de bienvenue', types: ['appeler_nouveau'] },
@@ -170,7 +177,7 @@ function BandeauNouveautes({ nouveau, surActualiser, enCours }) {
     );
 }
 
-export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreurDonnees }) {
+export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surOuvrirCommande, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(false);
     const [echecBascule, setEchecBascule] = useState(null);
@@ -183,6 +190,35 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
     const [filtre, setFiltre] = useState(() => filtresMemorises('file', { filtre: 'tout' }).filtre);
     useEffect(() => { memoriserFiltres('file', { filtre }); }, [filtre]);
 
+    // LES COMMANDES EN TETE DE FILE (lot C4) : a valider, et expeditions
+    // en retard. Chargees a part des taches : si cette lecture echoue, la
+    // file des appels reste la, et l'ecran dit ce qui manque — jamais
+    // « rien a valider » quand on n'en sait rien.
+    const [commandes, setCommandes] = useState(null);
+    const [echecCommandes, setEchecCommandes] = useState(false);
+    const chargerCommandes = useCallback(async () => {
+        try {
+            const d = await lireCommandesATraiter();
+            setCommandes(d);
+            setEchecCommandes(false);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setEchecCommandes(true);
+        }
+    }, [surErreurDonnees]);
+    useEffect(() => { chargerCommandes(); }, [chargerCommandes]);
+    // Une commande rendue par le serveur apres un geste remplace la sienne
+    // dans le groupe ; le bloc affiche alors le bandeau « Annuler », et
+    // quand il expire on recharge (la commande quitte le groupe).
+    const remplacerCommande = useCallback((c) => {
+        setCommandes((d) => d && {
+            ...d,
+            a_valider: d.a_valider.map((o) => (o.id === c.id ? { ...o, ...c, livraison: o.livraison } : o)),
+        });
+    }, []);
+    const aValider = commandes?.a_valider ?? [];
+    const retards = commandes?.retards ?? [];
+
     // CE QUI EST A L'ECRAN : la liste ordonnee (A8), puis filtree (A7).
     // Calcule avant useRetourEnPlace : le rang a restaurer est celui de la
     // liste affichee, pas celui de la reponse du serveur.
@@ -193,6 +229,9 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
         : filtreActif.types === null
             ? ordonnees
             : ordonnees.filter((t) => filtreActif.types.includes(t.type));
+    const montrerCommandes = filtre === 'tout' || filtre === 'commandes';
+    const montrerRetards = filtre === 'tout' || filtre === 'retards';
+    const montrerTaches = filtre !== 'commandes' && filtre !== 'retards';
 
     // REPOSITIONNEMENT AU RETOUR D'UNE FICHE. C'est ici que ca compte le
     // plus : Jay enchaine une quinzaine de fiches par jour, et clore une
@@ -292,7 +331,7 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
 
     // Le compteur ne compte QUE les taches a faire : ce qui est fait n'est
     // plus « a traiter », meme si la ligne reste affichee.
-    const nombre = donnees?.taches.length;
+    const nombre = donnees ? donnees.taches.length + aValider.length + retards.length : undefined;
     const nouveau = echec ? null : nouveautes(pouls, donnees);
     // « File du jour » ne reste que pour les etats ou le nombre est inconnu :
     // le titre ne peut pas compter ce qu'on n'a pas pu lire. Des que le compte
@@ -361,7 +400,10 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
                         il compte ce qui reste a faire dans la categorie. */}
                     <div style={styles.pastilles} role="tablist" aria-label="Filtrer la file">
                         {FILTRES.map((f) => {
-                            const n = compterFiltre(f, donnees.taches);
+                            const n = f.id === 'commandes' ? aValider.length
+                                : f.id === 'retards' ? retards.length
+                                : f.id === 'tout' ? donnees.taches.length + aValider.length + retards.length
+                                : compterFiltre(f, donnees.taches);
                             const actif = f.id === filtreActif.id;
                             return (
                                 <button
@@ -372,8 +414,9 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
                                     onClick={() => setFiltre(f.id)}
                                     style={{
                                         ...styles.pastille,
+                                        ...(f.id === 'retards' && n > 0 ? styles.pastilleRetard : null),
                                         ...(actif ? styles.pastilleActive : null),
-                                        ...(actif && f.id === 'a_completer' ? styles.pastilleActiveRouge : null),
+                                        ...(actif && (f.id === 'a_completer' || f.id === 'retards') ? styles.pastilleActiveRouge : null),
                                     }}
                                 >
                                     {f.texte} <span style={styles.pastilleCompte}>({n})</span>
@@ -398,7 +441,61 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
                         />
                     )}
 
-                    {donnees.taches.length === 0
+                    {/* 1. LES COMMANDES A VALIDER — memes infos et memes
+                        boutons que l'onglet Commandes, meme composant. Le
+                        serveur les a deja triees : « A valider avant 14h »
+                        d'abord, puis les plus anciennes. */}
+                    {echecCommandes && (
+                        <Carte style={styles.alerte}>
+                            Les commandes à valider et les expéditions en retard n’ont pas pu
+                            être lues : ce qui suit ne les compte pas.
+                        </Carte>
+                    )}
+                    {montrerCommandes && aValider.length > 0 && (
+                        <>
+                            <div style={styles.titreGroupe}>Commandes à valider</div>
+                            {aValider.map((c) => (
+                                <CarteCommandeAValider
+                                    key={c.id}
+                                    commande={c}
+                                    surOuvrirFiche={surOuvrirFiche}
+                                    surOuvrirCommande={surOuvrirCommande}
+                                    surMiseAJour={remplacerCommande}
+                                    surTermine={chargerCommandes}
+                                    surErreurDonnees={surErreurDonnees}
+                                />
+                            ))}
+                        </>
+                    )}
+                    {filtre === 'commandes' && commandes && aValider.length === 0 && (
+                        <Carte><Vide>Aucune commande à valider.</Vide></Carte>
+                    )}
+
+                    {/* 2. LES EXPEDITIONS EN RETARD — rouge. Clic : la commande. */}
+                    {montrerRetards && retards.length > 0 && (
+                        <>
+                            <div style={{ ...styles.titreGroupe, color: C.redVif }}>Expéditions en retard</div>
+                            {retards.map((c) => (
+                                <CarteRetard
+                                    key={c.id}
+                                    commande={c}
+                                    surOuvrirCommande={surOuvrirCommande}
+                                />
+                            ))}
+                        </>
+                    )}
+                    {filtre === 'retards' && commandes && retards.length === 0 && (
+                        <Carte><Vide>Aucune expédition en retard.</Vide></Carte>
+                    )}
+
+                    {montrerTaches && montrerCommandes && (aValider.length > 0 || retards.length > 0)
+                        && donnees.taches.length > 0 && (
+                        <div style={styles.titreGroupe}>Appels</div>
+                    )}
+
+                    {!montrerTaches
+                        ? null
+                        : donnees.taches.length === 0
                         ? <Carte><Vide>Rien à rappeler.</Vide></Carte>
                         : affichees.length === 0
                         ? <Carte><Vide>Rien dans « {filtreActif.texte} ». Les autres pastilles ont encore des tâches.</Vide></Carte>
@@ -617,6 +714,81 @@ function Historique({ surOuvrirFiche, surErreurDonnees, surFileChangee }) {
                 <div style={styles.note}>Liste tronquée : toutes les tâches de ce jour ne sont pas affichées.</div>
             )}
         </div>
+    );
+}
+
+/** « 24/09 » depuis 'AAAA-MM-JJ'. */
+const jourCourt = (cle) => (cle ? `${cle.slice(8, 10)}/${cle.slice(5, 7)}` : '');
+
+/**
+ * Une commande A VALIDER, en tete de file (lot C4). L'en-tete dit qui et
+ * quoi ; le bloc dessous est LE MEME que dans l'onglet Commandes.
+ */
+function CarteCommandeAValider({ commande, surOuvrirFiche, surOuvrirCommande, surMiseAJour, surTermine, surErreurDonnees }) {
+    const crm = commande.crm;
+    // Validee a l'instant : la carte reste le temps du bandeau « Annuler »,
+    // puis surTermine recharge et elle quitte le groupe.
+    const validee = crm.code !== 'a_valider' && recemmentValidee(commande);
+    return (
+        <Carte style={{ ...styles.ligne, ...styles.carteCommande, ...(validee ? styles.ligneFaite : null) }}>
+            <div style={styles.ligneHaut}>
+                <div style={styles.groupeClient}>
+                    <button type="button" onClick={() => surOuvrirCommande(commande)} style={styles.numeroCommande}
+                        title="Ouvrir dans l’onglet Commandes">
+                        {numeroCommandeLisible(commande.numero_affiche ?? commande.id)}
+                    </button>
+                    {commande.client_id
+                        ? <button type="button" onClick={() => surOuvrirFiche(commande.client_id)} style={styles.lienClient}>
+                            {commande.client_nom}
+                          </button>
+                        : <span style={styles.sansFiche}>Aucune fiche client</span>}
+                    {commande.livraison_court && <Badge ton="ink">{commande.livraison_court}</Badge>}
+                    {commande.primo && <Badge ton="blue">1re commande</Badge>}
+                    {crm.retard_expedition && (
+                        <Badge ton="redVif">Expédition en retard · prévue le {jourCourt(crm.retard_expedition.prevu)}</Badge>
+                    )}
+                </div>
+                <Badge ton={crm.ton}>{crm.texte}</Badge>
+            </div>
+            <ValidationCommande
+                commande={commande}
+                surMiseAJour={surMiseAJour}
+                surTermine={surTermine}
+                surAjouterNote={() => surOuvrirCommande(commande)}
+                surErreurDonnees={surErreurDonnees}
+            />
+        </Carte>
+    );
+}
+
+/** Une EXPEDITION EN RETARD (lot C2/C4) : numero, client, transporteur,
+ *  jour prevu, statut CRM. Toute la carte ouvre la commande. */
+function CarteRetard({ commande, surOuvrirCommande }) {
+    const crm = commande.crm;
+    const retard = crm.retard_expedition;
+    return (
+        <Carte
+            style={{ ...styles.ligne, ...styles.carteRetard, ...styles.cliquable }}
+            role="button" tabIndex={0}
+            onClick={() => surOuvrirCommande(commande)}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); surOuvrirCommande(commande); } }}
+        >
+            <div style={styles.ligneHaut}>
+                <div style={styles.groupeClient}>
+                    <span style={styles.numeroCommandeTexte}>
+                        {numeroCommandeLisible(commande.numero_affiche ?? commande.id)}
+                    </span>
+                    <span style={styles.nom}>{commande.client_nom ?? 'Aucune fiche client'}</span>
+                    {commande.livraison_court && <Badge ton="ink">{commande.livraison_court}</Badge>}
+                    <Badge ton={crm.ton}>{crm.texte}</Badge>
+                </div>
+                <Badge ton="redVif">Expédition en retard · prévue le {jourCourt(retard?.prevu)}</Badge>
+            </div>
+            <div style={styles.ligneBas}>
+                {retard?.transporteur ? `Transporteur : ${retard.transporteur}` : 'Transporteur inconnu'}
+                {' · '}aucun scan du transporteur
+            </div>
+        </Carte>
     );
 }
 
@@ -1003,7 +1175,26 @@ const styles = {
         padding: '7px 14px', cursor: 'pointer', whiteSpace: 'nowrap',
     },
     pastilleActive: { background: C.forest, borderColor: C.forest, color: '#FFFFFF' },
-    pastilleActiveRouge: { background: C.redVif, borderColor: C.redVif },
+    pastilleActiveRouge: { background: C.redVif, borderColor: C.redVif, color: '#FFFFFF' },
+    pastilleRetard: { color: C.redVif, borderColor: C.redVif },
+    // Les groupes de commandes en tete (lot C4).
+    titreGroupe: {
+        fontSize: 11.5, textTransform: 'uppercase', letterSpacing: '0.06em',
+        color: C.soft, fontWeight: 700, margin: '14px 2px 8px',
+    },
+    carteCommande: { borderLeft: `7px solid ${C.jaune}`, background: '#FFFEF7' },
+    carteRetard: { borderLeft: `7px solid ${C.redVif}`, background: C.redVifBg },
+    numeroCommande: {
+        font: `700 22px ${mono}`, letterSpacing: '0.02em', color: C.ink,
+        background: 'transparent', border: 'none', padding: 0, cursor: 'pointer',
+        textDecoration: 'underline', textUnderlineOffset: 4, textDecorationColor: C.sageLine,
+    },
+    numeroCommandeTexte: { font: `700 22px ${mono}`, letterSpacing: '0.02em', color: C.ink },
+    lienClient: {
+        font: `700 15px ${font}`, color: C.forest, background: 'transparent',
+        border: 'none', padding: 0, cursor: 'pointer', textDecoration: 'underline', textUnderlineOffset: 3,
+    },
+    sansFiche: { font: `13px ${font}`, color: C.amber },
     pastilleCompte: { fontWeight: 500, opacity: 0.85 },
     corps: { display: 'flex', gap: 14, alignItems: 'flex-start' },
     case: { marginTop: 3, width: 17, height: 17, accentColor: C.forest, cursor: 'pointer', flex: '0 0 auto' },

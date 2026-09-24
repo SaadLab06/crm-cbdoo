@@ -56,7 +56,10 @@ SELECT m.numero, m.objet,
     ('018', 'commandes : UPDATE colonne, plus de table', '018-commandes-update-colonnes.sql',
         has_column_privilege('crm_web', 'public.commandes', 'total_cts', 'UPDATE')
         AND has_column_privilege('crm_web', 'public.commandes', 'maj_le', 'UPDATE')
-        AND NOT has_table_privilege('crm_web', 'public.commandes', 'UPDATE'))
+        AND NOT has_table_privilege('crm_web', 'public.commandes', 'UPDATE')),
+    ('019', 'tables commandes_crm + journal_actions (validation, historique)', '019-commandes-crm-journal.sql',
+        to_regclass('public.commandes_crm') IS NOT NULL
+        AND to_regclass('public.journal_actions') IS NOT NULL)
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 

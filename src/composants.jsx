@@ -36,7 +36,7 @@
 import { C, font } from './palette.js';
 import { tons } from './format.js';
 
-export const Badge = ({ children, ton = 'sage', ...reste }) => {
+export const Badge = ({ children, ton = 'sage', style, ...reste }) => {
     const t = tons[ton] ?? tons.ink;
     return (
         <span
@@ -44,6 +44,9 @@ export const Badge = ({ children, ton = 'sage', ...reste }) => {
                 background: t.bg, color: t.fg, border: `1px solid ${t.bd}`,
                 borderRadius: 999, padding: '2px 10px', fontSize: 12,
                 fontWeight: 600, whiteSpace: 'nowrap',
+                // Le ton « barre » (statut CRM « Non validee ») : texte raye.
+                ...(t.barre ? { textDecoration: 'line-through' } : null),
+                ...style,
             }}
             {...reste}
         >{children}</span>

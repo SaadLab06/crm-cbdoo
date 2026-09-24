@@ -29,6 +29,7 @@ import Renvois from './Renvois.jsx';
 import Avis from './Avis.jsx';
 import Transporteur from './Transporteur.jsx';
 import Stock from './Stock.jsx';
+import Historique from './Historique.jsx';
 import Fiche from './Fiche.jsx';
 
 /**
@@ -75,6 +76,9 @@ const ONGLETS = [
     // Stock SAV (23/09/2026) : Jay ENVOIE ses mouvements de stock a la
     // base Stock et verifie qu'ils sont arrives. Brief : brief-stock.md.
     { id: 'stock', libelle: 'Stock SAV', actif: true },
+    // Historique (lot C5, 24/09/2026) : le journal de toutes les actions de
+    // Jay sur les commandes, filtrable. Lecture seule.
+    { id: 'historique', libelle: 'Historique', actif: true },
     // Ouvert par le Lot Avis (18/08/2026). Trois sources, rattachement a la
     // main : la collecte est automatique, le rattachement ne l'est pas et ne
     // peut pas l'etre — voir l'en-tete de Avis.jsx.
@@ -99,6 +103,7 @@ const LIBELLES_RETOUR = {
     renvois: '\u2190 Retour aux renvois',
     transporteur: '\u2190 Retour au transporteur',
     stock: '\u2190 Retour au stock SAV',
+    historique: '\u2190 Retour \u00e0 l\u2019historique',
     avis: '\u2190 Retour aux avis',
     fiche: '\u2190 Retour \u00e0 la fiche pr\u00e9c\u00e9dente',
 };
@@ -266,6 +271,20 @@ export default function Accueil({
         empiler({ nom: 'stock', prerempli });
     }, [empiler]);
 
+    // L'onglet Commandes, CIBLE sur une commande : depuis la file du jour
+    // (expedition en retard, commande a valider) et l'historique. L'entree
+    // porte la cible ; un onglet ouvert a la main n'en a pas. Deux clics
+    // sur deux commandes differentes empilent deux entrees, c'est voulu.
+    const ouvrirCommande = useCallback((commande) => {
+        const cible = { id: commande.id, numero: commande.numero_affiche ?? commande.numero ?? commande.id };
+        const sommet = pileRef.current[pileRef.current.length - 1];
+        if (sommet.nom === 'commandes' && sommet.cible?.id === cible.id) return;
+        const suivante = [...pileRef.current, { nom: 'commandes', cible }];
+        window.history.pushState({ crm: 'ecran', profondeur: suivante.length }, '');
+        sortieArmee.current = false;
+        poser(suivante);
+    }, [poser]);
+
     return (
         <div style={styles.page}>
             {/* Bandeau repris du prototype : vert fonce pleine largeur, marque
@@ -313,6 +332,7 @@ export default function Accueil({
                         pouls={pouls}
                         surBattre={battre}
                         surOuvrirFiche={ouvrirFiche}
+                        surOuvrirCommande={ouvrirCommande}
                         surErreurDonnees={surErreurDonnees}
                     />
                 )}
@@ -324,8 +344,17 @@ export default function Accueil({
                 )}
                 {ecran.nom === 'commandes' && (
                     <Commandes
+                        key={ecran.cible?.id ?? 'liste'}
+                        cible={ecran.cible ?? null}
                         surOuvrirFiche={ouvrirFiche}
                         surOuvrirStock={ouvrirStock}
+                        surErreurDonnees={surErreurDonnees}
+                    />
+                )}
+                {ecran.nom === 'historique' && (
+                    <Historique
+                        surOuvrirCommande={ouvrirCommande}
+                        surOuvrirFiche={ouvrirFiche}
                         surErreurDonnees={surErreurDonnees}
                     />
                 )}

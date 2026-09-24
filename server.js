@@ -43,6 +43,13 @@ import {
 import {
     libellePaiement, libelleLivraison, transporteurDeCommande,
 } from './libelles-commande.js';
+// Partage avec l'appli : le statut CRM (calcule a la lecture, jamais fige),
+// le retard d'expedition, le statut d'un colis, et les listes blanches des
+// motifs de probleme et des actions du journal. Lot C, 24/09/2026.
+import {
+    STATUTS_CRM, MOTIFS_PROBLEME, ACTIONS_JOURNAL, SLUGS_WOO,
+    enrichirCommande, calculerStatutColis, libelleMotifProbleme,
+} from './statut-commande.js';
 
 const RACINE = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(RACINE, 'dist');
@@ -3642,6 +3649,133 @@ app.post('/api/avis/ingerer', express.json({ limit: '256kb' }), async (req, res)
 
 const COMMANDES_PAR_PAGE = 50;
 const PERIODES_COMMANDES = new Set(['tout', 'aujourdhui', '7j', '30j']);
+const CODES_STATUT_CRM = new Set(STATUTS_CRM.map((s) => s.code));
+
+/**
+ * LES COLONNES QUI NOURRISSENT LE STATUT CRM (statut-commande.js), a
+ * ajouter au SELECT de toute requete qui rend des commandes a enrichir.
+ * Le fragment attend l'alias `o` sur commandes. Declare AVANT la premiere
+ * route qui l'interpole — regle d'ordre de CLAUDE.md — et il n'interpole
+ * lui-meme aucune autre constante.
+ *
+ *   validee_le / probleme_*   commandes_crm (migration 019) — ce que Jay a fait
+ *   colis_*                   la ligne colis la plus recente (Chronopost / GLS)
+ *   statut_depuis             la date d'ENTREE dans le statut courant : le
+ *                             premier webhook de la derniere serie portant
+ *                             ce statut. NULL si evenements_woo est purge
+ *                             (30 jours) : le calcul retombe sur date_commande.
+ *   expedie_le                le premier webhook completed / lpc_transit,
+ *                             meme source, meme purge.
+ */
+const SQL_COLONNES_STATUT_CRM = `
+                    crm.validee_le, crm.validee_par,
+                    crm.probleme_motif, crm.probleme_detail, crm.probleme_le,
+                    col.transporteur AS colis_transporteur, col.statut AS colis_etat,
+                    col.dernier_code AS colis_dernier_code,
+                    col.dernier_label AS colis_dernier_label,
+                    col.dernier_evenement_le AS colis_dernier_evenement_le,
+                    col.numero_suivi AS colis_numero_suivi,
+                    o.livre_confirme_le,
+                    (SELECT min(e.recu_le) FROM evenements_woo e
+                      WHERE e.commande_woo = o.id
+                        AND e.payload->>'status' = o.statut
+                        AND e.recu_le > COALESCE(
+                            (SELECT max(e2.recu_le) FROM evenements_woo e2
+                              WHERE e2.commande_woo = o.id
+                                AND e2.payload->>'status' IS DISTINCT FROM o.statut),
+                            '-infinity'::timestamptz)) AS statut_depuis,
+                    (SELECT min(e.recu_le) FROM evenements_woo e
+                      WHERE e.commande_woo = o.id
+                        AND e.payload->>'status' IN ('completed', 'lpc_transit')) AS expedie_le`;
+const SQL_JOINTURES_STATUT_CRM = `
+               LEFT JOIN commandes_crm crm ON crm.commande_id = o.id
+               LEFT JOIN LATERAL (
+                   SELECT k.transporteur, k.statut, k.dernier_code, k.dernier_label,
+                          k.dernier_evenement_le, k.numero_suivi
+                     FROM colis k WHERE k.commande_id = o.id
+                    ORDER BY k.maj_le DESC LIMIT 1) col ON true`;
+
+/**
+ * L'adresse de livraison, le telephone et la note client d'un lot de
+ * commandes, lus dans le DERNIER webhook WooCommerce de chacune
+ * (evenements_woo.payload). Pour le bloc de validation (C3).
+ *
+ * Rend Map(commande_id -> { adresse, telephone, email, note_client }).
+ * Une commande absente de la Map : webhook purge (30 jours) ou jamais
+ * recu — l'ecran le dit, il n'invente pas une adresse.
+ */
+async function detailsLivraison(ids) {
+    if (ids.length === 0) return new Map();
+    const { rows } = await pool.query(
+        `SELECT DISTINCT ON (e.commande_woo)
+                e.commande_woo AS commande_id,
+                e.payload->'shipping' AS shipping,
+                e.payload->'billing'  AS billing,
+                e.payload->>'customer_note' AS note_client
+           FROM evenements_woo e
+          WHERE e.commande_woo = ANY($1::text[])
+          ORDER BY e.commande_woo, e.recu_le DESC`,
+        [ids]
+    );
+    const resultat = new Map();
+    for (const r of rows) {
+        const s = r.shipping ?? {};
+        const b = r.billing ?? {};
+        const champ = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+        // L'adresse de livraison, a defaut celle de facturation (Woo
+        // laisse shipping vide quand elles sont identiques).
+        const src = champ(s.address_1) || champ(s.city) ? s : b;
+        // Un webhook sans la moindre adresse (un order.updated de statut,
+        // par exemple) rend adresse: null — l'ecran le dit, il n'affiche
+        // pas un bloc vide.
+        const uneAdresse = champ(src.address_1) || champ(src.city) || champ(src.postcode);
+        resultat.set(r.commande_id, {
+            adresse: !uneAdresse ? null : {
+                nom: [champ(src.first_name), champ(src.last_name)].filter(Boolean).join(' ') || null,
+                societe: champ(src.company),
+                ligne1: champ(src.address_1),
+                ligne2: champ(src.address_2),
+                code_postal: champ(src.postcode),
+                ville: champ(src.city),
+                pays: champ(src.country),
+                depuis_facturation: src === b,
+            },
+            telephone: champ(s.phone) ?? champ(b.phone),
+            email: champ(b.email),
+            note_client: champ(r.note_client),
+        });
+    }
+    return resultat;
+}
+
+/** Une ligne de commande + son enrichissement CRM, prete pour l'ecran. */
+function poserCrm(o, maintenant) {
+    return {
+        ...o,
+        paiement_court: libellePaiement(o.paiement).court,
+        livraison_court: libelleLivraison(o.mode_livraison ?? o.transporteur).court,
+        livraison_brut: o.mode_livraison ?? o.transporteur,
+        crm: enrichirCommande(o, maintenant),
+    };
+}
+
+/** Une ligne du journal des actions, dans la meme transaction que le geste. */
+async function journaliser(client, { commandeId, commandeNumero, action, motif = null, detail = null }) {
+    await client.query(
+        `INSERT INTO journal_actions (utilisateur, commande_id, commande_numero, action, motif, detail)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [UTILISATEUR_SAV, commandeId, commandeNumero ?? commandeId, action, motif, detail]
+    );
+}
+
+/** L'en-tete d'une commande par son id, verrouillee dans la transaction. */
+async function verrouillerCommande(client, commandeId) {
+    const { rows } = await client.query(
+        `SELECT id, numero_affiche, statut FROM commandes WHERE id = $1 FOR UPDATE`,
+        [commandeId]
+    );
+    return rows[0] ?? null;
+}
 
 /**
  * Les libelles bruts distincts de la table, traduits en libelles courts.
@@ -3717,6 +3851,10 @@ app.get('/api/commandes', exigerSession, async (req, res) => {
     const pageDemandee = Math.max(1, parseInt(String(req.query.page ?? '1'), 10) || 1);
     const paiementVoulu = String(req.query.paiement ?? '').trim();
     const livraisonVoulue = String(req.query.livraison ?? '').trim();
+    // Lot C : statut CRM (liste blanche) et « expedition en retard ».
+    const statutVoulu = CODES_STATUT_CRM.has(req.query.statut) ? req.query.statut : '';
+    const retardVoulu = req.query.retard === '1';
+    const maintenant = new Date();
 
     try {
         const libelles = await libellesCommandes();
@@ -3752,9 +3890,11 @@ app.get('/api/commandes', exigerSession, async (req, res) => {
                                                       'quantite', l.quantite)
                                     ORDER BY l.id)
                            FROM lignes_commande l WHERE l.commande_id = o.id),
-                        '[]'::json) AS lignes
+                        '[]'::json) AS lignes,
+                    ${SQL_COLONNES_STATUT_CRM}
                FROM commandes o
                LEFT JOIN clients c ON c.id = o.client_id
+               ${SQL_JOINTURES_STATUT_CRM}
               WHERE ($1::boolean
                      OR o.id             ILIKE '%' || $2 || '%' ESCAPE '\\'
                      OR o.numero_affiche ILIKE '%' || $2 || '%' ESCAPE '\\'
@@ -3776,23 +3916,43 @@ app.get('/api/commandes', exigerSession, async (req, res) => {
             params
         );
 
-        // Les libelles courts, poses sur chaque ligne : l'ecran n'a pas a
-        // refaire la correspondance, et le brut reste la pour le survol.
-        const commandes = rows.map((o) => ({
-            ...o,
-            paiement_court: libellePaiement(o.paiement).court,
-            livraison_court: libelleLivraison(o.mode_livraison ?? o.transporteur).court,
-            livraison_brut: o.mode_livraison ?? o.transporteur,
-        }));
+        // Les libelles courts et le statut CRM, poses sur chaque ligne :
+        // l'ecran n'a pas a refaire la correspondance, et le brut reste la
+        // pour le survol.
+        const enrichies = rows.map((o) => poserCrm(o, maintenant));
+
+        // LES COMPTEURS DES PASTILLES se calculent AVANT le filtre de
+        // statut, sur tout ce que les autres filtres ont retenu : une
+        // pastille compte ce qu'elle montrerait si on cliquait dessus.
+        const compteurs = { statuts: {}, retard: 0 };
+        for (const s of STATUTS_CRM) compteurs.statuts[s.code] = 0;
+        for (const o of enrichies) {
+            compteurs.statuts[o.crm.code] += 1;
+            if (o.crm.retard_expedition) compteurs.retard += 1;
+        }
+
+        const commandes = enrichies.filter((o) =>
+            (statutVoulu === '' || o.crm.code === statutVoulu)
+            && (!retardVoulu || o.crm.retard_expedition !== null));
 
         const total = commandes.length;
         const pages = Math.max(1, Math.ceil(total / COMMANDES_PAR_PAGE));
         const page = Math.min(pageDemandee, pages);
         const debut = (page - 1) * COMMANDES_PAR_PAGE;
+        const pageCommandes = commandes.slice(debut, debut + COMMANDES_PAR_PAGE);
+
+        // Le bloc de validation (C3) : adresse, telephone, note client —
+        // pour les commandes A VALIDER de cette page seulement.
+        const aValider = pageCommandes.filter((o) => o.crm.code === 'a_valider').map((o) => o.id);
+        const details = await detailsLivraison(aValider);
+        for (const o of pageCommandes) {
+            if (o.crm.code === 'a_valider') o.livraison = details.get(o.id) ?? null;
+        }
 
         res.json({
-            commandes: commandes.slice(debut, debut + COMMANDES_PAR_PAGE),
+            commandes: pageCommandes,
             total, page, pages, par_page: COMMANDES_PAR_PAGE,
+            compteurs,
             filtres: {
                 paiements: [...libelles.paiements.keys()].sort((a, b) => a.localeCompare(b, 'fr')),
                 livraisons: [...libelles.livraisons.keys()].sort((a, b) => a.localeCompare(b, 'fr')),
@@ -3800,6 +3960,293 @@ app.get('/api/commandes', exigerSession, async (req, res) => {
         });
     } catch (err) {
         console.error('[commandes] lecture impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+// =====================================================================
+// VALIDATION PAR JAY, PROBLEMES, JOURNAL — lot C, migration 019
+// =====================================================================
+//
+// RIEN N'EST ECRIT DANS WOOCOMMERCE, ni statut ni note. Tout l'etat vit
+// dans commandes_crm et journal_actions. Chaque geste est UNE transaction :
+// la ligne commandes_crm ET sa ligne de journal, ou rien.
+//
+// FOR UPDATE sur la commande : deux clics sur « Valider » depuis deux
+// onglets se serialisent au lieu d'ecrire deux lignes de journal pour un
+// seul geste — meme garde que la qualification d'appel.
+
+/**
+ * Une ligne de commande enrichie, par son id — ce que les routes d'ecriture
+ * rendent apres coup, pour que l'ecran se mette a jour sans recharger.
+ */
+async function lireCommandeEnrichie(commandeId, maintenant = new Date()) {
+    const { rows } = await pool.query(
+        `SELECT o.id, o.numero_affiche, o.date_commande, o.date_paiement,
+                o.statut, o.primo, o.paiement, o.transporteur, o.mode_livraison,
+                o.tracking, o.total_cts, o.pays,
+                o.client_id, c.nom AS client_nom, c.telephone AS client_telephone,
+                COALESCE(
+                    (SELECT json_agg(json_build_object('ligne_id', l.id,
+                                                       'produit', l.produit,
+                                                       'quantite', l.quantite)
+                                     ORDER BY l.id)
+                       FROM lignes_commande l WHERE l.commande_id = o.id),
+                    '[]'::json) AS lignes,
+                ${SQL_COLONNES_STATUT_CRM}
+           FROM commandes o
+           LEFT JOIN clients c ON c.id = o.client_id
+           ${SQL_JOINTURES_STATUT_CRM}
+          WHERE o.id = $1`,
+        [commandeId]
+    );
+    return rows.length === 0 ? null : poserCrm(rows[0], maintenant);
+}
+
+/** L'identifiant de commande d'une route, ou null. Texte : c'est l'id Woo. */
+function idCommandeDe(req) {
+    const id = String(req.params.id ?? '').trim();
+    return id.length > 0 && id.length <= 64 ? id : null;
+}
+
+/**
+ * POST /api/commandes/:id/valider — « Valider » : Prete a expedier.
+ * N'a de sens que sur une commande `processing` : ailleurs, 409. Leve le
+ * probleme ouvert s'il y en a un (la validation le clot, C3), et le
+ * journal dit lequel.
+ */
+app.post('/api/commandes/:id/valider', exigerSession, async (req, res) => {
+    const commandeId = idCommandeDe(req);
+    if (!commandeId) return res.status(400).json({ erreur: 'commande invalide' });
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const cmd = await verrouillerCommande(client, commandeId);
+        if (!cmd) { await client.query('ROLLBACK'); return res.status(404).json({ erreur: 'commande introuvable' }); }
+        if (cmd.statut !== SLUGS_WOO.processing) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ erreur: 'Cette commande n’est plus à valider (statut WooCommerce : ' + cmd.statut + ').' });
+        }
+        // Le probleme ouvert AVANT le geste : la validation le leve, et le
+        // journal doit dire lequel. Lu sous le verrou de la commande.
+        const avant = await client.query(
+            `SELECT probleme_motif FROM commandes_crm WHERE commande_id = $1`, [commandeId]
+        );
+        const ancienProbleme = avant.rows[0]?.probleme_motif ?? null;
+        await client.query(
+            `INSERT INTO commandes_crm (commande_id, validee_le, validee_par, maj_le)
+             VALUES ($1, now(), $2, now())
+             ON CONFLICT (commande_id) DO UPDATE
+                SET validee_le = now(), validee_par = EXCLUDED.validee_par,
+                    probleme_motif = NULL, probleme_detail = NULL, probleme_le = NULL,
+                    maj_le = now()`,
+            [commandeId, UTILISATEUR_SAV]
+        );
+        await journaliser(client, {
+            commandeId, commandeNumero: cmd.numero_affiche, action: 'validation',
+            motif: ancienProbleme ? `probleme_leve:${ancienProbleme}` : null,
+            detail: ancienProbleme ? `Problème levé : ${libelleMotifProbleme(ancienProbleme)}` : null,
+        });
+        await client.query('COMMIT');
+        res.json({ ok: true, commande: await lireCommandeEnrichie(commandeId) });
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('[commandes] validation impossible :', err.message);
+        res.status(503).json({ erreur: 'enregistrement impossible' });
+    } finally {
+        client.release();
+    }
+});
+
+/**
+ * POST /api/commandes/:id/remettre-a-valider — le bandeau « Annuler » et
+ * le bouton de l'historique. validee_le repasse a NULL, le journal garde
+ * les deux gestes.
+ */
+app.post('/api/commandes/:id/remettre-a-valider', exigerSession, async (req, res) => {
+    const commandeId = idCommandeDe(req);
+    if (!commandeId) return res.status(400).json({ erreur: 'commande invalide' });
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const cmd = await verrouillerCommande(client, commandeId);
+        if (!cmd) { await client.query('ROLLBACK'); return res.status(404).json({ erreur: 'commande introuvable' }); }
+        const { rowCount } = await client.query(
+            `UPDATE commandes_crm SET validee_le = NULL, maj_le = now()
+              WHERE commande_id = $1 AND validee_le IS NOT NULL`,
+            [commandeId]
+        );
+        if (rowCount === 0) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ erreur: 'Cette commande n’était pas validée.' });
+        }
+        await journaliser(client, { commandeId, commandeNumero: cmd.numero_affiche, action: 'remise_a_valider' });
+        await client.query('COMMIT');
+        res.json({ ok: true, commande: await lireCommandeEnrichie(commandeId) });
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('[commandes] remise a valider impossible :', err.message);
+        res.status(503).json({ erreur: 'enregistrement impossible' });
+    } finally {
+        client.release();
+    }
+});
+
+/**
+ * POST /api/commandes/:id/signaler — { motif, detail }. La commande RESTE
+ * a valider, avec le probleme visible, jusqu'a ce que Jay valide.
+ */
+app.post('/api/commandes/:id/signaler', exigerSession, express.json({ limit: '8kb' }), async (req, res) => {
+    const commandeId = idCommandeDe(req);
+    if (!commandeId) return res.status(400).json({ erreur: 'commande invalide' });
+    const motif = String(req.body?.motif ?? '').trim();
+    if (!MOTIFS_PROBLEME.some((m) => m.valeur === motif)) {
+        return res.status(400).json({ erreur: 'motif inconnu' });
+    }
+    const detail = typeof req.body?.detail === 'string' ? req.body.detail.trim().slice(0, 2000) : '';
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const cmd = await verrouillerCommande(client, commandeId);
+        if (!cmd) { await client.query('ROLLBACK'); return res.status(404).json({ erreur: 'commande introuvable' }); }
+        await client.query(
+            `INSERT INTO commandes_crm (commande_id, probleme_motif, probleme_detail, probleme_le, maj_le)
+             VALUES ($1, $2, $3, now(), now())
+             ON CONFLICT (commande_id) DO UPDATE
+                SET probleme_motif = EXCLUDED.probleme_motif,
+                    probleme_detail = EXCLUDED.probleme_detail,
+                    probleme_le = now(), maj_le = now()`,
+            [commandeId, motif, detail || null]
+        );
+        await journaliser(client, {
+            commandeId, commandeNumero: cmd.numero_affiche, action: 'signalement',
+            motif, detail: detail || null,
+        });
+        await client.query('COMMIT');
+        res.json({ ok: true, commande: await lireCommandeEnrichie(commandeId) });
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('[commandes] signalement impossible :', err.message);
+        res.status(503).json({ erreur: 'enregistrement impossible' });
+    } finally {
+        client.release();
+    }
+});
+
+/**
+ * GET /api/commandes/:id/details — ce que le panneau d'une commande
+ * montre en plus de la ligne : la commande enrichie, l'adresse et la note
+ * client (dernier webhook), et le journal des actions de Jay sur elle.
+ */
+app.get('/api/commandes/:id/details', exigerSession, async (req, res) => {
+    const commandeId = idCommandeDe(req);
+    if (!commandeId) return res.status(400).json({ erreur: 'commande invalide' });
+    try {
+        const commande = await lireCommandeEnrichie(commandeId);
+        if (!commande) return res.status(404).json({ erreur: 'commande introuvable' });
+        const details = await detailsLivraison([commandeId]);
+        const journal = await pool.query(
+            `SELECT id, utilisateur, action, motif, detail, cree_le
+               FROM journal_actions WHERE commande_id = $1
+              ORDER BY cree_le DESC, id DESC LIMIT 200`,
+            [commandeId]
+        );
+        res.json({
+            commande,
+            livraison: details.get(commandeId) ?? null,
+            journal: journal.rows,
+        });
+    } catch (err) {
+        console.error('[commandes] details impossibles :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * GET /api/commandes/a-traiter — ce que la FILE DU JOUR montre en tete
+ * (C4) : les commandes a valider (avec adresse, note, produits, memes
+ * boutons que l'onglet Commandes) et les expeditions en retard.
+ *
+ * Tri des « a valider » : « A valider avant 14h » d'abord, puis les plus
+ * anciennes en premier. Retards : du jour prevu le plus ancien au plus
+ * recent.
+ */
+app.get('/api/commandes/a-traiter', exigerSession, async (req, res) => {
+    const maintenant = new Date();
+    try {
+        // Les commandes qui peuvent etre a valider ou en retard : processing
+        // et completed. Le calcul tranche ensuite ; le reste ne peut pas
+        // etre concerne (statut-commande.js) et n'est pas lu.
+        const { rows } = await pool.query(
+            `SELECT o.id, o.numero_affiche, o.date_commande, o.date_paiement,
+                    o.statut, o.primo, o.paiement, o.transporteur, o.mode_livraison,
+                    o.tracking, o.total_cts, o.pays,
+                    o.client_id, c.nom AS client_nom, c.telephone AS client_telephone,
+                    COALESCE(
+                        (SELECT json_agg(json_build_object('ligne_id', l.id,
+                                                           'produit', l.produit,
+                                                           'quantite', l.quantite)
+                                         ORDER BY l.id)
+                           FROM lignes_commande l WHERE l.commande_id = o.id),
+                        '[]'::json) AS lignes,
+                    ${SQL_COLONNES_STATUT_CRM}
+               FROM commandes o
+               LEFT JOIN clients c ON c.id = o.client_id
+               ${SQL_JOINTURES_STATUT_CRM}
+              WHERE o.statut IN ('processing', 'completed')
+              ORDER BY o.date_commande ASC`
+        );
+        const enrichies = rows.map((o) => poserCrm(o, maintenant));
+        const aValider = enrichies
+            .filter((o) => o.crm.code === 'a_valider')
+            .sort((a, b) => (b.crm.avant_heure_limite ? 1 : 0) - (a.crm.avant_heure_limite ? 1 : 0)
+                || new Date(a.date_paiement ?? a.date_commande) - new Date(b.date_paiement ?? b.date_commande));
+        const retards = enrichies
+            .filter((o) => o.crm.retard_expedition !== null)
+            .sort((a, b) => a.crm.retard_expedition.prevu.localeCompare(b.crm.retard_expedition.prevu)
+                || new Date(a.date_commande) - new Date(b.date_commande));
+        const details = await detailsLivraison(aValider.map((o) => o.id));
+        for (const o of aValider) o.livraison = details.get(o.id) ?? null;
+        res.json({ a_valider: aValider, retards });
+    } catch (err) {
+        console.error('[commandes] a-traiter impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * GET /api/journal?date=AAAA-MM-JJ&action=&numero= — la vue « Historique »
+ * globale (C5). Les trois filtres sont facultatifs et combinables. Le jour
+ * est borne minuit-minuit heure de Paris, comme l'historique des taches.
+ */
+const LIMITE_JOURNAL = 300;
+app.get('/api/journal', exigerSession, async (req, res) => {
+    const date = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+        ? req.query.date : null;
+    const action = ACTIONS_JOURNAL.some((a) => a.valeur === req.query.action) ? req.query.action : null;
+    const numero = numeroSansEspaces(String(req.query.numero ?? '').trim()) || null;
+    try {
+        const { rows } = await pool.query(
+            `SELECT j.id, j.utilisateur, j.commande_id, j.commande_numero,
+                    j.action, j.motif, j.detail, j.cree_le,
+                    c.nom AS client_nom, o.client_id
+               FROM journal_actions j
+               LEFT JOIN commandes o ON o.id = j.commande_id
+               LEFT JOIN clients c ON c.id = o.client_id
+              WHERE ($1::date IS NULL
+                     OR (j.cree_le >= $1::date::timestamp AT TIME ZONE 'Europe/Paris'
+                         AND j.cree_le < ($1::date + 1)::timestamp AT TIME ZONE 'Europe/Paris'))
+                AND ($2::text IS NULL OR j.action = $2)
+                AND ($3::text IS NULL
+                     OR j.commande_numero ILIKE '%' || $4 || '%' ESCAPE '\\'
+                     OR j.commande_id     ILIKE '%' || $4 || '%' ESCAPE '\\')
+              ORDER BY j.cree_le DESC, j.id DESC
+              LIMIT $5`,
+            [date, action, numero, echapperLike(numero ?? ''), LIMITE_JOURNAL]
+        );
+        res.json({ actions: rows, tronque: rows.length >= LIMITE_JOURNAL });
+    } catch (err) {
+        console.error('[journal] lecture impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });

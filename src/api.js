@@ -135,6 +135,44 @@ export const lireCommandes = (filtres = {}) => {
     return appelerApi(`/api/commandes${chaine ? `?${chaine}` : ''}`);
 };
 
+// --- Validation par Jay, journal (lot C) --------------------------------
+//
+// Rien de tout ceci n'ecrit dans WooCommerce : l'etat vit dans
+// commandes_crm et journal_actions (migration 019). Chaque route rend la
+// commande enrichie (`commande.crm`) pour que la ligne se mette a jour
+// sans recharger la liste.
+
+/** « Valider » : la commande passe Prete a expedier, le probleme ouvert est leve. */
+export const validerCommande = (id) =>
+    appelerApi(`/api/commandes/${encodeURIComponent(id)}/valider`, { methode: 'POST' });
+
+/** Le bandeau « Annuler » et le bouton de l'historique. */
+export const remettreAValider = (id) =>
+    appelerApi(`/api/commandes/${encodeURIComponent(id)}/remettre-a-valider`, { methode: 'POST' });
+
+/** « Signaler un probleme » : { motif, detail }. La commande reste a valider. */
+export const signalerProbleme = (id, { motif, detail }) =>
+    appelerApi(`/api/commandes/${encodeURIComponent(id)}/signaler`, {
+        methode: 'POST', corps: { motif, detail },
+    });
+
+/** Le panneau d'une commande : commande enrichie, adresse, journal, notes. */
+export const lireDetailsCommande = (id) =>
+    appelerApi(`/api/commandes/${encodeURIComponent(id)}/details`);
+
+/** La tete de la file du jour : commandes a valider et expeditions en retard. */
+export const lireCommandesATraiter = () => appelerApi('/api/commandes/a-traiter');
+
+/** La vue « Historique » : { date, action, numero }, tous facultatifs. */
+export const lireJournal = ({ date, action, numero } = {}) => {
+    const p = new URLSearchParams();
+    if (date) p.set('date', date);
+    if (action) p.set('action', action);
+    if (numero) p.set('numero', numero);
+    const chaine = p.toString();
+    return appelerApi(`/api/journal${chaine ? `?${chaine}` : ''}`);
+};
+
 /**
  * Le catalogue : une variete, ses paliers de poids REELS.
  * Deduit de ce qui a ete vendu, il n'existe pas de table `produits`.

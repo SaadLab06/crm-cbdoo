@@ -206,7 +206,12 @@ GRANT SELECT ON TABLE
     -- mouvements_sav (migration 017) : le carnet des saisies Stock du
     -- SAV et leur etat d'envoi. Quatorzieme table. Ecrite par l'appli
     -- seule (section 7 ter), jamais par n8n.
-    public.mouvements_sav
+    public.mouvements_sav,
+    -- commandes_crm et journal_actions (migration 019, lot C du
+    -- 24/09/2026) : la validation des commandes par Jay et le journal de
+    -- ses actions. Ecrites par l'appli seule (section 7 quater).
+    public.commandes_crm,
+    public.journal_actions
 TO crm_web;
 
 
@@ -392,6 +397,20 @@ GRANT INSERT, UPDATE ON TABLE public.mouvements_sav TO crm_web;
 
 
 -- ---------------------------------------------------------------------
+-- 7 quater. commandes_crm : INSERT, UPDATE. journal_actions : INSERT seul.
+--    Ouvertes par la migration 019 (lot C, 24/09/2026). commandes_crm
+--    porte la validation de Jay et le probleme ouvert sur une commande :
+--    l'UPDATE sert a valider, remettre a valider, signaler, lever. Le
+--    statut CRM lui-meme n'est pas stocke, il se calcule a la lecture.
+--    journal_actions est l'historique des gestes de Jay : il s'allonge,
+--    il ne se corrige pas, donc INSERT et rien d'autre. Aucun DELETE sur
+--    les deux, la regle ne recoit aucune exception.
+-- ---------------------------------------------------------------------
+GRANT INSERT, UPDATE ON TABLE public.commandes_crm   TO crm_web;
+GRANT INSERT         ON TABLE public.journal_actions TO crm_web;
+
+
+-- ---------------------------------------------------------------------
 -- 8. Sequences : USAGE sur les neuf tables ou l'appli insere.
 --    Sans USAGE, un INSERT sur une colonne id en DEFAULT nextval(...) echoue
 --    avec « permission denied for sequence », alors meme que l'INSERT sur la
@@ -411,7 +430,8 @@ GRANT USAGE ON SEQUENCE
     public.renvois_id_seq,
     public.avis_id_seq,
     public.lignes_commande_id_seq,
-    public.mouvements_sav_id_seq
+    public.mouvements_sav_id_seq,
+    public.journal_actions_id_seq
 TO crm_web;
 
 

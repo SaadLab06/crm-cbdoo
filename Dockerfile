@@ -44,7 +44,7 @@ RUN npm ci
 # UNRESOLVED_IMPORT — et seulement dans l'image, jamais sur le poste, ou le
 # fichier est la. Arrive le 22/09/2026 avec composition-commande.js.
 COPY vite.config.js index.html sms-segments.js composition-commande.js mouvements-stock.js \
-     libelles-commande.js ./
+     libelles-commande.js config-metier.js statut-commande.js ./
 COPY src ./src
 RUN npm run build
 
@@ -106,7 +106,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 # casse pas le build, ca casse le demarrage du conteneur, en boucle.
 COPY --chown=node:node --chmod=644 server.js sms-segments.js \
      composition-commande.js catalogue-boutique.js mouvements-stock.js \
-     libelles-commande.js ./
+     libelles-commande.js config-metier.js statut-commande.js ./
 
 # PAS de --chmod ici, et c'est deliberé : --chmod s'applique aussi aux
 # REPERTOIRES, et un repertoire en 644 perd son bit d'execution, donc ne peut

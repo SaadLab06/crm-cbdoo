@@ -34,6 +34,23 @@ export function telephoneLisible(e164) {
 }
 
 /**
+ * Un telephone TEL QUE WOOCOMMERCE LE DONNE (webhook, adresse de
+ * livraison) — pas normalise par n8n, donc pas forcement en E.164 :
+ * « 0612345678 », « 06 12 34 56 78 », « +33612345678 »... On le rend
+ * lisible sans jamais le deformer : un numero francais a dix chiffres se
+ * groupe par deux, un E.164 passe par telephoneLisible, le reste s'affiche
+ * tel quel.
+ */
+export function telephoneBrutLisible(brut) {
+    if (!brut) return null;
+    const s = String(brut).trim();
+    if (s.startsWith('+')) return telephoneLisible(s.replace(/[\s.-]/g, '')) ?? s;
+    const chiffres = s.replace(/\D/g, '');
+    if (/^0\d{9}$/.test(chiffres)) return chiffres.replace(/(\d{2})(?=\d)/g, '$1 ').trim();
+    return s;
+}
+
+/**
  * Traduit clients.telephone_motif en une phrase comprehensible.
  *
  * Ces colonnes sont ecrites par n8n a la normalisation, jamais par l'appli.
@@ -384,6 +401,12 @@ export const tons = {
     // Plein, texte blanc : le seul ton qui ne soit pas un fond pale. Reserve
     // a « A completer » — voir palette.js.
     redVif: { bg: C.redVif, fg: '#FFFFFF', bd: C.redVif },
+    // Les tons du STATUT CRM (lot C, statut-commande.js) : « A valider » en
+    // jaune franc — c'est la pastille que Jay cherche —, « En attente » en
+    // gris, « Non validee » en gris barre.
+    jaune: { bg: C.jaune, fg: C.ink, bd: C.jauneLigne },
+    gris: { bg: '#EDEFEA', fg: C.soft, bd: C.line },
+    barre: { bg: '#EDEFEA', fg: C.soft, bd: C.line, barre: true },
 };
 
 

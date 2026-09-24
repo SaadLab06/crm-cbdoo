@@ -1,0 +1,152 @@
+// Le panneau « Notes et historique » d'une commande — lots C5 et D.
+//
+// Sous la ligne, comme le panneau de modification. Il montre :
+//   - l'etat CRM : validee le..., par..., avec « Remettre a valider » ;
+//     le probleme ouvert, s'il y en a un ;
+//   - l'adresse et la note client (dernier webhook) — pour une commande
+//     qui n'est plus a valider, c'est ici qu'on les retrouve ;
+//   - LES NOTES CRM (lot D) : saisie en haut, toujours ouverte — ce qui
+//     ajoute est toujours disponible —, puis la liste de la plus recente
+//     a la plus ancienne, avec le badge du mouvement de stock associe ;
+//   - LE JOURNAL des actions de Jay sur cette commande (C5).
+//
+// Tout ce qu'il ecrit passe par des routes qui rendent la commande
+// enrichie : la ligne au-dessus se met a jour par `surMiseAJour`.
+
+import { useCallback, useEffect, useState } from 'react';
+import { C, font } from './palette.js';
+import { lireDetailsCommande, remettreAValider } from './api.js';
+import { Badge, BoutonSecondaire, Vide } from './composants.jsx';
+import { dateHeure } from './format.js';
+import { AdresseLivraison, NoteClient } from './ValidationCommande.jsx';
+import { libelleAction } from '../statut-commande.js';
+
+export default function PanneauCommande({ commande, surMiseAJour, surFermer, surErreurDonnees }) {
+    const [details, setDetails] = useState(null);
+    const [echec, setEchec] = useState(false);
+    const [erreurAction, setErreurAction] = useState(null);
+    const [enCours, setEnCours] = useState(false);
+
+    const charger = useCallback(async () => {
+        try {
+            const d = await lireDetailsCommande(commande.id);
+            setDetails(d);
+            setEchec(false);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setEchec(true);
+        }
+    }, [commande.id, surErreurDonnees]);
+
+    useEffect(() => { charger(); }, [charger]);
+
+    async function remettre() {
+        setEnCours(true);
+        setErreurAction(null);
+        try {
+            const r = await remettreAValider(commande.id);
+            surMiseAJour(r.commande);
+            await charger();
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setErreurAction(err.message || 'La commande n’a pas pu être remise à valider.');
+        } finally {
+            setEnCours(false);
+        }
+    }
+
+    const crm = commande.crm;
+
+    return (
+        <div style={styles.panneau}>
+            <div style={styles.titreLigne}>
+                <div style={styles.titre}>Notes et historique</div>
+                <BoutonSecondaire onClick={surFermer}>Fermer</BoutonSecondaire>
+            </div>
+
+            {/* L'etat CRM, et le geste inverse de la validation. */}
+            {crm && (
+                <div style={styles.etat}>
+                    <Badge ton={crm.ton}>{crm.texte}</Badge>
+                    {crm.validee_le && (
+                        <span style={styles.etatTexte}>
+                            validée le {dateHeure(crm.validee_le)}
+                        </span>
+                    )}
+                    {crm.validee_le && crm.slug === 'processing' && (
+                        <BoutonSecondaire onClick={remettre} disabled={enCours}>
+                            {enCours ? 'En cours…' : 'Remettre à valider'}
+                        </BoutonSecondaire>
+                    )}
+                    {crm.probleme && (
+                        <span style={styles.probleme}>
+                            <Badge ton="amber">Problème</Badge> {crm.probleme.texte}
+                            {crm.probleme.detail && <> — {crm.probleme.detail}</>}
+                        </span>
+                    )}
+                    {erreurAction && <span style={styles.erreur}>{erreurAction}</span>}
+                </div>
+            )}
+
+            {echec && (
+                <Vide>Les détails de cette commande n’ont pas pu être lus — réessayez.</Vide>
+            )}
+            {!echec && details === null && <Vide>Chargement…</Vide>}
+
+            {!echec && details !== null && (
+                <>
+                    {crm?.code !== 'a_valider' && (
+                        <div style={styles.colonnes}>
+                            <AdresseLivraison livraison={details.livraison} telephoneFiche={commande.client_telephone} />
+                            <div style={{ flex: '1 1 280px' }}>
+                                <NoteClient texte={details.livraison?.note_client ?? null} />
+                            </div>
+                        </div>
+                    )}
+
+                    <div style={styles.sousTitre}>Historique des actions</div>
+                    {details.journal.length === 0
+                        ? <div style={styles.vide}>Aucune action enregistrée sur cette commande.</div>
+                        : <ul style={styles.journal}>
+                            {details.journal.map((j) => (
+                                <li key={j.id} style={styles.action}>
+                                    <span style={styles.quand}>{dateHeure(j.cree_le)}</span>
+                                    <Badge ton={tonAction(j.action)}>{libelleAction(j.action)}</Badge>
+                                    <span style={styles.qui}>{j.utilisateur}</span>
+                                    {j.detail && <span style={styles.detail}>{j.detail}</span>}
+                                </li>
+                            ))}
+                          </ul>}
+                </>
+            )}
+        </div>
+    );
+}
+
+export function tonAction(action) {
+    return {
+        validation: 'sage', remise_a_valider: 'amber', signalement: 'amber',
+        note: 'blue', mouvement_stock: 'ink',
+    }[action] ?? 'ink';
+}
+
+const styles = {
+    panneau: { padding: '16px 20px', background: '#FBFCFA', borderTop: `1px solid ${C.sageLine}` },
+    titreLigne: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 10 },
+    titre: { font: `700 17px ${font}`, color: C.ink },
+    etat: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 12 },
+    etatTexte: { font: `13.5px ${font}`, color: C.soft },
+    probleme: { font: `13.5px ${font}`, color: C.amber, display: 'inline-flex', gap: 6, alignItems: 'center' },
+    erreur: { font: `13.5px ${font}`, color: C.red },
+    colonnes: { display: 'flex', gap: 24, flexWrap: 'wrap', marginBottom: 14 },
+    sousTitre: {
+        fontSize: 11.5, textTransform: 'uppercase', letterSpacing: '0.06em',
+        color: C.soft, fontWeight: 700, margin: '16px 0 8px',
+    },
+    vide: { font: `italic 13px ${font}`, color: C.soft },
+    journal: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 6 },
+    action: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', font: `13.5px ${font}` },
+    quand: { color: C.soft, whiteSpace: 'nowrap', minWidth: 120 },
+    qui: { color: C.soft },
+    detail: { color: C.ink },
+};

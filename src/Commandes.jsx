@@ -16,6 +16,10 @@ import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire } from './co
 import {
     cleJour, jourLong, heureCourte, euros, statutCommande, numeroCommandeLisible,
 } from './format.js';
+import ValidationCommande, { recemmentValidee } from './ValidationCommande.jsx';
+import PanneauCommande from './PanneauCommande.jsx';
+// Le statut CRM : memes codes, libelles et couleurs que le serveur.
+import { STATUTS_CRM } from '../statut-commande.js';
 import {
     ancrage, memoriserDepart, useRetourEnPlace, filtresMemorises, memoriserFiltres,
 } from './navigation.js';
@@ -36,7 +40,7 @@ const MAX_GRAMMES_AJOUT = 50;
 // Les filtres de l'ecran, avec leur valeur « pas de filtre ». Memorises
 // entre deux visites (navigation.js) : Jay retrouve sa page et ses filtres
 // au retour d'une fiche.
-const FILTRES_VIDES = { q: '', periode: 'tout', paiement: '', livraison: '', page: 1 };
+const FILTRES_VIDES = { q: '', periode: 'tout', paiement: '', livraison: '', statut: '', retard: false, page: 1 };
 const PERIODES = [
     { valeur: 'tout', texte: 'Tout' },
     { valeur: 'aujourdhui', texte: 'Aujourd’hui' },
@@ -47,12 +51,17 @@ const PERIODES = [
 /** « 1 234 commandes » — l'espace fine des milliers vient de fr-FR. */
 const nombreCommandes = (n) => `${n.toLocaleString('fr-FR')} commande${n > 1 ? 's' : ''}`;
 
-export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDonnees }) {
+export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDonnees, cible }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(false);
     const [catalogue, setCatalogue] = useState(null);
-    const [ouvert, setOuvert] = useState(null);
-    const [filtres, setFiltres] = useState(() => filtresMemorises('commandes', FILTRES_VIDES));
+    // Le panneau ouvert sous une ligne : { id, quoi: 'modifier' | 'details' } ou null.
+    const [ouvert, setOuvert] = useState(() => (cible ? { id: cible.id, quoi: 'details' } : null));
+    // `cible` : une commande visee depuis un autre ecran (file du jour) —
+    // on cherche son numero et on ouvre son panneau. Pas memorise.
+    const [filtres, setFiltres] = useState(() => (cible
+        ? { ...FILTRES_VIDES, q: String(cible.numero ?? cible.id) }
+        : filtresMemorises('commandes', FILTRES_VIDES)));
 
     useEffect(() => { memoriserFiltres('commandes', filtres); }, [filtres]);
 
@@ -62,7 +71,20 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
         setFiltres((f) => (champ === 'page' ? { ...f, page: valeur } : { ...f, [champ]: valeur, page: 1 }));
     }
     const filtreActif = filtres.q.trim() !== '' || filtres.periode !== 'tout'
-        || filtres.paiement !== '' || filtres.livraison !== '';
+        || filtres.paiement !== '' || filtres.livraison !== '' || filtres.statut !== '' || filtres.retard;
+
+    // Une commande rendue par le serveur apres un geste (validation,
+    // signalement...) remplace sa ligne : la colonne statut et le bloc se
+    // mettent a jour sans recharger. Les compteurs des pastilles, eux,
+    // seront justes au prochain chargement — ils se rechargent quand le
+    // bandeau d'annulation expire.
+    const remplacer = useCallback((commande) => {
+        setDonnees((d) => d && {
+            ...d,
+            commandes: d.commandes.map((o) => (o.id === commande.id
+                ? { ...o, ...commande, livraison: o.livraison } : o)),
+        });
+    }, []);
 
     const charger = useCallback(() => lireCommandes({ ...filtres, q: filtres.q.trim() })
         .then((d) => { setDonnees(d); setEchec(false); })
@@ -164,6 +186,42 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
                 </select>
             </div>
 
+            {/* LES PASTILLES DE STATUT CRM (lot C), avec compteur, et
+                « Expedition en retard » en rouge des qu'il y en a une.
+                Les compteurs viennent du serveur et portent sur ce que
+                les AUTRES filtres retiennent. */}
+            {donnees?.compteurs && (
+                <div style={styles.pastilles} role="tablist" aria-label="Statut CRM">
+                    <button
+                        type="button" role="tab" aria-selected={filtres.statut === '' && !filtres.retard}
+                        onClick={() => setFiltres((f) => ({ ...f, statut: '', retard: false, page: 1 }))}
+                        style={{ ...styles.pastille, ...(filtres.statut === '' && !filtres.retard ? styles.pastilleActive : null) }}
+                    >Tous les statuts</button>
+                    {STATUTS_CRM.map((st) => (
+                        <button
+                            key={st.code} type="button" role="tab"
+                            aria-selected={filtres.statut === st.code}
+                            onClick={() => setFiltres((f) => ({ ...f, statut: f.statut === st.code ? '' : st.code, page: 1 }))}
+                            style={{ ...styles.pastille, ...(filtres.statut === st.code ? styles.pastilleActive : null) }}
+                        >
+                            <span style={{ ...styles.point, background: couleurPoint(st.ton) }} aria-hidden="true" />
+                            {st.texte} <span style={styles.pastilleCompte}>({donnees.compteurs.statuts[st.code] ?? 0})</span>
+                        </button>
+                    ))}
+                    <button
+                        type="button" role="tab" aria-selected={filtres.retard}
+                        onClick={() => setFiltres((f) => ({ ...f, retard: !f.retard, page: 1 }))}
+                        style={{
+                            ...styles.pastille,
+                            ...(donnees.compteurs.retard > 0 ? styles.pastilleRetard : null),
+                            ...(filtres.retard ? styles.pastilleRetardActive : null),
+                        }}
+                    >
+                        Expédition en retard <span style={styles.pastilleCompte}>({donnees.compteurs.retard})</span>
+                    </button>
+                </div>
+            )}
+
             {pagination}
 
             {echec && (
@@ -190,6 +248,7 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
                             <table style={styles.tableau}>
                                 <thead>
                                     <tr>
+                                        <Th>Statut</Th>
                                         <Th>N°</Th>
                                         <Th>Heure</Th>
                                         <Th>Client</Th>
@@ -197,8 +256,7 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
                                         <Th> </Th>
                                         <Th>Total</Th>
                                         <Th>Paiement</Th>
-                                        <Th>Transporteur</Th>
-                                        <Th>Statut</Th>
+                                        <Th>Livraison</Th>
                                     </tr>
                                 </thead>
                                 <tbody>
@@ -226,11 +284,12 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
                                                 surOuvrirFiche={surOuvrirFiche}
                                                 surOuvrirStock={surOuvrirStock}
                                                 catalogue={catalogue}
-                                                ouvert={ouvert === o.id}
-                                                surBasculer={() =>
-                                                    setOuvert(ouvert === o.id ? null : o.id)}
+                                                ouvert={ouvert?.id === o.id ? ouvert.quoi : null}
+                                                surOuvrir={(quoi) => setOuvert(
+                                                    ouvert?.id === o.id && ouvert.quoi === quoi ? null : { id: o.id, quoi })}
                                                 surEnregistre={() => { setOuvert(null); charger(); }}
                                                 surRecharger={charger}
+                                                surMiseAJour={remplacer}
                                                 surErreurDonnees={surErreurDonnees}
                                             />
                                         );
@@ -278,22 +337,62 @@ function Pagination({ page, pages, total, surAller }) {
     );
 }
 
+const NB_COLONNES = 9;
+
+/** La couleur du point d'une pastille de statut, depuis son ton. */
+function couleurPoint(ton) {
+    return {
+        jaune: C.jaune, blue: C.blue, ink: C.soft, sage: C.forest, gris: C.line, barre: C.line,
+    }[ton] ?? C.soft;
+}
+
+/** « prevue le 24/09 » depuis 'AAAA-MM-JJ'. */
+const jourCourt = (cle) => (cle ? `${cle.slice(8, 10)}/${cle.slice(5, 7)}` : '');
+
 function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalogue, ouvert,
-                         enTeteJour, surBasculer, surEnregistre, surRecharger, surErreurDonnees }) {
-    // Un statut inconnu s'affiche BRUT en ton neutre. Les statuts du prototype
-    // « Retour transporteur » et « En attente relais » viennent du Lot 5, non
-    // livre : on n'invente aucune valeur absente de la base.
-    const statut = statutCommande(commande.statut);
+                         enTeteJour, surOuvrir, surEnregistre, surRecharger, surMiseAJour,
+                         surErreurDonnees }) {
+    // Le statut WOO, brut, reste visible au survol de la pastille CRM. Un
+    // statut inconnu s'affiche BRUT en ton neutre (regle de format.js).
+    const statutWoo = statutCommande(commande.statut);
+    const crm = commande.crm;
     const lignes = commande.lignes ?? [];
+    const retard = crm?.retard_expedition ?? null;
+    // Le bloc de validation, sous la ligne, sans clic : a valider, ou
+    // validee a l'instant (bandeau « Annuler »).
+    const blocValidation = crm && (crm.code === 'a_valider' || recemmentValidee(commande));
 
     return (
         <>
             {enTeteJour && (
                 <tr>
-                    <td colSpan={9} style={styles.enTeteJour}>{enTeteJour}</td>
+                    <td colSpan={NB_COLONNES} style={styles.enTeteJour}>{enTeteJour}</td>
                 </tr>
             )}
-            <tr {...ancrage('commandes', commande.id)}>
+            <tr {...ancrage('commandes', commande.id)}
+                style={crm?.code === 'a_valider' ? styles.ligneAValider : undefined}>
+                {/* LA COLONNE STATUT CRM (lot C), tout a gauche : la pastille
+                    coloree, le statut Woo brut au survol, et les badges qui
+                    precisent (Probleme, Anomalie, non confirme, statut
+                    inconnu). Le retard d'expedition est un badge ROUGE
+                    PLEIN, quel que soit le statut. */}
+                <Td style={styles.celluleStatut}>
+                    {crm
+                        ? <Badge ton={crm.ton} title={`Statut WooCommerce : ${crm.slug || '(vide)'}`}>{crm.texte}</Badge>
+                        : <Badge ton={statutWoo.ton}>{statutWoo.texte}</Badge>}
+                    {(crm?.badges ?? []).map((b, i) => (
+                        <div key={i} style={styles.sousBadge}><Badge ton={b.ton}>{b.texte}</Badge></div>
+                    ))}
+                    {retard && (
+                        <div style={styles.sousBadge}>
+                            <Badge ton="redVif" title={`Jour d’expédition prévu : ${retard.prevu}`}
+                                style={{ whiteSpace: 'normal', display: 'inline-block', lineHeight: 1.35 }}>
+                                Expédition en retard · prévue le {jourCourt(retard.prevu)}
+                            </Badge>
+                        </div>
+                    )}
+                </Td>
+
                 {/* LE NUMERO EST L'ELEMENT DOMINANT DE LA LIGNE : gras, nettement
                     plus gros, groupe par deux chiffres (45 73 08) — c'est ce que
                     Jay lit au client ou tape dans WooCommerce. Affichage
@@ -318,7 +417,7 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
                         : <span style={styles.sansFiche}>Aucune fiche client</span>}
                 </Td>
 
-                <Td>
+                <Td style={styles.celluleProduits}>
                     {/* UNE PUCE PAR PRODUIT, la quantite en gras en tete :
                         « 2 × Fleur Amnesia 5 g ». Jamais un bloc de texte. */}
                     {lignes.length === 0
@@ -332,16 +431,28 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
                           </ul>}
                 </Td>
 
-                {/* Entre Produits et Total, comme demande. */}
+                {/* Entre Produits et Total, comme demande : « Modifier la
+                    commande » (panneau de Saad) et, dessous, « Notes et
+                    historique » (lot C / D). Un seul panneau ouvert a la fois. */}
                 <Td style={{ whiteSpace: 'nowrap' }}>
-                    <button
-                        type="button"
-                        onClick={surBasculer}
-                        aria-expanded={ouvert}
-                        style={{ ...styles.boutonModifier, ...(ouvert ? styles.boutonModifierOuvert : null) }}
-                    >
-                        {ouvert ? 'Fermer' : 'Modifier la commande'}
-                    </button>
+                    <div style={styles.boutonsLigne}>
+                        <button
+                            type="button"
+                            onClick={() => surOuvrir('modifier')}
+                            aria-expanded={ouvert === 'modifier'}
+                            style={{ ...styles.boutonModifier, ...(ouvert === 'modifier' ? styles.boutonModifierOuvert : null) }}
+                        >
+                            {ouvert === 'modifier' ? 'Fermer' : 'Modifier la commande'}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => surOuvrir('details')}
+                            aria-expanded={ouvert === 'details'}
+                            style={{ ...styles.boutonDetails, ...(ouvert === 'details' ? styles.boutonModifierOuvert : null) }}
+                        >
+                            {ouvert === 'details' ? 'Fermer' : 'Notes et historique'}
+                        </button>
+                    </div>
                 </Td>
 
                 <Td style={{ whiteSpace: 'nowrap', fontWeight: 600 }}>
@@ -368,19 +479,46 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
                     )}
                 </Td>
 
-                <Td><Badge ton={statut.ton}>{statut.texte}</Badge></Td>
             </tr>
 
-            {ouvert && (
+            {blocValidation && (
                 <tr>
-                    <td colSpan={9} style={styles.celluleP}>
+                    <td colSpan={NB_COLONNES} style={styles.celluleValidation}>
+                        <ValidationCommande
+                            commande={commande}
+                            surMiseAJour={surMiseAJour}
+                            surTermine={surRecharger}
+                            surAjouterNote={() => surOuvrir('details')}
+                            surErreurDonnees={surErreurDonnees}
+                        />
+                    </td>
+                </tr>
+            )}
+
+            {ouvert === 'modifier' && (
+                <tr>
+                    <td colSpan={NB_COLONNES} style={styles.celluleP}>
                         <PanneauModification
                             commande={commande}
                             catalogue={catalogue}
                             surOuvrirStock={surOuvrirStock}
-                            surAnnuler={surBasculer}
+                            surAnnuler={() => surOuvrir('modifier')}
                             surEnregistre={surEnregistre}
                             surRecharger={surRecharger}
+                            surErreurDonnees={surErreurDonnees}
+                        />
+                    </td>
+                </tr>
+            )}
+
+            {ouvert === 'details' && (
+                <tr>
+                    <td colSpan={NB_COLONNES} style={styles.celluleP}>
+                        <PanneauCommande
+                            commande={commande}
+                            surMiseAJour={surMiseAJour}
+                            surOuvrirStock={surOuvrirStock}
+                            surFermer={() => surOuvrir('details')}
                             surErreurDonnees={surErreurDonnees}
                         />
                     </td>
@@ -929,7 +1067,7 @@ function preparerSuiteSav(groupes, grammesDe, ajouts, horsPoids, retires, entree
 const totalGrammes = (lignes) => lignes.reduce((s, l) => s + l.grammage * l.quantite, 0);
 
 const styles = {
-    page: { maxWidth: 1180, margin: '0 auto', padding: '28px 24px 48px' },
+    page: { maxWidth: 1320, margin: '0 auto', padding: '28px 24px 48px' },
     attente: { color: C.soft, padding: 40, textAlign: 'center' },
     attentePanneau: { color: C.soft, fontSize: 13.5, marginBottom: 12 },
     etat: { fontSize: 13, color: C.soft, margin: '10px 2px' },
@@ -991,11 +1129,26 @@ const styles = {
     absent: { color: C.soft, fontSize: 12.5 },
 
     boutonModifier: {
-        font: `600 13px ${font}`, color: C.forest, background: C.sage,
+        font: `600 12.5px ${font}`, color: C.forest, background: C.sage,
         border: `1px solid ${C.sageLine}`, borderRadius: 8,
-        padding: '7px 11px', cursor: 'pointer',
+        padding: '6px 10px', cursor: 'pointer', whiteSpace: 'nowrap',
     },
     boutonModifierOuvert: { background: C.forest, color: '#FFFFFF', borderColor: C.forest },
+    boutonDetails: {
+        font: `600 12.5px ${font}`, color: C.forest, background: 'transparent',
+        border: `1px solid ${C.sageLine}`, borderRadius: 8,
+        padding: '6px 10px', cursor: 'pointer', whiteSpace: 'nowrap',
+    },
+    boutonsLigne: { display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'stretch' },
+    // La colonne statut CRM (lot C).
+    celluleStatut: { minWidth: 140, maxWidth: 190 },
+    celluleProduits: { minWidth: 220 },
+    sousBadge: { marginTop: 5 },
+    ligneAValider: { background: '#FFFDF2' },
+    celluleValidation: { padding: '0 14px 12px', borderBottom: `1px solid ${C.line}`, background: '#FFFDF2' },
+    point: { display: 'inline-block', width: 9, height: 9, borderRadius: 999, marginRight: 7, verticalAlign: 'middle' },
+    pastilleRetard: { color: C.redVif, borderColor: C.redVif, fontWeight: 700 },
+    pastilleRetardActive: { background: C.redVif, borderColor: C.redVif, color: '#FFFFFF' },
 
     celluleP: { padding: 0, borderBottom: `1px solid ${C.line}` },
     panneau: { padding: '18px 20px', background: '#FBFCFA', borderTop: `1px solid ${C.sageLine}` },
