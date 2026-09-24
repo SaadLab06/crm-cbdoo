@@ -13,7 +13,9 @@ import { useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
 import { lireCommandes, lireProduits, modifierCommande, lireExportCommande } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide } from './composants.jsx';
-import { dateCourte, euros, statutCommande } from './format.js';
+import {
+    cleJour, jourLong, heureCourte, euros, statutCommande, numeroCommandeLisible,
+} from './format.js';
 import { ancrage, memoriserDepart, useRetourEnPlace } from './navigation.js';
 // MEME code que le serveur, sur le modele de sms-segments.js : l'apercu
 // montre exactement ce qui sera construit, il ne peut pas en diverger.
@@ -96,7 +98,7 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
                                 <thead>
                                     <tr>
                                         <Th>N°</Th>
-                                        <Th>Date</Th>
+                                        <Th>Heure</Th>
                                         <Th>Client</Th>
                                         <Th>Produits</Th>
                                         <Th> </Th>
@@ -107,22 +109,35 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {commandes.map((o, rang) => (
-                                        <LigneCommande
-                                            key={o.id}
-                                            commande={o}
-                                            rang={rang}
-                                            surOuvrirFiche={surOuvrirFiche}
-                                            surOuvrirStock={surOuvrirStock}
-                                            catalogue={catalogue}
-                                            ouvert={ouvert === o.id}
-                                            surBasculer={() =>
-                                                setOuvert(ouvert === o.id ? null : o.id)}
-                                            surEnregistre={() => { setOuvert(null); charger(); }}
-                                            surRecharger={charger}
-                                            surErreurDonnees={surErreurDonnees}
-                                        />
-                                    ))}
+                                    {/* REGROUPEMENT PAR JOUR (lot A, 24/09/2026).
+                                        Le serveur rend la liste du plus recent
+                                        au plus ancien : un en-tete de jour
+                                        s'insere a chaque changement de journee
+                                        (heure de Paris, cleJour), et les lignes
+                                        gardent l'heure seule. La colonne Date a
+                                        disparu — elle est dans l'en-tete. */}
+                                    {commandes.map((o, rang) => {
+                                        const jour = cleJour(o.date_commande);
+                                        const nouveauJour = rang === 0
+                                            || jour !== cleJour(commandes[rang - 1].date_commande);
+                                        return (
+                                            <LigneCommande
+                                                key={o.id}
+                                                commande={o}
+                                                rang={rang}
+                                                enTeteJour={nouveauJour ? jourLong(o.date_commande) : null}
+                                                surOuvrirFiche={surOuvrirFiche}
+                                                surOuvrirStock={surOuvrirStock}
+                                                catalogue={catalogue}
+                                                ouvert={ouvert === o.id}
+                                                surBasculer={() =>
+                                                    setOuvert(ouvert === o.id ? null : o.id)}
+                                                surEnregistre={() => { setOuvert(null); charger(); }}
+                                                surRecharger={charger}
+                                                surErreurDonnees={surErreurDonnees}
+                                            />
+                                        );
+                                    })}
                                 </tbody>
                             </table>
                         </div>
@@ -135,7 +150,7 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
 }
 
 function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalogue, ouvert,
-                         surBasculer, surEnregistre, surRecharger, surErreurDonnees }) {
+                         enTeteJour, surBasculer, surEnregistre, surRecharger, surErreurDonnees }) {
     // Un statut inconnu s'affiche BRUT en ton neutre. Les statuts du prototype
     // « Retour transporteur » et « En attente relais » viennent du Lot 5, non
     // livre : on n'invente aucune valeur absente de la base.
@@ -144,13 +159,22 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
 
     return (
         <>
+            {enTeteJour && (
+                <tr>
+                    <td colSpan={9} style={styles.enTeteJour}>{enTeteJour}</td>
+                </tr>
+            )}
             <tr {...ancrage('commandes', commande.id)}>
-                <Td style={{ fontFamily: mono, fontSize: 12.5, fontWeight: 600 }}>
-                    {commande.numero_affiche ?? commande.id}
+                {/* LE NUMERO EST L'ELEMENT DOMINANT DE LA LIGNE : gras, nettement
+                    plus gros, groupe par deux chiffres (45 73 08) — c'est ce que
+                    Jay lit au client ou tape dans WooCommerce. Affichage
+                    seulement, voir numeroCommandeLisible. */}
+                <Td style={styles.numero}>
+                    {numeroCommandeLisible(commande.numero_affiche ?? commande.id)}
                     {commande.primo && <div style={styles.primo}>1<sup>re</sup> commande</div>}
                 </Td>
 
-                <Td style={{ whiteSpace: 'nowrap' }}>{dateCourte(commande.date_commande)}</Td>
+                <Td style={styles.heure}>{heureCourte(commande.date_commande)}</Td>
 
                 <Td>
                     {commande.client_id
@@ -166,13 +190,17 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
                 </Td>
 
                 <Td>
+                    {/* UNE PUCE PAR PRODUIT, la quantite en gras en tete :
+                        « 2 × Fleur Amnesia 5 g ». Jamais un bloc de texte. */}
                     {lignes.length === 0
                         ? <span style={styles.absent}>—</span>
-                        : lignes.map((l, i) => (
-                            <div key={i} style={styles.produit}>
-                                {l.quantite} × {l.produit}
-                            </div>
-                        ))}
+                        : <ul style={styles.produits}>
+                            {lignes.map((l, i) => (
+                                <li key={i} style={styles.produit}>
+                                    <strong>{l.quantite} ×</strong> {l.produit}
+                                </li>
+                            ))}
+                          </ul>}
                 </Td>
 
                 {/* Entre Produits et Total, comme demande. */}
@@ -248,7 +276,7 @@ function PanneauModification({ commande, catalogue, surOuvrirStock, surAnnuler, 
     // COMMANDE EXPORTEE : AVERTISSEMENT, PAS DE BLOCAGE (Karol, 23/09/2026 —
     // DECISIONS-stock.md, D3). Le colis est peut-etre deja prepare, et
     // l'export a deja compte la commande : ce que Jay ajoute ici doit AUSSI
-    // etre saisi dans Stock SAV en « Cadeau ou ajout » (-), ce qu'il retire
+    // etre saisi dans Stock SAV en « Ajout » (-), ce qu'il retire
     // en « Annulation partielle » (+). Sinon le stock sera faux. Apres la
     // validation, le panneau reste ouvert et propose ces saisies
     // PREREMPLIES ; c'est Jay qui les valide, dans l'onglet Stock.
@@ -439,7 +467,7 @@ function PanneauModification({ commande, catalogue, surOuvrirStock, surAnnuler, 
                                     numero_commande: commande.numero_affiche ?? commande.id,
                                     lignes_catalogue: suite.ajouts,
                                 })}>
-                                Saisir « Cadeau ou ajout » (− {totalGrammes(suite.ajouts)} g)
+                                Saisir « Ajout » (− {totalGrammes(suite.ajouts)} g)
                             </button>
                         )}
                         {suite.retraits.length > 0 && (
@@ -470,7 +498,7 @@ function PanneauModification({ commande, catalogue, surOuvrirStock, surAnnuler, 
                     <strong>Commande déjà exportée</strong> — le colis est peut-être déjà
                     préparé. Vous pouvez modifier, mais le stock ne le saura pas tout seul :
                     si vous <strong>ajoutez</strong> un produit, faites aussi la saisie Stock
-                    SAV « Cadeau ou ajout » (−) ; si vous <strong>retirez</strong> un produit
+                    SAV « Ajout » (−) ; si vous <strong>retirez</strong> un produit
                     qui ne partira pas, faites aussi « Annulation partielle » (+). Sinon le
                     stock sera faux. Les deux vous seront proposées, préremplies, après
                     Valider.
@@ -480,7 +508,7 @@ function PanneauModification({ commande, catalogue, surOuvrirStock, surAnnuler, 
                 <div style={styles.exportInconnu}>
                     L’état d’export de la commande n’a pas pu être vérifié
                     ({exportation.detail}). Si elle est déjà exportée, un ajout se saisit
-                    aussi en Stock SAV « Cadeau ou ajout », un retrait en « Annulation
+                    aussi en Stock SAV « Ajout », un retrait en « Annulation
                     partielle ».
                 </div>
             )}
@@ -776,6 +804,17 @@ const styles = {
         textDecoration: 'underline', textUnderlineOffset: 3,
     },
     sansFiche: { color: C.amber, fontSize: 12.5 },
+    // Le numero : gras, 20 px de chasse fixe contre 13,5 pour le reste de la
+    // ligne. Meme logique que le telephone en 22 px sur la file du jour —
+    // ce que Jay lit a voix haute doit se voir sans chercher.
+    numero: { font: `700 20px ${mono}`, letterSpacing: '0.02em', whiteSpace: 'nowrap', color: C.ink },
+    // L'heure seule, discrete : la date est dans l'en-tete du jour.
+    heure: { whiteSpace: 'nowrap', color: C.soft, fontSize: 12.5 },
+    enTeteJour: {
+        padding: '16px 14px 8px', fontSize: 14.5, fontWeight: 700, color: C.forestDark,
+        background: C.paper, borderBottom: `1px solid ${C.line}`,
+    },
+    produits: { margin: 0, paddingLeft: 16 },
     produit: { fontSize: 13, lineHeight: 1.5 },
     primo: { fontSize: 11, color: C.blue, fontWeight: 600, marginTop: 3 },
     tracking: { fontFamily: mono, fontSize: 11.5, color: C.soft, marginTop: 3 },

@@ -94,21 +94,11 @@ export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
                 }
             />
 
-            {/* Ce que l'ecran montre, dit une fois, en haut. Sans cette
-                phrase, un colis livre ce matin et absent de la liste se lit
-                comme une donnee perdue. */}
-            <p style={styles.chapeau}>
-                Les colis expédiés qui ne sont pas encore arrivés. Un colis
-                disparaît de cette liste dès que le transporteur le déclare
-                livré. Triés du plus ancien départ au plus récent.
-                {' '}Colissimo ne remonte que l’état de la commande, sans le
-                détail des scans : ses lignes affichent « En acheminement »
-                jusqu’à la livraison.
-                {' '}Le pays de livraison est là pour que l’ancienneté ait un
-                sens — trois jours n’ont pas la même valeur pour Lille et
-                pour Barcelone. C’est à vous d’en juger : l’écran ne signale
-                aucun retard.
-            </p>
+            {/* AUCUN TEXTE D'AIDE SUR LA PAGE (lot A, 24/09/2026) : le
+                paragraphe d'explication a ete retire, l'ecran est
+                minimaliste. Ce qu'il disait — un colis livre quitte la liste,
+                Colissimo n'a pas le detail des scans — reste vrai et vit dans
+                l'en-tete de ce fichier. */}
 
             {/* LA BASCULE DE L'AGE, ET RIEN D'AUTRE. Elle ne concerne PAS
                 les lignes barrees, qui restent visibles en permanence, en
@@ -265,8 +255,8 @@ function Ligne({ colis, surOuvrirFiche, surBasculerEcarte }) {
                 {sansSuiviDetaille
                     /* « En acheminement » et non « suivi non detaille » :
                        Jay lit un ETAT, pas une limite technique du plugin.
-                       L'explication reste dans la phrase d'introduction, ou
-                       elle se lit une fois au lieu d'une fois par ligne. */
+                       L'explication est dans l'en-tete de ce fichier, plus
+                       a l'ecran (lot A : aucun texte d'aide sur la page). */
                     ? <span style={styles.absent}>En acheminement</span>
                     : evenement
                         ? <>
@@ -311,10 +301,6 @@ const styles = {
     // ligne, pas une colonne de plus.
     fidelite: { display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 },
     compte: { font: `600 13px ${font}`, color: C.soft },
-    chapeau: {
-        margin: '0 0 18px', font: `400 14px ${font}`, color: C.soft,
-        maxWidth: 720, lineHeight: 1.5,
-    },
     debordement: { overflowX: 'auto' },
     tableau: { width: '100%', borderCollapse: 'collapse' },
     mono: { font: `500 13px ${mono}` },

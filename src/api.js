@@ -237,6 +237,14 @@ export const modifierRenvoi = (id, champs) =>
 export const supprimerRenvoi = (id) =>
     appelerApi(`/api/renvois/${id}`, { methode: 'DELETE' });
 
+/**
+ * Le client d'une commande, par son numero — pour remplir le nom tout seul
+ * dans le formulaire Renvois. Table locale seulement, pas de webhook.
+ * `{ trouvee: false }` est une reponse normale pendant la frappe.
+ */
+export const lireClientDeCommande = (numero) =>
+    appelerApi(`/api/commandes/client?numero=${encodeURIComponent(numero)}`);
+
 // --- Avis ------------------------------------------------------------
 //
 // Trois sources, deux chemins d'entree, et AUCUN rattachement automatique.

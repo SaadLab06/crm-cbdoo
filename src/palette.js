@@ -22,6 +22,11 @@ export const C = {
     amberBg: '#F7ECDA',
     red: '#B03A2E',        // erreur
     redBg: '#F8E6E3',
+    // ROUGE VIF — reserve a la priorite de la direction : les taches « A
+    // completer » de la file du jour (lot A, 24/09/2026). Plus franc que
+    // `red`, qui dit « erreur » : ici on dit « fais ca d'abord ».
+    redVif: '#D71920',
+    redVifBg: '#FFF2F1',
     blue: '#2C5FA8',
     blueBg: '#E4ECF7',
 };

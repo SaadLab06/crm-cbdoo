@@ -1066,6 +1066,21 @@ function echapperLike(saisie) {
 }
 
 /**
+ * Un numero de commande tape AVEC les espaces de l'affichage — « 45 73 08 »
+ * — redevient « 457308 » pour la recherche.
+ *
+ * L'appli affiche les numeros groupes par deux chiffres (lot A, 24/09/2026,
+ * numeroCommandeLisible dans src/format.js) ; Jay les recopie tels quels.
+ * ON NORMALISE LA SAISIE, JAMAIS LA COLONNE : commandes.id et numero_affiche
+ * restent tels que WooCommerce les a donnes. Seule une saisie faite
+ * UNIQUEMENT de chiffres et d'espaces est touchee — un nom, un e-mail ou un
+ * numero de telephone avec un « + » passent intacts.
+ */
+function numeroSansEspaces(saisie) {
+    return /^[\d\s]+$/.test(saisie) ? saisie.replace(/\s+/g, '') : saisie;
+}
+
+/**
  * Reduit une saisie de telephone au suffixe significatif.
  *
  * ON NORMALISE LA SAISIE, JAMAIS LA COLONNE. clients.telephone est en E.164
@@ -1103,7 +1118,9 @@ function suffixeTelephone(saisie) {
  * regle des requetes parametrees est respectee, meme si ca y ressemble.
  */
 app.get('/api/clients', exigerSession, async (req, res) => {
-    const saisie = String(req.query.q ?? '').trim();
+    // « 45 73 08 » cherche la commande 457308 : les espaces de l'affichage
+    // ne comptent pas. Sans effet sur un nom ou un telephone.
+    const saisie = numeroSansEspaces(String(req.query.q ?? '').trim());
 
     // SAISIE VIDE = TOUS LES CLIENTS, et non plus une liste vide.
     // L'onglet Clients est un TABLEAU de tout le fichier, que le champ de
@@ -2604,7 +2621,8 @@ function corpsRenvoiSheet(ligne) {
  * nom_libre = le texte tape.
  */
 app.get('/api/renvois', exigerSession, async (req, res) => {
-    const saisie = String(req.query.q ?? '').trim();
+    // « 45 73 08 » retrouve le renvoi de la commande 457308 (lot A).
+    const saisie = numeroSansEspaces(String(req.query.q ?? '').trim());
     const sansRecherche = saisie.length === 0;
     const motif = echapperLike(saisie);
 
@@ -4269,7 +4287,7 @@ async function identifiantsBoutique(variete, grammage) {
  * lignes de fleur, et l'etat d'export. Lecture seule.
  */
 app.get('/api/stock/commande', exigerSession, async (req, res) => {
-    const numero = String(req.query.numero ?? '').trim();
+    const numero = numeroSansEspaces(String(req.query.numero ?? '').trim());
     if (numero.length === 0 || numero.length > 40) {
         return res.status(400).json({ erreur: 'numéro de commande invalide' });
     }
@@ -4297,6 +4315,57 @@ app.get('/api/commandes/:id/export', exigerSession, async (req, res) => {
 });
 
 /**
+ * GET /api/commandes/client?numero=457308 — le client d'une commande, par
+ * son numero (id WooCommerce ou numero_affiche, avec ou sans espaces).
+ *
+ * Pour le formulaire Renvois (lot A, 24/09/2026) : quand Jay tape le n° de
+ * commande, le nom du client se remplit tout seul. TABLE LOCALE SEULEMENT,
+ * aucun webhook — /api/stock/commande fait le meme travail mais interroge
+ * aussi WooCommerce pour l'etat d'export (10 s), trop lourd pour une saisie
+ * au fil de la frappe.
+ *
+ * Rend TOUJOURS 200 : { trouvee: false } n'est pas une erreur, c'est une
+ * reponse normale pendant la frappe (meme regle que /api/numero). Une
+ * commande sans fiche (client_id NULL, FK en ON DELETE SET NULL) est
+ * trouvee mais sans client — l'ecran le dit.
+ *
+ * Declaree APRES /api/commandes/:id/export et AVANT tout eventuel
+ * /api/commandes/:id : Express prend la premiere route qui correspond.
+ */
+app.get('/api/commandes/client', exigerSession, async (req, res) => {
+    const numero = numeroSansEspaces(String(req.query.numero ?? '').trim());
+    if (numero.length === 0 || numero.length > 40) {
+        return res.status(400).json({ erreur: 'numéro de commande invalide' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `SELECT o.id, o.numero_affiche, o.date_commande, o.client_id,
+                    c.nom AS client_nom
+               FROM commandes o
+               LEFT JOIN clients c ON c.id = o.client_id
+              WHERE o.id = $1 OR o.numero_affiche = $1
+              ORDER BY o.date_commande DESC
+              LIMIT 1`,
+            [numero]
+        );
+        if (rows.length === 0) return res.json({ trouvee: false, numero });
+        const o = rows[0];
+        res.json({
+            trouvee: true,
+            numero,
+            commande_id: o.id,
+            numero_affiche: o.numero_affiche,
+            date_commande: o.date_commande,
+            client_id: o.client_id,
+            client_nom: o.client_nom,
+        });
+    } catch (err) {
+        console.error('[commandes] client par numero impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
  * GET /api/stock/mouvements?q=
  *
  * Le carnet de Jay (mouvements_sav, les 300 dernieres lignes), rapproche
@@ -4306,7 +4375,7 @@ app.get('/api/commandes/:id/export', exigerSession, async (req, res) => {
  * `q` filtre sur la reference, la variete et le produit.
  */
 app.get('/api/stock/mouvements', exigerSession, async (req, res) => {
-    const q = String(req.query.q ?? '').trim();
+    const q = numeroSansEspaces(String(req.query.q ?? '').trim());
     try {
         const params = [LIMITE_MOUVEMENTS_AFFICHES];
         let ou = '';

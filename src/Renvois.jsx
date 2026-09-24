@@ -35,12 +35,12 @@
 // ecrivaine, et un clic seul n'efface JAMAIS — confirmation en deux temps.
 // =====================================================================
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { C, font, mono } from './palette.js';
 import {
     lireRenvois, creerRenvoi, modifierRenvoi, supprimerRenvoi,
-    rechercherClients,
+    rechercherClients, lireClientDeCommande,
 } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire } from './composants.jsx';
 import { dateCourte } from './format.js';
@@ -333,6 +333,60 @@ function FormulaireRenvoi({ renvoi, surTermine, surErreurDonnees }) {
         : (renvoi ? '' : aujourdhui()));
     const [enCours, setEnCours] = useState(false);
     const [erreur, setErreur] = useState(null);
+    // Ce que le serveur sait de la commande tapee (lot A, A6) :
+    //   null                          -> rien a dire (champ vide, ou pas encore lu)
+    //   { etat: 'recherche' }         -> lecture en cours
+    //   { etat: 'introuvable' }       -> aucune commande a ce numero
+    //   { etat: 'sans_fiche' }        -> commande trouvee, sans fiche client
+    //   { etat: 'autre', nom }        -> trouvee, mais Jay a deja choisi un autre client
+    //   { etat: 'remplie', nom }      -> le nom vient d'etre rempli d'apres la commande
+    // JAMAIS BLOQUANT : c'est une aide sous le champ, pas une validation.
+    const [commandeInfo, setCommandeInfo] = useState(null);
+    const clientRef = useRef(client);
+    clientRef.current = client;
+    // Le numero d'origine en edition : on ne re-remplit pas un nom que Jay
+    // a deja sur une ligne existante tant qu'il ne change pas le numero.
+    const numeroInitial = renvoi?.commande_numero ?? '';
+
+    // LE NOM SE REMPLIT TOUT SEUL depuis le n° de commande, apres 250 ms
+    // sans frappe, sans bouton. Table locale seulement (pas de webhook).
+    // Si une fiche est deja choisie, on ne l'ecrase pas : on dit juste a
+    // qui appartient la commande, et Jay tranche.
+    useEffect(() => {
+        const numero = commandeNumero.trim();
+        if (numero.length === 0 || numero === numeroInitial.trim()) {
+            setCommandeInfo(null);
+            return undefined;
+        }
+        let vivant = true;
+        setCommandeInfo({ etat: 'recherche' });
+        const minuteur = setTimeout(async () => {
+            try {
+                const r = await lireClientDeCommande(numero);
+                if (!vivant) return;
+                if (!r.trouvee) { setCommandeInfo({ etat: 'introuvable' }); return; }
+                if (!r.client_id) { setCommandeInfo({ etat: 'sans_fiche' }); return; }
+                // Le client courant se lit dans une ref : l'effet ne depend
+                // pas de `client`, sinon chaque choix de fiche relancerait
+                // la lecture de la commande.
+                const actuel = clientRef.current;
+                if (actuel && actuel.id !== r.client_id) {
+                    setCommandeInfo({ etat: 'autre', nom: r.client_nom });
+                    return;
+                }
+                setClient({ id: r.client_id, nom: r.client_nom });
+                setClientSaisie('');
+                setResultats(null);
+                setCommandeInfo({ etat: 'remplie', nom: r.client_nom });
+            } catch (err) {
+                if (!vivant) return;
+                if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+                // Base injoignable : on ne dit rien de faux, le champ reste libre.
+                setCommandeInfo(null);
+            }
+        }, 250);
+        return () => { vivant = false; clearTimeout(minuteur); };
+    }, [commandeNumero, numeroInitial, surErreurDonnees]);
 
     // Recherche de fiche differee. Elle ne part que si aucun client n'est
     // deja choisi : le choix fige la recherche.
@@ -441,6 +495,31 @@ function FormulaireRenvoi({ renvoi, surTermine, surErreurDonnees }) {
                         <input value={commandeNumero}
                             onChange={(e) => setCommandeNumero(e.target.value)}
                             placeholder="Ex : 449162" style={{ ...styles.champ, fontFamily: mono }} />
+                        {/* Ce que le serveur a compris du numero, sous le
+                            champ. Une commande introuvable n'empeche rien :
+                            le numero est du texte libre, l'historique en
+                            porte de toutes formes. */}
+                        {commandeInfo?.etat === 'recherche' && (
+                            <span style={styles.indice}>Recherche de la commande…</span>
+                        )}
+                        {commandeInfo?.etat === 'introuvable' && (
+                            <span style={styles.indiceAlerte}>
+                                Commande introuvable dans le CRM — le numéro sera enregistré tel quel.
+                            </span>
+                        )}
+                        {commandeInfo?.etat === 'sans_fiche' && (
+                            <span style={styles.indiceAlerte}>
+                                Commande trouvée, mais sans fiche client : le nom reste à saisir.
+                            </span>
+                        )}
+                        {commandeInfo?.etat === 'remplie' && (
+                            <span style={styles.indice}>Client rempli d’après la commande : {commandeInfo.nom}.</span>
+                        )}
+                        {commandeInfo?.etat === 'autre' && (
+                            <span style={styles.indiceAlerte}>
+                                Cette commande appartient à {commandeInfo.nom}, pas au client choisi.
+                            </span>
+                        )}
                     </label>
 
                     {/* LIBRE AUSSI, pas une liste : le Sheet y range parfois
@@ -559,6 +638,9 @@ const styles = {
     resultatEmail: { color: C.soft, fontSize: 12.5 },
     aucun: { font: `12.5px ${font}`, color: C.soft, padding: '7px 10px' },
     indice: { font: `12px ${font}`, color: C.soft, fontStyle: 'italic' },
+    // Ambre, pas rouge : une commande introuvable n'est pas une erreur de
+    // saisie, c'est une information — rien n'est bloque.
+    indiceAlerte: { font: `12px ${font}`, color: C.amber },
     erreur: { color: C.red, fontSize: 13.5, marginTop: 10 },
     actions: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 12 },
     boutonEnregistrer: {

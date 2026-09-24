@@ -51,12 +51,62 @@ import { lireFileDuJour, lireTachesFaites, modifierTache, qualifierTache } from 
 import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
 import FormulaireTache from './FormulaireTache.jsx';
 import { plusRecent } from './pouls.js';
-import { ancrage, memoriserDepart, useRetourEnPlace } from './navigation.js';
+import {
+    ancrage, memoriserDepart, useRetourEnPlace, filtresMemorises, memoriserFiltres,
+} from './navigation.js';
 import {
     telephoneLisible, dateCourte, dateHeure, detailTache, typeTache,
     sourceAvis, etoilesAvis, couleurNoteAvis,
     badgesQualification, PROBLEMES_APPEL, ISSUES_APPEL, RESSENTIS_APPEL,
 } from './format.js';
+
+/**
+ * L'ORDRE FIXE DE LA FILE (lot A du 24/09/2026, point A8) :
+ *   1. Appels a completer   — la priorite de la direction : Jay remplit le
+ *                             CRM avant tout le reste ;
+ *   2. Appels manques       — a rappeler ;
+ *   3. Appels de bienvenue.
+ * Tout autre type (avis, tache libre) vient apres, dans l'ordre du serveur.
+ * A L'INTERIEUR d'un groupe, l'ordre du serveur est conserve (priorite,
+ * insistance, anciennete — server.js, /api/file-du-jour). Le lot C placera
+ * « Commandes a valider » devant le tout.
+ *
+ * Le tri se fait ICI et non en SQL : le serveur garde son tri par priorite
+ * pour le pouls et l'historique, l'ecran decide de ce qu'il montre en
+ * premier. Un ORDER BY qui saurait cet ordre metier serait a modifier a
+ * chaque changement de consigne.
+ */
+const ORDRE_TYPES = ['a_completer', 'rappeler', 'appeler_nouveau'];
+const rangType = (type) => {
+    const i = ORDRE_TYPES.indexOf(type);
+    return i === -1 ? ORDRE_TYPES.length : i;
+};
+function ordonner(taches) {
+    // L'index d'origine departage : le tri reste stable quel que soit le
+    // moteur, et l'ordre du serveur est respecte dans chaque groupe.
+    return taches
+        .map((t, i) => ({ t, i }))
+        .sort((a, b) => rangType(a.t.type) - rangType(b.t.type) || a.i - b.i)
+        .map((x) => x.t);
+}
+
+/**
+ * Les pastilles de filtre, en haut de la file (point A7). Chacune compte
+ * ses taches sur la liste COMPLETE, pas sur la liste filtree — le compteur
+ * dit ce qui reste a faire, pas ce qui est affiche. « Tout » montre aussi
+ * les types qui n'ont pas de pastille (avis, taches libres).
+ * Les pastilles « Commandes a valider » (lot C) et « Colis non retires »
+ * (lot E) s'ajouteront ici.
+ */
+const FILTRES = [
+    { id: 'tout', texte: 'Tout', types: null },
+    { id: 'a_completer', texte: 'Appels à compléter', types: ['a_completer'] },
+    { id: 'rappeler', texte: 'Appels manqués', types: ['rappeler'] },
+    { id: 'appeler_nouveau', texte: 'Appels de bienvenue', types: ['appeler_nouveau'] },
+];
+const compterFiltre = (f, taches) => (f.types === null
+    ? taches.length
+    : taches.filter((t) => f.types.includes(t.type)).length);
 
 /**
  * Ce que le serveur annonce, comparé à CE QUI EST A L'ECRAN.
@@ -128,6 +178,21 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
     const [actualisation, setActualisation] = useState(false);
     // La tache dont le panneau de qualification est ouvert, ou null.
     const [enQualification, setEnQualification] = useState(null);
+    // La pastille active, memorisee comme les filtres des autres onglets :
+    // au retour d'une fiche, Jay retrouve la categorie qu'il traitait.
+    const [filtre, setFiltre] = useState(() => filtresMemorises('file', { filtre: 'tout' }).filtre);
+    useEffect(() => { memoriserFiltres('file', { filtre }); }, [filtre]);
+
+    // CE QUI EST A L'ECRAN : la liste ordonnee (A8), puis filtree (A7).
+    // Calcule avant useRetourEnPlace : le rang a restaurer est celui de la
+    // liste affichee, pas celui de la reponse du serveur.
+    const filtreActif = FILTRES.find((f) => f.id === filtre) ?? FILTRES[0];
+    const ordonnees = donnees ? ordonner(donnees.taches) : null;
+    const affichees = ordonnees === null
+        ? null
+        : filtreActif.types === null
+            ? ordonnees
+            : ordonnees.filter((t) => filtreActif.types.includes(t.type));
 
     // REPOSITIONNEMENT AU RETOUR D'UNE FICHE. C'est ici que ca compte le
     // plus : Jay enchaine une quinzaine de fiches par jour, et clore une
@@ -135,7 +200,7 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
     // parti n'existe donc plus au retour — il doit retomber sur celle qui a
     // pris sa place, la tache suivante, pas en haut de l'ecran ni sur une
     // position en pixels devenue fausse. Voir navigation.js, cas 2.
-    useRetourEnPlace('file', donnees ? donnees.taches.map((t) => t.id) : null);
+    useRetourEnPlace('file', affichees ? affichees.map((t) => t.id) : null);
 
     const charger = useCallback(async () => {
         try {
@@ -290,6 +355,33 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
 
             {!echec && donnees !== null && (
                 <>
+                    {/* LES PASTILLES (A7), en haut, avec leur compteur. Un
+                        seul filtre a la fois ; « Tout » ramene la liste
+                        complete. Le compteur ne change pas avec le filtre :
+                        il compte ce qui reste a faire dans la categorie. */}
+                    <div style={styles.pastilles} role="tablist" aria-label="Filtrer la file">
+                        {FILTRES.map((f) => {
+                            const n = compterFiltre(f, donnees.taches);
+                            const actif = f.id === filtreActif.id;
+                            return (
+                                <button
+                                    key={f.id}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={actif}
+                                    onClick={() => setFiltre(f.id)}
+                                    style={{
+                                        ...styles.pastille,
+                                        ...(actif ? styles.pastilleActive : null),
+                                        ...(actif && f.id === 'a_completer' ? styles.pastilleActiveRouge : null),
+                                    }}
+                                >
+                                    {f.texte} <span style={styles.pastilleCompte}>({n})</span>
+                                </button>
+                            );
+                        })}
+                    </div>
+
                     {echecBascule && (
                         <Carte style={styles.alerte}>{echecBascule}</Carte>
                     )}
@@ -308,7 +400,9 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surErreur
 
                     {donnees.taches.length === 0
                         ? <Carte><Vide>Rien à rappeler.</Vide></Carte>
-                        : donnees.taches.map((t, rang) => (
+                        : affichees.length === 0
+                        ? <Carte><Vide>Rien dans « {filtreActif.texte} ». Les autres pastilles ont encore des tâches.</Vide></Carte>
+                        : affichees.map((t, rang) => (
                             <LigneTache
                                 key={t.id}
                                 tache={t}
@@ -550,6 +644,11 @@ function LigneTache({ tache, faite, surBasculer, surOuvrir, panneau, ancre }) {
     const tel = telephoneLisible(tache.numero);
     const etiquette = typeTache(tache.type);
     const cliquable = surOuvrir !== null;
+    // ROUGE VIF pour « A completer » (A9) : bordure gauche epaisse, fond
+    // rouge tres clair, badge plein. Seulement tant que la tache est
+    // ouverte — une fois faite, elle redevient une ligne barree comme les
+    // autres, sinon « Fait aujourd'hui » crierait encore.
+    const prioritaire = !faite && tache.type === 'a_completer';
 
     return (
         <Carte
@@ -557,6 +656,7 @@ function LigneTache({ tache, faite, surBasculer, surOuvrir, panneau, ancre }) {
             style={{
                 ...styles.ligne,
                 ...(cliquable ? styles.cliquable : styles.orpheline),
+                ...(prioritaire ? styles.lignePrioritaire : null),
                 ...(faite ? styles.ligneFaite : null),
             }}
             {...(cliquable
@@ -891,7 +991,20 @@ const styles = {
     panneDetail: { marginTop: 5, fontSize: 13.5 },
     piedTasker: { fontSize: 13, color: C.soft, margin: '18px 2px 0' },
     ligne: { padding: '14px 16px', marginBottom: 10 },
+    // « A completer » : la priorite de la direction, visible de loin. Le
+    // numero reste en 22 px sur fond clair, le contraste tient.
+    lignePrioritaire: { borderLeft: `7px solid ${C.redVif}`, background: C.redVifBg },
     ligneFaite: { opacity: 0.55, borderColor: C.line },
+    // Les pastilles de filtre (A7).
+    pastilles: { display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 },
+    pastille: {
+        font: `600 13.5px ${font}`, color: C.ink, background: C.card,
+        border: `1px solid ${C.sageLine}`, borderRadius: 999,
+        padding: '7px 14px', cursor: 'pointer', whiteSpace: 'nowrap',
+    },
+    pastilleActive: { background: C.forest, borderColor: C.forest, color: '#FFFFFF' },
+    pastilleActiveRouge: { background: C.redVif, borderColor: C.redVif },
+    pastilleCompte: { fontWeight: 500, opacity: 0.85 },
     corps: { display: 'flex', gap: 14, alignItems: 'flex-start' },
     case: { marginTop: 3, width: 17, height: 17, accentColor: C.forest, cursor: 'pointer', flex: '0 0 auto' },
     barre: { textDecoration: 'line-through' },

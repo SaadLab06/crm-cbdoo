@@ -54,9 +54,13 @@ export const TYPES_MOUVEMENT = [
         rappel: 'Sans n° de commande, le CRM donne un n° de ticket SAV à la saisie.',
     },
     {
+        // LE CODE NE CHANGE PAS : il est dans les lignes existantes de
+        // mouvements_sav, dans le payload n8n crm-stock-mouvement et dans
+        // types_mouvement de la base Stock. Seul le libelle a change
+        // (« Cadeau / ajout » -> « Ajout », lot A du 24/09/2026).
         code: 'cadeau_ajout',
-        libelle: 'Cadeau ou ajout dans une commande',
-        court: 'Cadeau / ajout',
+        libelle: 'Ajout dans une commande (cadeau compris)',
+        court: 'Ajout',
         sens: -1,
         commande: 'obligatoire',
         produits: 'catalogue',

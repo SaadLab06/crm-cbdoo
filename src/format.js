@@ -75,6 +75,55 @@ export function dateHeure(iso) {
     });
 }
 
+/** L'heure seule, « 14:07 ». Pour les lignes deja rangees sous un jour. */
+export function heureCourte(iso) {
+    if (!iso) return null;
+    return new Date(iso).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+}
+
+/**
+ * Le jour en toutes lettres, « Jeudi 24/09/2026 » — l'en-tete de groupe de
+ * l'onglet Commandes. Majuscule initiale : fr-FR rend « jeudi ».
+ */
+export function jourLong(iso) {
+    if (!iso) return null;
+    const d = new Date(iso);
+    const jour = d.toLocaleDateString('fr-FR', { weekday: 'long' });
+    return jour.charAt(0).toUpperCase() + jour.slice(1) + ' ' + dateCourte(iso);
+}
+
+/**
+ * La cle de jour d'une date, en heure LOCALE : « 2026-09-24 ». Sert a
+ * regrouper — deux commandes de la meme journee de Paris ont la meme cle,
+ * meme si l'une est a 23h59 et l'autre a 00h01 en UTC. toISOString()
+ * rendrait la date UTC, en avance d'un jour sur Paris a partir de 22h.
+ */
+export function cleJour(iso) {
+    if (!iso) return null;
+    return new Date(iso).toLocaleDateString('fr-CA');
+}
+
+/**
+ * Un numero de commande, GROUPE PAR DEUX CHIFFRES EN PARTANT DE LA DROITE :
+ * 457308 -> « 45 73 08 », 57308 -> « 5 73 08 ».
+ *
+ * AFFICHAGE SEULEMENT. La valeur stockee (commandes.id, numero_affiche) ne
+ * change pas, et c'est elle qui voyage vers le serveur. Un numero qui
+ * n'est pas fait que de chiffres est rendu tel quel : on ne deforme pas ce
+ * qu'on ne comprend pas. La recherche accepte les deux formes, cote
+ * serveur (numeroSansEspaces dans server.js).
+ */
+export function numeroCommandeLisible(numero) {
+    if (numero === null || numero === undefined) return null;
+    const brut = String(numero).trim();
+    if (!/^\d+$/.test(brut)) return brut;
+    const groupes = [];
+    for (let fin = brut.length; fin > 0; fin -= 2) {
+        groupes.unshift(brut.slice(Math.max(0, fin - 2), fin));
+    }
+    return groupes.join(' ');
+}
+
 /**
  * commandes.statut N'A AUCUNE CONTRAINTE CHECK en base.
  *
@@ -292,7 +341,9 @@ export function badgesQualification(probleme, issue, ressenti) {
 export function typeTache(type) {
     return {
         rappeler: { texte: 'À rappeler', ton: 'red', qualifiable: true },
-        a_completer: { texte: 'À compléter', ton: 'sage', qualifiable: true },
+        // ROUGE VIF, badge plein : priorite demandee par la direction
+        // (lot A, 24/09/2026) — Jay remplit le CRM avant tout le reste.
+        a_completer: { texte: 'À compléter', ton: 'redVif', qualifiable: true },
         // La tache J+2 du primo-client (spec infra/n8n-appel-nouveau-client.md).
         // Qualifiable : c'est un appel, le panneau s'applique — et sans_suite
         // couvre le client injoignable.
@@ -330,6 +381,9 @@ export const tons = {
     red: { bg: C.redBg, fg: C.red, bd: '#EBC7C1' },
     blue: { bg: C.blueBg, fg: C.blue, bd: '#C6D6EE' },
     ink: { bg: '#EDEFEA', fg: C.soft, bd: C.line },
+    // Plein, texte blanc : le seul ton qui ne soit pas un fond pale. Reserve
+    // a « A completer » — voir palette.js.
+    redVif: { bg: C.redVif, fg: '#FFFFFF', bd: C.redVif },
 };
 
 
