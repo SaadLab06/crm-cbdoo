@@ -6357,12 +6357,21 @@ app.patch('/api/taches/:id', exigerSession, express.json({ limit: '4kb' }), asyn
     const statut = req.body?.statut;
     // Refuse ici plutot que de laisser la contrainte CHECK lever une erreur :
     // le message est comprehensible, et la base n'est pas sollicitee pour rien.
+    // `archivee` ne se pose pas par cette route : l'archivage est un geste de
+    // migration (022), ici on ne fait que rouvrir (a_faire) ou clore (fait).
     if (statut !== 'fait' && statut !== 'a_faire') {
         return res.status(400).json({ erreur: 'statut invalide' });
     }
 
+    const client = await pool.connect();
     try {
-        const { rows } = await pool.query(
+        await client.query('BEGIN');
+        const avant = await client.query(`SELECT statut FROM taches WHERE id = $1 FOR UPDATE`, [id]);
+        if (avant.rows.length === 0) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ erreur: 'tache introuvable' });
+        }
+        const { rows } = await client.query(
             `UPDATE taches
                 SET statut  = $2,
                     fait_le = CASE WHEN $2 = 'fait' THEN now() ELSE NULL END
@@ -6370,13 +6379,59 @@ app.patch('/api/taches/:id', exigerSession, express.json({ limit: '4kb' }), asyn
           RETURNING id, type, detail, priorite, statut, cree_le, fait_le, commande_id`,
             [id, statut]
         );
-        if (rows.length === 0) {
-            return res.status(404).json({ erreur: 'tache introuvable' });
+        // Une tache ARCHIVEE remise en file : c'est un geste de Jay sur
+        // l'historique, il se journalise (migration 022).
+        if (avant.rows[0].statut === 'archivee' && statut === 'a_faire') {
+            const t = rows[0];
+            const cmd = t.commande_id
+                ? (await client.query(`SELECT id, numero_affiche FROM commandes WHERE id = $1`, [t.commande_id])).rows[0]
+                : null;
+            await journaliser(client, {
+                commandeId: cmd?.id ?? null, commandeNumero: cmd?.numero_affiche ?? t.commande_id ?? null,
+                action: 'desarchivage', motif: t.type,
+                detail: `Tâche #${t.id} (${t.type}) remise dans la file`,
+            });
         }
+        await client.query('COMMIT');
         res.json({ tache: rows[0] });
     } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
         console.error('[tache] mise a jour impossible :', err.message);
         res.status(503).json({ erreur: 'enregistrement impossible' });
+    } finally {
+        client.release();
+    }
+});
+
+/**
+ * GET /api/taches/archivees — les taches rangees par la migration 022
+ * (statut archivee), pour l'onglet Historique. Lecture seule ; le retour
+ * en file passe par PATCH /api/taches/:id { statut: 'a_faire' }.
+ */
+app.get('/api/taches/archivees', exigerSession, async (req, res) => {
+    try {
+        const { rows } = await pool.query(
+            `SELECT t.id, t.type, t.detail, t.priorite, t.cree_le, t.commande_id,
+                    t.client_id, t.numero_inconnu,
+                    c.nom AS client_nom,
+                    COALESCE(c.telephone, t.numero_inconnu) AS numero,
+                    o.numero_affiche AS commande_numero,
+                    (SELECT j.cree_le FROM journal_actions j
+                      WHERE j.action = 'archivage_auto' AND j.motif = t.type
+                        AND j.detail LIKE 'Tâche #' || t.id || ' (%'
+                      ORDER BY j.cree_le DESC LIMIT 1) AS archivee_le
+               FROM taches t
+               LEFT JOIN clients c ON c.id = t.client_id
+               LEFT JOIN commandes o ON o.id = t.commande_id
+              WHERE t.statut = 'archivee'
+              ORDER BY t.cree_le DESC
+              LIMIT $1`,
+            [LIMITE_FILE]
+        );
+        res.json({ taches: rows, tronque: rows.length >= LIMITE_FILE, seuils: JOURS_ARCHIVAGE_TACHES });
+    } catch (err) {
+        console.error('[taches] archivees illisibles :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });
 

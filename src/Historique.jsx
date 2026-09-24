@@ -8,14 +8,14 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
-import { lireJournal } from './api.js';
+import { lireJournal, lireTachesArchivees, modifierTache } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire } from './composants.jsx';
-import { dateHeure, numeroCommandeLisible } from './format.js';
+import { dateHeure, dateCourte, numeroCommandeLisible, telephoneLisible, typeTache } from './format.js';
 import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { tonAction } from './PanneauCommande.jsx';
 import { ACTIONS_JOURNAL, libelleAction, libelleMotifProbleme } from '../statut-commande.js';
 
-const FILTRES_VIDES = { date: '', action: '', numero: '' };
+const FILTRES_VIDES = { date: '', action: '', numero: '', vue: 'actions' };
 
 export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
@@ -44,6 +44,19 @@ export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreu
     const actions = donnees?.actions ?? [];
     const aujourdhui = new Date().toLocaleDateString('fr-CA');
 
+    // DEUX VUES : le journal des actions, et les taches archivees
+    // (migration 022) — rangees sans etre faites, remises en file d'un clic.
+    if (filtres.vue === 'archivees') {
+        return (
+            <div style={styles.page}>
+                <TitreSection titre="Tâches archivées" />
+                <Vues vue={filtres.vue} surChanger={(vue) => setFiltres((f) => ({ ...f, vue }))} />
+                <TachesArchivees surOuvrirFiche={surOuvrirFiche} surOuvrirCommande={surOuvrirCommande}
+                    surErreurDonnees={surErreurDonnees} />
+            </div>
+        );
+    }
+
     return (
         <div style={styles.page}>
             <TitreSection
@@ -52,6 +65,7 @@ export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreu
                     <BoutonSecondaire onClick={() => setFiltres({ ...FILTRES_VIDES })}>Effacer les filtres</BoutonSecondaire>
                 )}
             />
+            <Vues vue={filtres.vue} surChanger={(vue) => setFiltres((f) => ({ ...f, vue }))} />
 
             <div style={styles.filtres}>
                 <input
@@ -134,8 +148,133 @@ export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreu
     );
 }
 
+/** Les deux pastilles de vue. */
+function Vues({ vue, surChanger }) {
+    const pastille = (id, texte) => (
+        <button type="button" role="tab" aria-selected={vue === id} onClick={() => surChanger(id)}
+            style={{ ...styles.pastille, ...(vue === id ? styles.pastilleActive : null) }}>{texte}</button>
+    );
+    return (
+        <div style={styles.pastilles} role="tablist">
+            {pastille('actions', 'Actions')}
+            {pastille('archivees', 'Tâches archivées')}
+        </div>
+    );
+}
+
+/**
+ * Les taches archivees par la migration 022 : trop vieilles pour la file,
+ * pas faites pour autant. « Remettre dans la file » les rouvre (PATCH
+ * a_faire) et le geste est journalise.
+ */
+function TachesArchivees({ surOuvrirFiche, surOuvrirCommande, surErreurDonnees }) {
+    const [donnees, setDonnees] = useState(null);
+    const [echec, setEchec] = useState(false);
+    const [erreurAction, setErreurAction] = useState(null);
+
+    const charger = useCallback(async () => {
+        try {
+            setDonnees(await lireTachesArchivees());
+            setEchec(false);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setEchec(true);
+        }
+    }, [surErreurDonnees]);
+    useEffect(() => { charger(); }, [charger]);
+
+    async function remettre(tache) {
+        setErreurAction(null);
+        try {
+            await modifierTache(tache.id, 'a_faire');
+            await charger();
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setErreurAction('La tâche n’a pas pu être remise dans la file — réessayez.');
+        }
+    }
+
+    const taches = donnees?.taches ?? [];
+    const seuils = donnees?.seuils ?? {};
+    return (
+        <>
+            {erreurAction && <div style={styles.erreur}>{erreurAction}</div>}
+            {echec && (
+                <Carte style={styles.echec}>
+                    <strong>Les données ne sont pas accessibles pour le moment.</strong>{' '}
+                    Les tâches archivées ne peuvent pas être lues.
+                </Carte>
+            )}
+            {!echec && donnees === null && <div style={styles.attente}>Chargement…</div>}
+            {!echec && donnees !== null && (
+                taches.length === 0
+                    ? <Carte><Vide>Aucune tâche archivée.</Vide></Carte>
+                    : <Carte style={{ overflow: 'hidden' }}>
+                        <div style={styles.defilement}>
+                            <table style={styles.tableau}>
+                                <thead>
+                                    <tr>
+                                        <Th>Type</Th>
+                                        <Th>Client</Th>
+                                        <Th>Commande</Th>
+                                        <Th>Détail</Th>
+                                        <Th>Créée le</Th>
+                                        <Th>Archivée le</Th>
+                                        <Th> </Th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {taches.map((t) => {
+                                        const type = typeTache(t.type);
+                                        return (
+                                            <tr key={t.id}>
+                                                <Td><Badge ton={type.ton}>{type.texte}</Badge></Td>
+                                                <Td>
+                                                    {t.client_id
+                                                        ? <button type="button" style={styles.lienClient} onClick={() => surOuvrirFiche(t.client_id)}>{t.client_nom}</button>
+                                                        : <span style={styles.absent}>{telephoneLisible(t.numero) ?? '—'}</span>}
+                                                </Td>
+                                                <Td>
+                                                    {t.commande_id
+                                                        ? <button type="button" style={styles.numero}
+                                                            onClick={() => surOuvrirCommande({ id: t.commande_id, numero: t.commande_numero })}>
+                                                            {numeroCommandeLisible(t.commande_numero ?? t.commande_id)}
+                                                          </button>
+                                                        : <span style={styles.absent}>—</span>}
+                                                </Td>
+                                                <Td style={{ lineHeight: 1.5 }}>{t.detail}</Td>
+                                                <Td style={{ whiteSpace: 'nowrap', color: C.soft }}>{dateCourte(t.cree_le)}</Td>
+                                                <Td style={{ whiteSpace: 'nowrap', color: C.soft }}>
+                                                    {t.archivee_le ? dateCourte(t.archivee_le) : '—'}
+                                                    {seuils[t.type] && <div style={styles.seuil}>seuil : {seuils[t.type]} j</div>}
+                                                </Td>
+                                                <Td>
+                                                    <BoutonSecondaire onClick={() => remettre(t)}>Remettre dans la file</BoutonSecondaire>
+                                                </Td>
+                                            </tr>
+                                        );
+                                    })}
+                                </tbody>
+                            </table>
+                        </div>
+                      </Carte>
+            )}
+            {donnees?.tronque && <div style={styles.etat}>Liste tronquée.</div>}
+        </>
+    );
+}
+
 const styles = {
     page: { maxWidth: 1120, margin: '0 auto', padding: '28px 24px 48px' },
+    pastilles: { display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 },
+    pastille: {
+        font: `600 13.5px ${font}`, color: C.ink, background: C.card,
+        border: `1px solid ${C.sageLine}`, borderRadius: 999,
+        padding: '7px 14px', cursor: 'pointer', whiteSpace: 'nowrap',
+    },
+    pastilleActive: { background: C.forest, borderColor: C.forest, color: '#FFFFFF' },
+    erreur: { color: C.red, fontSize: 13.5, margin: '0 0 10px' },
+    seuil: { font: `11.5px ${font}`, color: C.soft },
     attente: { color: C.soft, padding: 40, textAlign: 'center' },
     etat: { fontSize: 13, color: C.soft, margin: '10px 2px' },
     echec: { padding: '14px 16px', background: C.amberBg, borderColor: '#E8D3AE', color: C.amber, fontSize: 14 },

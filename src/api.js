@@ -86,6 +86,9 @@ export const lireFiche = (id) => appelerApi(`/api/clients/${id}`);
  */
 export const lireFileDuJour = () => appelerApi('/api/file-du-jour');
 
+/** Les taches archivees (migration 022), pour l'onglet Historique. */
+export const lireTachesArchivees = () => appelerApi('/api/taches/archivees');
+
 /** L'historique des taches closes un jour donne (AAAA-MM-JJ, jour de Paris). */
 export const lireTachesFaites = (date) =>
     appelerApi(`/api/taches/faites?date=${encodeURIComponent(date)}`);

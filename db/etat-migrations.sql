@@ -63,7 +63,10 @@ SELECT m.numero, m.objet,
     ('020', 'table notes_commande (notes de commande, lot D)', '020-notes-commande.sql',
         to_regclass('public.notes_commande') IS NOT NULL),
     ('021', 'vue_colis prend lpc_anomaly (etat anomalie)', '021-vue-colis-anomalie.sql',
-        pg_get_viewdef('public.vue_colis'::regclass) ILIKE '%lpc_anomaly%')
+        pg_get_viewdef('public.vue_colis'::regclass) ILIKE '%lpc_anomaly%'),
+    ('022', 'taches.statut accepte archivee + archivage des vieilles taches', '022-archivage-taches.sql',
+        EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'taches_statut_check'
+                   AND pg_get_constraintdef(oid) ILIKE '%archivee%'))
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 

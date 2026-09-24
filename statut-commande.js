@@ -87,6 +87,10 @@ export const ACTIONS_JOURNAL = [
     { valeur: 'signalement', texte: 'Problème signalé' },
     { valeur: 'note', texte: 'Note' },
     { valeur: 'mouvement_stock', texte: 'Mouvement de stock' },
+    // Les taches (migration 022) : l'archivage automatique des vieilles
+    // taches, et le retour en file d'une tache archivee.
+    { valeur: 'archivage_auto', texte: 'Archivage auto' },
+    { valeur: 'desarchivage', texte: 'Désarchivage' },
 ];
 export const libelleAction = (valeur) =>
     ACTIONS_JOURNAL.find((a) => a.valeur === valeur)?.texte ?? String(valeur ?? '');
