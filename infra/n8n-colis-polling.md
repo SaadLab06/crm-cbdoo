@@ -1185,8 +1185,18 @@ numero. Un colis livre reste sans effet visible pour Jay tant que
 >
 > L'inventaire complet, et sa lecture, sont dans `CODES_COLIS`
 > (statut-commande.js) : livre = D, RI ; relais = AB ; pas encore expedie
-> = DC ; incident = A2, NA, AN, FI ; notification = SM ; tout le reste
-> (SC, O, TA, RB, CL, I) = en acheminement.
+> = DC ; incident = A2, CR, NA, AN, FI ; notification = SM ; tout le reste
+> (SC, O, TA, TS, RB, CL, I) = en acheminement.
+>
+> **Etat au 24/09 au soir** : C.1 et C.2 sont EN PRODUCTION (453474 livre
+> en RI le 22/09 15h46 ; 453341 sur CR). Le second releve de codes non
+> classes (requete C.4) a donne TS et CR cote Chronopost, PREADVICE,
+> INTRANSIT et INDELIVERY cote GLS — classes dans `CODES_COLIS` ; cote
+> n8n, seul CR est ajoute (dans CODES_INCIDENT ci-dessous), GLS ne change
+> pas : ses codes d'acheminement valent deja « En acheminement », et
+> PREADVICE (« etiquette creee, pas encore scanne par GLS ») est lu par
+> l'appli comme un colis PAS ENCORE EXPEDIE, au meme titre que DC, donc
+> candidat a « Retard expedition ».
 
 Trois changements, a faire dans cet ordre : **la migration 024 d'abord**
 (trois colonnes sur `colis`), puis le noeud Code, puis le noeud Postgres.
@@ -1206,12 +1216,14 @@ boucle `for` (le `sortie.push({ json: { ...vu, ... } });` inclus) par :
     //                 RI (remis au destinataire au point de retrait — le
     //                     client A son colis, contrairement a AB qui n'est
     //                     qu'une mise a disposition)
-    //   incident      A2, NA, AN, FI
+    //   incident      A2, CR, NA, AN, FI (CR = « colis retarde durant
+    //                 l'acheminement », ajoute en prod le 24/09 au soir :
+    //                 c'est l'etat reel de 453341 une fois le SM ignore)
     //   notification  SM — « destinataire informe par SMS ou mail » : ce
     //                 n'est pas un etat du colis, il ne doit JAMAIS devenir
     //                 dernier_code. 453341 : un SM a ecrase l'A2 du 11/09.
     const CODES_LIVRE = new Set(['D', 'RI']);
-    const CODES_INCIDENT = new Set(['A2', 'NA', 'AN', 'FI']);
+    const CODES_INCIDENT = new Set(['A2', 'CR', 'NA', 'AN', 'FI']);
     const CODES_NOTIFICATION = new Set(['SM']);
 
     // La chronologie : par eventDate quand TOUTES sont lisibles, sinon
@@ -1348,11 +1360,13 @@ brut au survol. Pour voir ce qui reste a classer :
 WITH classes (transporteur, code) AS (VALUES
     ('chronopost', 'D'),  ('chronopost', 'RI'), ('chronopost', 'AB'),
     ('chronopost', 'DC'), ('chronopost', 'SM'),
-    ('chronopost', 'A2'), ('chronopost', 'NA'), ('chronopost', 'AN'), ('chronopost', 'FI'),
-    ('chronopost', 'SC'), ('chronopost', 'O'),  ('chronopost', 'TA'), ('chronopost', 'RB'),
-    ('chronopost', 'CL'), ('chronopost', 'I'),
+    ('chronopost', 'A2'), ('chronopost', 'CR'), ('chronopost', 'NA'), ('chronopost', 'AN'),
+    ('chronopost', 'FI'),
+    ('chronopost', 'SC'), ('chronopost', 'O'),  ('chronopost', 'TA'), ('chronopost', 'TS'),
+    ('chronopost', 'RB'), ('chronopost', 'CL'), ('chronopost', 'I'),
     ('gls', 'DELIVERED'), ('gls', 'DELIVEREDPS'),
-    ('gls', 'NOTDELIVERED'), ('gls', 'CANCELED'), ('gls', 'FINAL'))
+    ('gls', 'NOTDELIVERED'), ('gls', 'CANCELED'), ('gls', 'FINAL'),
+    ('gls', 'PREADVICE'), ('gls', 'INTRANSIT'), ('gls', 'INDELIVERY'))
 SELECT c.transporteur, upper(trim(c.dernier_code)) AS code,
        max(c.dernier_label) AS libelle, count(*) AS colis,
        max(c.dernier_evenement_le)::date AS vu_le
@@ -1365,8 +1379,37 @@ SELECT c.transporteur, upper(trim(c.dernier_code)) AS code,
  ORDER BY 1, 4 DESC;
 ```
 
-Cote GLS, les codes d'acheminement (en transit, en livraison...) n'ont
-jamais ete classes : ils sortiront ici, et c'est normal tant qu'ils
-valent « En acheminement ». Un code qui devrait valoir livre ou incident
-se rajoute dans `CODES_COLIS` (statut-commande.js) ET dans le noeud Code
-correspondant.
+Un code qui devrait valoir livre ou incident se rajoute dans
+`CODES_COLIS` (statut-commande.js) ET dans le noeud Code correspondant ;
+un code d'acheminement ou « pas encore scanne » ne concerne que
+`CODES_COLIS`.
+
+### C.5 — Combien de PREADVICE passent en « Retard expedition »
+
+Un GLS en PREADVICE est un colis sans scan : l'appli le traite comme un
+colis sans code. « Retard expedition » demande EN PLUS que la commande
+soit posterieure a `MISE_EN_SERVICE` (config-metier.js, 24/09/2026 —
+avant, la commande est « Ancienne » et ne crie jamais au retard) et que
+l'instant d'alerte soit passe (jour d'expedition prevu = jour du
+paiement, ou le jour ouvre suivant si le paiement est arrive apres
+l'heure limite ; alerte le lendemain a 12h). Approximation en SQL, sans
+le calendrier ouvre — l'ecran fait foi :
+
+```sql
+SELECT c.commande_id, cmd.numero_affiche, cmd.date_commande::date,
+       cmd.date_paiement, c.dernier_evenement_le,
+       cmd.date_commande >= '2026-09-24' AS apres_mise_en_service,
+       (cmd.date_commande >= '2026-09-24'
+        AND now() > date_trunc('day', COALESCE(cmd.date_paiement, cmd.date_commande)
+                                      AT TIME ZONE 'Europe/Paris')
+                    + interval '1 day 12 hours') AS retard_probable
+  FROM colis c
+  JOIN commandes cmd ON cmd.id = c.commande_id
+ WHERE c.transporteur = 'gls' AND c.statut = 'en_cours'
+   AND upper(trim(c.dernier_code)) = 'PREADVICE'
+ ORDER BY cmd.date_commande;
+```
+
+Les lignes `retard_probable = true` sont celles qui apparaitront en
+rouge ; celles du 21/09 au 23/09 sont « Ancienne » et restent « Pas
+expedie » sans alerte.

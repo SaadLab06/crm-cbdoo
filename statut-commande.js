@@ -280,14 +280,20 @@ export const statutColisParCode = (code) => COLIS_PAR_CODE.get(code) ?? COLIS_PA
  *       infra/n8n-colis-polling.md, correctif du 24/09/2026) ; s'il y est
  *       deja, l'ecran ne sait rien de plus qu'« en acheminement »
  *   A2  Colis retarde a l'agence de distribution             incident
+ *   CR  Colis retarde durant l'acheminement                  incident
+ *       (453341, releve prod du 24/09 au soir)
  *   NA  Echec de livraison, en attente d'instructions        incident
  *   AN  Remise du colis annulee par l'expediteur             incident
  *   FI  Fin d'instance (non retire, retour)                  incident
- *   SC, O, TA, RB, CL, I                                     en acheminement
+ *   SC, O, TA, TS, RB, CL, I                                 en acheminement
  *       (tri, acheminement, en cours de livraison — domicile ou point de
  *       retrait —, instruction recue, en attente)
- * GLS : DELIVERED / DELIVEREDPS = livre, NOTDELIVERED / CANCELED / FINAL
- *       = le colis n'arrivera pas comme prevu.
+ * GLS (releve prod du 24/09/2026) :
+ *   DELIVERED / DELIVEREDPS                                  livre
+ *   NOTDELIVERED / CANCELED / FINAL                          incident
+ *   PREADVICE  etiquette creee, colis pas encore scanne     PAS ENCORE
+ *              par GLS (10 colis, certains depuis le 21/09)  EXPEDIE, comme DC
+ *   INTRANSIT / INDELIVERY                                   en acheminement
  *
  * Un code absent de toutes les listes vaut « En acheminement », et reste
  * visible brut au survol. Pour lister ce qui n'est pas classe, tous
@@ -298,18 +304,18 @@ export const CODES_COLIS = {
     chronopost: {
         relais: ['AB'],
         livre: ['D', 'RI'],
-        incident: ['A2', 'NA', 'AN', 'FI'],
+        incident: ['A2', 'CR', 'NA', 'AN', 'FI'],
         non_scanne: ['DC'],
         notification: ['SM'],
-        acheminement: ['SC', 'O', 'TA', 'RB', 'CL', 'I'],
+        acheminement: ['SC', 'O', 'TA', 'TS', 'RB', 'CL', 'I'],
     },
     gls: {
         relais: [],   // aucun statut « en attente au point relais » observe
         livre: ['DELIVERED', 'DELIVEREDPS'],
         incident: ['NOTDELIVERED', 'CANCELED', 'FINAL'],
-        non_scanne: [],
+        non_scanne: ['PREADVICE'],
         notification: [],
-        acheminement: [],
+        acheminement: ['INTRANSIT', 'INDELIVERY'],
     },
 };
 const CODES_VIDES = { relais: [], livre: [], incident: [], non_scanne: [], notification: [], acheminement: [] };
