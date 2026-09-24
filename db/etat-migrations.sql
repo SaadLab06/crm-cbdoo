@@ -72,7 +72,11 @@ SELECT m.numero, m.objet,
         AND to_regclass('public.passages_rattrapage') IS NOT NULL),
     ('024', 'colis : dernier incident transporteur (incident_code, incident_label, incident_le)', '024-colis-dernier-incident.sql',
         EXISTS (SELECT 1 FROM information_schema.columns
-                 WHERE table_schema = 'public' AND table_name = 'colis' AND column_name = 'incident_code'))
+                 WHERE table_schema = 'public' AND table_name = 'colis' AND column_name = 'incident_code')),
+    ('025', 'commandes.primo_verifie_le / primo_motif + table exclusions_bienvenue', '025-primo-verifie-exclusions-bienvenue.sql',
+        to_regclass('public.exclusions_bienvenue') IS NOT NULL
+        AND EXISTS (SELECT 1 FROM information_schema.columns
+                     WHERE table_schema = 'public' AND table_name = 'commandes' AND column_name = 'primo_verifie_le'))
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 
