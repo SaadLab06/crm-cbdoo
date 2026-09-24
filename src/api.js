@@ -160,6 +160,18 @@ export const signalerProbleme = (id, { motif, detail }) =>
 export const lireDetailsCommande = (id) =>
     appelerApi(`/api/commandes/${encodeURIComponent(id)}/details`);
 
+/**
+ * Ajouter une note de commande (lot D) : { texte, mouvement } — mouvement
+ * = un code de mouvements-stock.js ou null (« Aucun »). La note est
+ * stockee cote CRM ET envoyee vers customer_note WooCommerce ; `woo_ok`
+ * dit si ce second pas a reussi (false n'est pas une erreur : la note est
+ * en base, l'ecran avertit).
+ */
+export const ajouterNoteCommande = (id, { texte, mouvement }) =>
+    appelerApi(`/api/commandes/${encodeURIComponent(id)}/notes`, {
+        methode: 'POST', corps: { texte, mouvement },
+    });
+
 /** La tete de la file du jour : commandes a valider et expeditions en retard. */
 export const lireCommandesATraiter = () => appelerApi('/api/commandes/a-traiter');
 

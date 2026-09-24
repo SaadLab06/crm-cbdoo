@@ -59,7 +59,9 @@ SELECT m.numero, m.objet,
         AND NOT has_table_privilege('crm_web', 'public.commandes', 'UPDATE')),
     ('019', 'tables commandes_crm + journal_actions (validation, historique)', '019-commandes-crm-journal.sql',
         to_regclass('public.commandes_crm') IS NOT NULL
-        AND to_regclass('public.journal_actions') IS NOT NULL)
+        AND to_regclass('public.journal_actions') IS NOT NULL),
+    ('020', 'table notes_commande (notes de commande, lot D)', '020-notes-commande.sql',
+        to_regclass('public.notes_commande') IS NOT NULL)
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 

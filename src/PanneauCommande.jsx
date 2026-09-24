@@ -19,9 +19,10 @@ import { lireDetailsCommande, remettreAValider } from './api.js';
 import { Badge, BoutonSecondaire, Vide } from './composants.jsx';
 import { dateHeure } from './format.js';
 import { AdresseLivraison, NoteClient } from './ValidationCommande.jsx';
+import NotesCommande from './NotesCommande.jsx';
 import { libelleAction } from '../statut-commande.js';
 
-export default function PanneauCommande({ commande, surMiseAJour, surFermer, surErreurDonnees }) {
+export default function PanneauCommande({ commande, surMiseAJour, surOuvrirStock, surFermer, surErreurDonnees }) {
     const [details, setDetails] = useState(null);
     const [echec, setEchec] = useState(false);
     const [erreurAction, setErreurAction] = useState(null);
@@ -103,6 +104,16 @@ export default function PanneauCommande({ commande, surMiseAJour, surFermer, sur
                             </div>
                         </div>
                     )}
+
+                    {/* LES NOTES (lot D) : saisie toujours ouverte, puis la liste. */}
+                    <NotesCommande
+                        commande={commande}
+                        notes={details.notes ?? []}
+                        surChangement={charger}
+                        surMiseAJour={surMiseAJour}
+                        surOuvrirStock={surOuvrirStock}
+                        surErreurDonnees={surErreurDonnees}
+                    />
 
                     <div style={styles.sousTitre}>Historique des actions</div>
                     {details.journal.length === 0

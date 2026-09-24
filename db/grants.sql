@@ -211,7 +211,10 @@ GRANT SELECT ON TABLE
     -- 24/09/2026) : la validation des commandes par Jay et le journal de
     -- ses actions. Ecrites par l'appli seule (section 7 quater).
     public.commandes_crm,
-    public.journal_actions
+    public.journal_actions,
+    -- notes_commande (migration 020, lot D) : les notes de commande
+    -- ecrites depuis le CRM, avec l'etat de leur reflet WooCommerce.
+    public.notes_commande
 TO crm_web;
 
 
@@ -411,6 +414,16 @@ GRANT INSERT         ON TABLE public.journal_actions TO crm_web;
 
 
 -- ---------------------------------------------------------------------
+-- 7 quinquies. notes_commande : INSERT, UPDATE. Pas de DELETE.
+--    Migration 020 (lot D). Une note s'ecrit ici AVANT de partir vers
+--    customer_note WooCommerce ; UPDATE ne sert qu'a l'etat du reflet
+--    (woo_ok, woo_erreur). Une note ne s'efface pas : elle est peut-etre
+--    deja chez WooCommerce, et un journal s'allonge.
+-- ---------------------------------------------------------------------
+GRANT INSERT, UPDATE ON TABLE public.notes_commande TO crm_web;
+
+
+-- ---------------------------------------------------------------------
 -- 8. Sequences : USAGE sur les neuf tables ou l'appli insere.
 --    Sans USAGE, un INSERT sur une colonne id en DEFAULT nextval(...) echoue
 --    avec « permission denied for sequence », alors meme que l'INSERT sur la
@@ -431,7 +444,8 @@ GRANT USAGE ON SEQUENCE
     public.avis_id_seq,
     public.lignes_commande_id_seq,
     public.mouvements_sav_id_seq,
-    public.journal_actions_id_seq
+    public.journal_actions_id_seq,
+    public.notes_commande_id_seq
 TO crm_web;
 
 

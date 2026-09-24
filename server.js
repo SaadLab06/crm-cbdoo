@@ -4155,11 +4155,141 @@ app.get('/api/commandes/:id/details', exigerSession, async (req, res) => {
             commande,
             livraison: details.get(commandeId) ?? null,
             journal: journal.rows,
+            notes: await lireNotesCommande(commandeId),
         });
     } catch (err) {
         console.error('[commandes] details impossibles :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
     }
+});
+
+// =====================================================================
+// NOTES DE COMMANDE — lot D, migration 020
+// =====================================================================
+//
+// Une note ecrite depuis le CRM est STOCKEE ICI (notes_commande) ET part
+// vers customer_note WooCommerce par le mecanisme existant — le webhook
+// crm-commande-modifier, appele avec un diff de lignes VIDE et la note
+// seule. La base d'abord, le webhook ensuite, jamais de rollback : une
+// note en base sans son reflet Woo vaut mieux qu'une note perdue, et
+// `woo_ok` dit a l'ecran ce qui s'est passe.
+//
+// LE MOUVEMENT DE STOCK N'EST PAS CREE ICI. La note porte le type de
+// mouvement demande (`mouvement`), l'ecran ouvre la saisie Stock SAV
+// preremplie, et c'est Jay qui la valide dans l'onglet Stock — c'est LA
+// que la ligne mouvements_sav est ecrite et journalisee. Deux gestes,
+// deux traces, aucun double comptage entre les deux.
+
+/** Les types de mouvement qu'une note peut demander (D2) : les six de
+ *  mouvements-stock.js sauf « Retour revendable », qui n'est pas une
+ *  consigne aux preparateurs. */
+const MOUVEMENTS_NOTE = new Set([
+    'annulation_export', 'echantillon', 'cadeau_ajout', 'echange_envoi', 'renvoi_colis_perdu',
+]);
+const LIMITE_TEXTE_NOTE = 2_000;
+
+async function lireNotesCommande(commandeId) {
+    const { rows } = await pool.query(
+        `SELECT id, texte, auteur, mouvement, woo_ok, woo_erreur, cree_le
+           FROM notes_commande WHERE commande_id = $1
+          ORDER BY cree_le DESC, id DESC LIMIT 200`,
+        [commandeId]
+    );
+    return rows.map((n) => ({ ...n, mouvement_libelle: n.mouvement ? libelleType(n.mouvement) : null }));
+}
+
+/**
+ * Le reflet d'une note dans customer_note WooCommerce, par le webhook de
+ * modification avec un diff vide. Rend { ok, erreur }. Ne leve jamais.
+ *
+ * A VERIFIER AU PREMIER ESSAI REEL : le noeud n8n construit
+ * `line_items: []` a partir d'un diff vide (infra/n8n-commande-modifier.md,
+ * 3.4). WooCommerce ignore un tableau vide — il n'y a rien a retirer ni a
+ * ajouter — mais ce cas n'a jamais ete joue en production.
+ */
+async function envoyerNoteWoo(commande, texte) {
+    try {
+        const r = await fetch(URL_WEBHOOK_COMMANDE, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-crm-secret': SECRET_WEBHOOK_MAIL },
+            body: JSON.stringify({
+                commande_id: commande.id,
+                numero_affiche: commande.numero_affiche,
+                retirer: [], ajouter: [], note: texte,
+            }),
+            signal: AbortSignal.timeout(DELAI_WEBHOOK_COMMANDE_MS),
+        });
+        if (!r.ok) return { ok: false, erreur: `statut HTTP ${r.status}` };
+        const reponse = await r.json().catch(() => ({}));
+        return reponse?.ok ? { ok: true, erreur: null }
+            : { ok: false, erreur: String(reponse?.erreur ?? 'réponse n8n inexploitable').slice(0, 200) };
+    } catch (err) {
+        return { ok: false, erreur: String(err.message ?? err).slice(0, 200) };
+    }
+}
+
+/**
+ * POST /api/commandes/:id/notes — { texte, mouvement }.
+ * Rend { ok, note, woo_ok, commande } ; `woo_ok: false` n'est pas une
+ * erreur HTTP : la note est en base, l'ecran avertit.
+ */
+app.post('/api/commandes/:id/notes', exigerSession, express.json({ limit: '16kb' }), async (req, res) => {
+    const commandeId = idCommandeDe(req);
+    if (!commandeId) return res.status(400).json({ erreur: 'commande invalide' });
+    const texte = typeof req.body?.texte === 'string' ? req.body.texte.trim() : '';
+    if (texte.length === 0) return res.status(400).json({ erreur: 'la note est vide' });
+    if (texte.length > LIMITE_TEXTE_NOTE) return res.status(400).json({ erreur: 'note trop longue' });
+    const mouvementBrut = req.body?.mouvement ?? null;
+    const mouvement = mouvementBrut === null || mouvementBrut === '' ? null : String(mouvementBrut);
+    if (mouvement !== null && !MOUVEMENTS_NOTE.has(mouvement)) {
+        return res.status(400).json({ erreur: 'type de mouvement inconnu' });
+    }
+
+    const client = await pool.connect();
+    let note;
+    let cmd;
+    try {
+        await client.query('BEGIN');
+        cmd = await verrouillerCommande(client, commandeId);
+        if (!cmd) { await client.query('ROLLBACK'); return res.status(404).json({ erreur: 'commande introuvable' }); }
+        const { rows } = await client.query(
+            `INSERT INTO notes_commande (commande_id, commande_numero, texte, auteur, mouvement)
+             VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+            [commandeId, cmd.numero_affiche ?? commandeId, texte, UTILISATEUR_SAV, mouvement]
+        );
+        note = rows[0];
+        await journaliser(client, {
+            commandeId, commandeNumero: cmd.numero_affiche, action: 'note',
+            motif: mouvement,
+            detail: texte.length > 200 ? `${texte.slice(0, 200)}…` : texte,
+        });
+        await client.query('COMMIT');
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('[commandes] note impossible :', err.message);
+        return res.status(503).json({ erreur: 'La note n’a pas pu être enregistrée. Votre saisie est conservée.' });
+    } finally {
+        client.release();
+    }
+
+    // Le reflet WooCommerce, ensuite, sans rollback.
+    const woo = await envoyerNoteWoo(cmd, texte);
+    if (!woo.ok) console.error('[commandes] note non reflétée dans WooCommerce :', woo.erreur);
+    try {
+        await pool.query(
+            `UPDATE notes_commande SET woo_ok = $2, woo_erreur = $3 WHERE id = $1`,
+            [note.id, woo.ok, woo.erreur]
+        );
+    } catch (err) {
+        console.error('[commandes] etat woo de la note non enregistre :', err.message);
+    }
+    res.json({
+        ok: true,
+        note: { ...note, woo_ok: woo.ok, woo_erreur: woo.erreur,
+                mouvement_libelle: mouvement ? libelleType(mouvement) : null },
+        woo_ok: woo.ok,
+        commande: await lireCommandeEnrichie(commandeId),
+    });
 });
 
 /**
@@ -5196,6 +5326,19 @@ app.post('/api/stock/mouvements', exigerSession, express.json({ limit: '32kb' })
                      UTILISATEUR_SAV, commentaire]
                 );
                 ecrites.push(rows[0]);
+            }
+            // Le journal des actions de Jay (lot C5) : un mouvement de stock
+            // rattache a une commande y va, dans la meme transaction que les
+            // lignes — une saisie sans commande (ticket SAV) n'y est pas.
+            if (commande) {
+                const grammes = ecrites.reduce((s, l) => s + (l.grammes ?? 0), 0);
+                await journaliser(client, {
+                    commandeId: commande.id, commandeNumero: commande.numero_affiche,
+                    action: 'mouvement_stock', motif: type.code,
+                    detail: `${libelleType(type.code)} : ${ecrites.length} ligne${ecrites.length > 1 ? 's' : ''}, `
+                        + `${type.sens === 1 ? '+' : '−'}${grammes} g`
+                        + (commentaire ? ` — ${commentaire}` : ''),
+                });
             }
             await client.query('COMMIT');
         } catch (err) {
