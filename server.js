@@ -41,7 +41,7 @@ import {
 // Partage avec src/Commandes.jsx : les libelles courts des paiements et des
 // livraisons, et le transporteur qu'on en deduit. Un seul dictionnaire.
 import {
-    libellePaiement, libelleLivraison, transporteurDeCommande,
+    libellePaiement, libelleLivraison, transporteurDeCommande, MODES_LIVRAISON, MODE_AUTRE,
 } from './libelles-commande.js';
 // Partage avec l'appli : le statut CRM (calcule a la lecture, jamais fige),
 // le retard d'expedition, le statut d'un colis, et les listes blanches des
@@ -699,7 +699,7 @@ app.get('/api/colis', exigerSession, async (req, res) => {
                     livre_confirme_le, ...visible } = k;
             return {
                 ...visible,
-                livraison_court: libelleLivraison(mode_livraison ?? livraison_transporteur).court,
+                livraison_court: libelleLivraison(mode_livraison, livraison_transporteur).court,
                 statut_woo: statut,
                 statut_colis: st,
                 source: 'colis',
@@ -734,7 +734,7 @@ app.get('/api/colis', exigerSession, async (req, res) => {
                 pays: o.pays, numero_suivi: o.tracking, expedie_le: null,
                 dernier_evenement_le: null, dernier_code: null, dernier_label: null, livre_le: null,
                 suivi_ecarte_le: o.suivi_ecarte_le, nb_commandes: null, historique_complet: null,
-                livraison_court: libelleLivraison(o.mode_livraison ?? o.transporteur).court,
+                livraison_court: libelleLivraison(o.mode_livraison, o.transporteur).court,
                 statut_woo: o.statut,
                 statut_colis: { ...statutColisParCodeServeur('retard_expedition'),
                                 code_brut: null, detail: { prevu: crm.retard_expedition.prevu } },
@@ -3809,8 +3809,8 @@ function poserCrm(o, maintenant) {
     return {
         ...o,
         paiement_court: libellePaiement(o.paiement).court,
-        livraison_court: libelleLivraison(o.mode_livraison ?? o.transporteur).court,
-        livraison_brut: o.mode_livraison ?? o.transporteur,
+        livraison_court: libelleLivraison(o.mode_livraison, o.transporteur).court,
+        livraison_brut: [o.mode_livraison, o.transporteur].filter(Boolean).join(' · ') || null,
         crm: enrichirCommande(o, maintenant),
     };
 }
@@ -3842,25 +3842,35 @@ async function verrouillerCommande(client, commandeId) {
  */
 async function libellesCommandes() {
     const { rows } = await pool.query(
-        `SELECT 'paiement' AS genre, o.paiement AS brut, count(*)::int AS n
-           FROM commandes o WHERE o.paiement IS NOT NULL GROUP BY 1, 2
+        `SELECT 'paiement' AS genre, o.paiement AS brut, NULL::text AS colonne, count(*)::int AS n
+           FROM commandes o WHERE o.paiement IS NOT NULL GROUP BY 1, 2, 3
          UNION ALL
-         SELECT 'livraison', COALESCE(o.mode_livraison, o.transporteur), count(*)::int
-           FROM commandes o WHERE COALESCE(o.mode_livraison, o.transporteur) IS NOT NULL
-          GROUP BY 1, 2`
+         SELECT 'livraison', o.mode_livraison, o.transporteur, count(*)::int
+           FROM commandes o WHERE o.mode_livraison IS NOT NULL OR o.transporteur IS NOT NULL
+          GROUP BY 1, 2, 3`
     );
     const paiements = new Map();
-    const livraisons = new Map();
     const detail = { paiements: [], livraisons: [] };
+    let autre = 0;
     for (const r of rows) {
-        const t = r.genre === 'paiement' ? libellePaiement(r.brut) : libelleLivraison(r.brut);
-        const cible = r.genre === 'paiement' ? paiements : livraisons;
-        if (!cible.has(t.court)) cible.set(t.court, []);
-        cible.get(t.court).push(r.brut);
-        detail[r.genre === 'paiement' ? 'paiements' : 'livraisons']
-            .push({ brut: r.brut, court: t.court, connu: t.connu, n: r.n,
-                    ...(r.genre === 'livraison' ? { transporteur: t.transporteur } : {}) });
+        if (r.genre === 'paiement') {
+            const t = libellePaiement(r.brut);
+            if (!paiements.has(t.court)) paiements.set(t.court, []);
+            paiements.get(t.court).push(r.brut);
+            detail.paiements.push({ brut: r.brut, court: t.court, connu: t.connu, n: r.n });
+        } else {
+            // LIVRAISON : le mode se calcule (libelles-commande.js), le
+            // libelle brut et la colonne transporteur sont rendus tels
+            // quels pour verification.
+            const t = libelleLivraison(r.brut, r.colonne);
+            if (t.court === MODE_AUTRE) autre += r.n;
+            detail.livraisons.push({ brut: r.brut, colonne: r.colonne, court: t.court, connu: t.connu,
+                                     transporteur: t.transporteur, type: t.type, n: r.n });
+        }
     }
+    detail.livraisons.sort((a, b) => b.n - a.n);
+    // Les six modes, toujours ; « Autre » seulement si une commande y tombe.
+    const livraisons = autre > 0 ? [...MODES_LIVRAISON, MODE_AUTRE] : [...MODES_LIVRAISON];
     return { paiements, livraisons, detail };
 }
 
@@ -3917,7 +3927,10 @@ app.get('/api/commandes', exigerSession, async (req, res) => {
 
         // Un filtre sur un court inconnu ne rend rien — c'est ce qu'il dit.
         const brutsPaiement = paiementVoulu ? (libelles.paiements.get(paiementVoulu) ?? []) : null;
-        const brutsLivraison = livraisonVoulue ? (libelles.livraisons.get(livraisonVoulue) ?? []) : null;
+        // La livraison se filtre sur le MODE CALCULE (six valeurs + Autre),
+        // pas sur le libelle brut : en JS, apres calcul, comme le statut CRM.
+        // Un mode inconnu ne correspond a aucune ligne : liste vide, pas d'erreur.
+        const modeLivraison = livraisonVoulue || null;
 
         const motif = echapperLike(q);
         const suffixe = q.length > 0 ? suffixeTelephone(q) : null;
@@ -3927,7 +3940,6 @@ app.get('/api/commandes', exigerSession, async (req, res) => {
             suffixe,                   // $3
             periode,                   // $4
             brutsPaiement,             // $5 : NULL = pas de filtre
-            brutsLivraison,            // $6
         ];
 
         const { rows } = await pool.query(
@@ -3966,8 +3978,6 @@ app.get('/api/commandes', exigerSession, async (req, res) => {
                         ELSE true
                      END)
                 AND ($5::text[] IS NULL OR o.paiement = ANY($5::text[]))
-                AND ($6::text[] IS NULL
-                     OR COALESCE(o.mode_livraison, o.transporteur) = ANY($6::text[]))
               ORDER BY o.date_commande DESC, o.id DESC`,
             params
         );
@@ -3975,7 +3985,8 @@ app.get('/api/commandes', exigerSession, async (req, res) => {
         // Les libelles courts et le statut CRM, poses sur chaque ligne :
         // l'ecran n'a pas a refaire la correspondance, et le brut reste la
         // pour le survol.
-        const enrichies = rows.map((o) => poserCrm(o, maintenant));
+        const enrichies = rows.map((o) => poserCrm(o, maintenant))
+            .filter((o) => modeLivraison === null || o.livraison_court === modeLivraison);
 
         // LES COMPTEURS DES PASTILLES se calculent AVANT le filtre de
         // statut, sur tout ce que les autres filtres ont retenu : une
@@ -4011,7 +4022,7 @@ app.get('/api/commandes', exigerSession, async (req, res) => {
             compteurs,
             filtres: {
                 paiements: [...libelles.paiements.keys()].sort((a, b) => a.localeCompare(b, 'fr')),
-                livraisons: [...libelles.livraisons.keys()].sort((a, b) => a.localeCompare(b, 'fr')),
+                livraisons: libelles.livraisons,
             },
         });
     } catch (err) {

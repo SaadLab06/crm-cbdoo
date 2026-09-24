@@ -9,8 +9,8 @@
 // =====================================================================
 // COMMENT COMPLETER
 //
-// Une entree = { motif, court } (paiement) ou { motif, court, transporteur }
-// (livraison). `motif` est le DEBUT du libelle brut, compare :
+// PAIEMENT : une entree = { motif, court }. `motif` est le DEBUT du libelle
+// brut, compare :
 //   - sans distinction de casse,
 //   - sans les accents,
 //   - en ignorant tout ce qui suit « : » (ex. « Point Relais (24h): Offert »
@@ -26,11 +26,11 @@
 // libelle brut au survol. GET /api/commandes/libelles?non_mappes=1 les
 // liste, pour voir ce qui reste a completer.
 //
-// LA REGLE « 24h » : un mode de livraison qui annonce « 24h » sans nommer
-// de transporteur est du Chronopost (releve du 20/08/2026,
+// LIVRAISON : pas de dictionnaire, une REGLE (voir plus bas). La regle
+// « 24h » : un mode de livraison qui annonce « 24h » sans nommer de
+// transporteur est du Chronopost (releve du 20/08/2026,
 // infra/n8n-colis-polling.md : « Livraison Domicile (24h) » et « Point
-// Relais (24h) » sont du Chronopost non etiquete). Elle s'applique aussi
-// au repli, pas seulement au dictionnaire.
+// Relais (24h) » sont du Chronopost non etiquete).
 // =====================================================================
 
 export const PAIEMENTS = [
@@ -39,11 +39,27 @@ export const PAIEMENTS = [
     { motif: 'syspay', court: 'Syspay' },
 ];
 
-export const LIVRAISONS = [
-    { motif: 'point relais (24h)', court: 'Chronopost Point relais', transporteur: 'chronopost' },
-    { motif: 'livraison domicile (24h)', court: 'Chronopost Domicile', transporteur: 'chronopost' },
-    { motif: 'colissimo domicile', court: 'Colissimo Domicile', transporteur: 'colissimo' },
-];
+// =====================================================================
+// LES MODES DE LIVRAISON : SIX VALEURS, ET UNE REGLE — PAS UN DICTIONNAIRE
+// (fix du 24/09/2026). Le repli automatique produisait des doublons
+// (« Colissimo avec signature », « Colissimo Point relais », « Colissimo
+// Point Relais », « Colissimo relais »...). Le mode se CALCULE depuis le
+// libelle brut, insensible a la casse et aux accents :
+//   - transporteur : « chronopost », « colissimo » ou « gls » nomme dans
+//     le libelle ; sinon celui de commandes.transporteur s'il est
+//     renseigne ; sinon « 24h » present -> Chronopost ; sinon Autre ;
+//   - type : « relais » present -> Point relais ; sinon Domicile (« avec
+//     signature » et toute autre variante domicile comprises).
+// Resultat : « <Transporteur> <Type> », ou « Autre » — avec le libelle
+// brut au survol, jamais perdu ni devine.
+// =====================================================================
+export const NOMS_TRANSPORTEURS = { chronopost: 'Chronopost', colissimo: 'Colissimo', gls: 'GLS' };
+export const TYPES_LIVRAISON = { domicile: 'Domicile', relais: 'Point relais' };
+export const MODE_AUTRE = 'Autre';
+
+/** Les six modes, dans l'ordre des listes deroulantes. */
+export const MODES_LIVRAISON = ['chronopost', 'colissimo', 'gls'].flatMap((t) =>
+    ['domicile', 'relais'].map((k) => `${NOMS_TRANSPORTEURS[t]} ${TYPES_LIVRAISON[k]}`));
 
 /** Les trois transporteurs connus du CRM (table colis + vue_colis). */
 export const TRANSPORTEURS = ['chronopost', 'colissimo', 'gls'];
@@ -72,16 +88,11 @@ function repli(brut) {
     return coupe.length > 0 ? coupe : base.trim();
 }
 
-/**
- * Le transporteur devine dans un libelle de livraison, dictionnaire ou
- * pas : « colissimo » et « gls » se nomment ; « chronopost » aussi, et
- * « 24h » sans autre nom vaut Chronopost. null si rien ne se reconnait —
- * on ne devine pas au-dela.
- */
-function transporteurDevine(normalise) {
+/** Le transporteur NOMME dans un texte, ou null. */
+function transporteurNomme(normalise) {
+    if (normalise.includes('chronopost')) return 'chronopost';
     if (normalise.includes('colissimo')) return 'colissimo';
     if (/\bgls\b/.test(normalise)) return 'gls';
-    if (normalise.includes('chronopost') || normalise.includes('24h')) return 'chronopost';
     return null;
 }
 
@@ -107,19 +118,32 @@ export function libellePaiement(brut) {
 }
 
 /**
- * Un mode de livraison -> { brut, court, connu, transporteur }.
- * `transporteur` ∈ chronopost | colissimo | gls | null, dictionnaire ou
- * devine (regle « 24h »).
+ * Un mode de livraison -> { brut, court, connu, transporteur, type }.
+ *   brut         le libelle tel que WooCommerce le donne (mode_livraison)
+ *   colonne      commandes.transporteur, le transporteur par defaut quand
+ *                le libelle ne le nomme pas (facultatif)
+ *   court        « Chronopost Point relais »... ou « Autre »
+ *   transporteur chronopost | colissimo | gls | null
+ *   type         domicile | relais
+ *   connu        false quand le transporteur n'a pas pu etre etabli
  */
-export function libelleLivraison(brut) {
-    if (brut === null || brut === undefined || String(brut).trim() === '') {
-        return { brut: null, court: null, connu: false, transporteur: null };
+export function libelleLivraison(brut, colonne = null) {
+    const texte = brut === null || brut === undefined ? '' : String(brut).trim();
+    const n = normaliserLibelle(texte);
+    const nc = normaliserLibelle(colonne);
+    const transporteur = transporteurNomme(n)
+        ?? transporteurNomme(nc)
+        ?? (n.includes('24h') ? 'chronopost' : null);
+    const type = n.includes('relais') ? 'relais' : 'domicile';
+    if (texte === '' && !transporteur) {
+        return { brut: null, court: null, connu: false, transporteur: null, type };
     }
-    const e = chercher(LIVRAISONS, brut);
-    if (e) return { brut: String(brut), court: e.court, connu: true, transporteur: e.transporteur };
     return {
-        brut: String(brut), court: repli(brut), connu: false,
-        transporteur: transporteurDevine(normaliserLibelle(brut)),
+        brut: texte || null,
+        court: transporteur ? `${NOMS_TRANSPORTEURS[transporteur]} ${TYPES_LIVRAISON[type]}` : MODE_AUTRE,
+        connu: transporteur !== null,
+        transporteur,
+        type,
     };
 }
 
@@ -134,7 +158,5 @@ export function libelleLivraison(brut) {
 export function transporteurDeCommande({ colis_transporteur, statut, mode_livraison, transporteur }) {
     if (colis_transporteur && TRANSPORTEURS.includes(colis_transporteur)) return colis_transporteur;
     if (typeof statut === 'string' && statut.startsWith('lpc_')) return 'colissimo';
-    const l = libelleLivraison(mode_livraison);
-    if (l.transporteur) return l.transporteur;
-    return libelleLivraison(transporteur).transporteur;
+    return libelleLivraison(mode_livraison, transporteur).transporteur;
 }
