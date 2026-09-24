@@ -61,7 +61,7 @@ export default function PanneauCommande({ commande, surMiseAJour, surOuvrirStock
     return (
         <div style={styles.panneau}>
             <div style={styles.titreLigne}>
-                <div style={styles.titre}>Notes et historique</div>
+                <div style={styles.titre}>Notes</div>
                 <BoutonSecondaire onClick={surFermer}>Fermer</BoutonSecondaire>
             </div>
 
@@ -90,7 +90,7 @@ export default function PanneauCommande({ commande, surMiseAJour, surOuvrirStock
             )}
 
             {echec && (
-                <Vide>Les détails de cette commande n’ont pas pu être lus — réessayez.</Vide>
+                <Vide>Détails inaccessibles — réessayez.</Vide>
             )}
             {!echec && details === null && <Vide>Chargement…</Vide>}
 
@@ -115,9 +115,11 @@ export default function PanneauCommande({ commande, surMiseAJour, surOuvrirStock
                         surErreurDonnees={surErreurDonnees}
                     />
 
-                    <div style={styles.sousTitre}>Historique des actions</div>
+                    {/* Le journal n'apparait que s'il a quelque chose a dire
+                        (partie 2) : pas de titre ni de « aucune action ». */}
+                    {details.journal.length > 0 && <div style={styles.sousTitre}>Actions</div>}
                     {details.journal.length === 0
-                        ? <div style={styles.vide}>Aucune action enregistrée sur cette commande.</div>
+                        ? null
                         : <ul style={styles.journal}>
                             {details.journal.map((j) => (
                                 <li key={j.id} style={styles.action}>
@@ -154,7 +156,6 @@ const styles = {
         fontSize: 11.5, textTransform: 'uppercase', letterSpacing: '0.06em',
         color: C.soft, fontWeight: 700, margin: '16px 0 8px',
     },
-    vide: { font: `italic 13px ${font}`, color: C.soft },
     journal: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 6 },
     action: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', font: `13.5px ${font}` },
     quand: { color: C.soft, whiteSpace: 'nowrap', minWidth: 120 },

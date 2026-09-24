@@ -44,8 +44,7 @@ export function AdresseLivraison({ livraison, telephoneFiche }) {
     if (!livraison) {
         return (
             <div style={styles.adresseAbsente}>
-                Adresse indisponible : le webhook WooCommerce de cette commande n’est
-                plus en base (purge à 30 jours). À lire dans WooCommerce.
+                Adresse purgée (30 j) : voir WooCommerce.
             </div>
         );
     }
@@ -54,18 +53,15 @@ export function AdresseLivraison({ livraison, telephoneFiche }) {
     if (!a) {
         return (
             <div style={styles.adresseAbsente}>
-                Le dernier webhook WooCommerce de cette commande ne porte pas d’adresse.
-                À lire dans WooCommerce.
+                Adresse absente du webhook : voir WooCommerce.
                 {tel && <div style={{ ...styles.telephone, color: C.ink }}>📞 {telephoneBrutLisible(tel)}</div>}
             </div>
         );
     }
     return (
         <div style={styles.adresse}>
-            <div style={styles.adresseTitre}>
-                Adresse de livraison
-                {a.depuis_facturation && <span style={styles.adresseNote}> (identique à la facturation)</span>}
-            </div>
+            {/* Pas de titre « Adresse de livraison » ni de mention « identique
+                a la facturation » : l'adresse se reconnait seule (partie 2). */}
             {a.nom && <div style={styles.adresseNom}>{a.nom}</div>}
             {a.societe && <div>{a.societe}</div>}
             {a.ligne1 && <div>{a.ligne1}</div>}
@@ -76,18 +72,19 @@ export function AdresseLivraison({ livraison, telephoneFiche }) {
             {a.pays && <div>{libellePays(a.pays)}</div>}
             <div style={styles.telephone}>
                 <span aria-hidden="true">📞</span>{' '}
-                {tel ? telephoneBrutLisible(tel) : <span style={styles.absent}>aucun téléphone</span>}
+                {tel ? telephoneBrutLisible(tel) : <span style={styles.absent}>—</span>}
             </div>
         </div>
     );
 }
 
-/** La note client WooCommerce, MISE EN AVANT si non vide. */
+/** La note client WooCommerce, MISE EN AVANT si non vide — et RIEN si
+ *  vide : pas de bloc « Aucune note client » (partie 2). */
 export function NoteClient({ texte }) {
-    if (!texte) return <div style={styles.noteVide}>Aucune note client.</div>;
+    if (!texte) return null;
     return (
         <div style={styles.noteClient}>
-            <div style={styles.noteTitre}>Note du client</div>
+            <div style={styles.noteTitre}>Note client</div>
             <div style={styles.noteTexte}>{texte}</div>
         </div>
     );
@@ -183,9 +180,7 @@ export default function ValidationCommande({ commande, surMiseAJour, surTermine,
     if (bandeau) {
         return (
             <div style={styles.bandeau} role="status">
-                <span>
-                    <strong>Commande validée</strong> — prête à expédier.
-                </span>
+                <span><strong>Validée</strong></span>
                 <BoutonSecondaire onClick={annuler} disabled={enCours}>
                     {enCours ? 'Annulation…' : 'Annuler'}
                 </BoutonSecondaire>
@@ -210,7 +205,7 @@ export default function ValidationCommande({ commande, surMiseAJour, surTermine,
                     </span>
                 )}
                 {crm.expedition_prevue && !crm.retard_expedition && (
-                    <span style={styles.prevu}>expédition prévue le {crm.expedition_prevue.slice(8, 10)}/{crm.expedition_prevue.slice(5, 7)}</span>
+                    <span style={styles.prevu}>Expédition prévue {crm.expedition_prevue.slice(8, 10)}/{crm.expedition_prevue.slice(5, 7)}</span>
                 )}
             </div>
 
@@ -220,12 +215,7 @@ export default function ValidationCommande({ commande, surMiseAJour, surTermine,
                     <NoteClient texte={commande.livraison?.note_client ?? null} />
                     {/* `sansProduits` : la ligne du tableau les montre deja
                         (onglet Commandes) — pas de seconde liste. */}
-                    {!sansProduits && (
-                        <>
-                            <div style={styles.produitsTitre}>Produits</div>
-                            <ProduitsCommande lignes={commande.lignes} />
-                        </>
-                    )}
+                    {!sansProduits && <ProduitsCommande lignes={commande.lignes} />}
                 </div>
             </div>
 
@@ -235,7 +225,7 @@ export default function ValidationCommande({ commande, surMiseAJour, surTermine,
                         {enCours ? 'Enregistrement…' : 'Valider'}
                     </button>
                     <BoutonSecondaire onClick={() => { setSignalement(true); setErreur(null); }} disabled={enCours}>
-                        Signaler un problème
+                        Signaler
                     </BoutonSecondaire>
                     {erreur && <span style={styles.erreur}>{erreur}</span>}
                 </div>
@@ -258,7 +248,7 @@ export default function ValidationCommande({ commande, surMiseAJour, surTermine,
                         ))}
                     </div>
                     <label style={styles.etiquette}>
-                        Précision (facultatif)
+                        Précision
                         <textarea
                             value={detail}
                             onChange={(e) => setDetail(e.target.value)}
@@ -275,10 +265,9 @@ export default function ValidationCommande({ commande, surMiseAJour, surTermine,
                             disabled={enCours || !motif}
                             style={{ ...styles.boutonSignaler, ...(enCours || !motif ? styles.boutonInactif : null) }}
                         >
-                            {enCours ? 'Enregistrement…' : erreur ? 'Réessayer' : 'Enregistrer le problème'}
+                            {enCours ? 'Enregistrement…' : erreur ? 'Réessayer' : 'Enregistrer'}
                         </button>
                         <BoutonSecondaire onClick={() => setSignalement(false)} disabled={enCours}>Annuler</BoutonSecondaire>
-                        {!motif && !enCours && <span style={styles.raison}>Choisissez un motif.</span>}
                     </div>
                 </form>
             )}
@@ -299,11 +288,6 @@ const styles = {
     colonnes: { display: 'flex', gap: 24, flexWrap: 'wrap', alignItems: 'flex-start' },
     colonneDroite: { flex: '1 1 280px', display: 'flex', flexDirection: 'column', gap: 8 },
     adresse: { flex: '1 1 260px', font: `14px/1.45 ${font}`, color: C.ink },
-    adresseTitre: {
-        fontSize: 11.5, textTransform: 'uppercase', letterSpacing: '0.06em',
-        color: C.soft, fontWeight: 700, marginBottom: 4,
-    },
-    adresseNote: { textTransform: 'none', letterSpacing: 0, fontWeight: 500 },
     adresseNom: { fontWeight: 700 },
     adresseAbsente: { flex: '1 1 260px', font: `italic 13.5px ${font}`, color: C.amber },
     telephone: { font: `700 17px ${mono}`, marginTop: 6, letterSpacing: '0.02em' },
@@ -314,8 +298,6 @@ const styles = {
     },
     noteTitre: { font: `700 12px ${font}`, color: C.amber, textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: 4 },
     noteTexte: { font: `14px/1.5 ${font}`, whiteSpace: 'pre-wrap' },
-    noteVide: { font: `italic 13px ${font}`, color: C.soft },
-    produitsTitre: { fontSize: 11.5, textTransform: 'uppercase', letterSpacing: '0.06em', color: C.soft, fontWeight: 700 },
     produits: { margin: 0, paddingLeft: 18 },
     produit: { font: `13.5px/1.5 ${font}` },
     actions: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 12 },
@@ -344,7 +326,6 @@ const styles = {
         border: `1px solid ${C.sageLine}`, borderRadius: 8, background: C.card,
         outlineColor: C.forest, resize: 'vertical', display: 'block', marginTop: 4,
     },
-    raison: { font: `13px ${font}`, color: C.amber },
     erreur: { font: `13.5px ${font}`, color: C.red },
     bandeau: {
         display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap',

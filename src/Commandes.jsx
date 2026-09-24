@@ -169,7 +169,7 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
                     style={styles.liste}
                     aria-label="Paiement"
                 >
-                    <option value="">Paiement : tous</option>
+                    <option value="">Paiement</option>
                     {(donnees?.filtres?.paiements ?? []).map((p) => (
                         <option key={p} value={p}>{p}</option>
                     ))}
@@ -180,7 +180,7 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
                     style={styles.liste}
                     aria-label="Livraison"
                 >
-                    <option value="">Livraison : toutes</option>
+                    <option value="">Livraison</option>
                     {(donnees?.filtres?.livraisons ?? []).map((l) => (
                         <option key={l} value={l}>{l}</option>
                     ))}
@@ -197,7 +197,7 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
                         type="button" role="tab" aria-selected={filtres.statut === '' && !filtres.retard}
                         onClick={() => setFiltres((f) => ({ ...f, statut: '', retard: false, page: 1 }))}
                         style={{ ...styles.pastille, ...(filtres.statut === '' && !filtres.retard ? styles.pastilleActive : null) }}
-                    >Tous les statuts</button>
+                    >Tous</button>
                     {STATUTS_CRM.map((st) => (
                         <button
                             key={st.code} type="button" role="tab"
@@ -218,7 +218,7 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
                             ...(filtres.retard ? styles.pastilleRetardActive : null),
                         }}
                     >
-                        Expédition en retard <span style={styles.pastilleCompte}>({donnees.compteurs.retard})</span>
+                        Retard <span style={styles.pastilleCompte}>({donnees.compteurs.retard})</span>
                     </button>
                 </div>
             )}
@@ -227,9 +227,7 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
 
             {echec && (
                 <Carte style={styles.echec}>
-                    <strong>Les données ne sont pas accessibles pour le moment.</strong>{' '}
-                    Les commandes ne peuvent pas être lues. Ce n’est pas une liste
-                    vide : c’est une liste inconnue.
+                    <strong>Données inaccessibles.</strong>
                 </Carte>
             )}
 
@@ -237,11 +235,7 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
 
             {!echec && donnees !== null && (
                 commandes.length === 0
-                    ? <Carte><Vide>
-                        {filtreActif
-                            ? 'Aucune commande ne correspond à ces filtres.'
-                            : 'Aucune commande dans la base.'}
-                      </Vide></Carte>
+                    ? <Carte><Vide>Aucune commande.</Vide></Carte>
                     : <Carte style={{ overflow: 'hidden' }}>
                         {/* Neuf colonnes : le tableau defile dans sa carte
                             plutot que de faire deborder la page. */}
@@ -409,7 +403,7 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
                         <div style={styles.sousBadge}>
                             <Badge ton="redVif" title={`Jour d’expédition prévu : ${retard.prevu}`}
                                 style={{ whiteSpace: 'normal', display: 'inline-block', lineHeight: 1.35 }}>
-                                Expédition en retard · prévue le {jourCourt(retard.prevu)}
+                                Retard · prévu {jourCourt(retard.prevu)}
                             </Badge>
                         </div>
                     )}
@@ -436,7 +430,7 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
                             }}
                             style={styles.lienClient}
                           >{commande.client_nom}</button>
-                        : <span style={styles.sansFiche}>Aucune fiche client</span>}
+                        : <span style={styles.sansFiche}>Sans fiche</span>}
                 </Td>
 
                 <Td style={styles.celluleProduits}>
@@ -463,7 +457,7 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
                             aria-expanded={ouvert === 'modifier'}
                             style={{ ...styles.boutonModifier, ...(ouvert === 'modifier' ? styles.boutonModifierOuvert : null) }}
                         >
-                            {ouvert === 'modifier' ? 'Fermer' : 'Modifier la commande'}
+                            {ouvert === 'modifier' ? 'Fermer' : 'Modifier'}
                         </button>
                         <button
                             type="button"
@@ -471,7 +465,7 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
                             aria-expanded={ouvert === 'details'}
                             style={{ ...styles.boutonDetails, ...(ouvert === 'details' ? styles.boutonModifierOuvert : null) }}
                         >
-                            {ouvert === 'details' ? 'Fermer' : 'Notes et historique'}
+                            {ouvert === 'details' ? 'Fermer' : 'Notes'}
                         </button>
                     </div>
                 </Td>

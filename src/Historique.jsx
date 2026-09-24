@@ -62,7 +62,7 @@ export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreu
             <TitreSection
                 titre="Historique des actions"
                 droite={filtreActif && (
-                    <BoutonSecondaire onClick={() => setFiltres({ ...FILTRES_VIDES })}>Effacer les filtres</BoutonSecondaire>
+                    <BoutonSecondaire onClick={() => setFiltres({ ...FILTRES_VIDES })}>Effacer</BoutonSecondaire>
                 )}
             />
             <Vues vue={filtres.vue} surChanger={(vue) => setFiltres((f) => ({ ...f, vue }))} />
@@ -78,7 +78,7 @@ export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreu
                     onChange={(e) => setFiltres((f) => ({ ...f, action: e.target.value }))}
                     style={styles.champ} aria-label="Action"
                 >
-                    <option value="">Toutes les actions</option>
+                    <option value="">Toutes</option>
                     {ACTIONS_JOURNAL.map((a) => <option key={a.valeur} value={a.valeur}>{a.texte}</option>)}
                 </select>
                 <input
@@ -92,14 +92,13 @@ export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreu
 
             {echec && (
                 <Carte style={styles.echec}>
-                    <strong>Les données ne sont pas accessibles pour le moment.</strong>{' '}
-                    L’historique ne peut pas être lu.
+                    <strong>Données inaccessibles.</strong>
                 </Carte>
             )}
             {!echec && donnees === null && <div style={styles.attente}>Chargement…</div>}
             {!echec && donnees !== null && (
                 actions.length === 0
-                    ? <Carte><Vide>{filtreActif ? 'Aucune action ne correspond à ces filtres.' : 'Aucune action enregistrée.'}</Vide></Carte>
+                    ? <Carte><Vide>{filtreActif ? 'Aucune action.' : 'Aucune action.'}</Vide></Carte>
                     : <Carte style={{ overflow: 'hidden' }}>
                         <div style={styles.defilement}>
                             <table style={styles.tableau}>
@@ -143,7 +142,7 @@ export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreu
                         </div>
                       </Carte>
             )}
-            {donnees?.tronque && <div style={styles.etat}>Liste tronquée : affinez les filtres.</div>}
+            {donnees?.tronque && <div style={styles.etat}>Liste tronquée.</div>}
         </div>
     );
 }
@@ -201,14 +200,13 @@ function TachesArchivees({ surOuvrirFiche, surOuvrirCommande, surErreurDonnees }
             {erreurAction && <div style={styles.erreur}>{erreurAction}</div>}
             {echec && (
                 <Carte style={styles.echec}>
-                    <strong>Les données ne sont pas accessibles pour le moment.</strong>{' '}
-                    Les tâches archivées ne peuvent pas être lues.
+                    <strong>Données inaccessibles.</strong>
                 </Carte>
             )}
             {!echec && donnees === null && <div style={styles.attente}>Chargement…</div>}
             {!echec && donnees !== null && (
                 taches.length === 0
-                    ? <Carte><Vide>Aucune tâche archivée.</Vide></Carte>
+                    ? <Carte><Vide>Aucune.</Vide></Carte>
                     : <Carte style={{ overflow: 'hidden' }}>
                         <div style={styles.defilement}>
                             <table style={styles.tableau}>

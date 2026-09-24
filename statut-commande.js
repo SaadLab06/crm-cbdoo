@@ -247,9 +247,9 @@ export const STATUTS_COLIS = [
     { code: 'retard_expedition', texte: 'Retard expédition', ton: 'redVif', ordre: 0 },
     { code: 'retard_livraison',  texte: 'Retard livraison',  ton: 'redVif', ordre: 1 },
     { code: 'incident',          texte: 'Incident',          ton: 'red',    ordre: 2 },
-    { code: 'pas_expedie',       texte: 'Pas encore expédié', ton: 'gris',  ordre: 3 },
+    { code: 'pas_expedie',       texte: 'Pas expédié',       ton: 'gris',   ordre: 3 },
     { code: 'acheminement',      texte: 'En acheminement',   ton: 'blue',   ordre: 3 },
-    { code: 'relais',            texte: 'Disponible au point relais', ton: 'amber', ordre: 3 },
+    { code: 'relais',            texte: 'Au point relais',   ton: 'amber',  ordre: 3 },
     { code: 'livre',             texte: 'Livré',             ton: 'sage',   ordre: 4 },
 ];
 const COLIS_PAR_CODE = new Map(STATUTS_COLIS.map((s) => [s.code, s]));

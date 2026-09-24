@@ -80,8 +80,6 @@ export default function NotesCommande({ commande, notes, surChangement, surMiseA
 
     return (
         <div style={styles.bloc}>
-            <div style={styles.sousTitre}>Notes de commande</div>
-
             <form onSubmit={enregistrer} style={styles.formulaire}>
                 <textarea
                     value={texte}
@@ -89,7 +87,7 @@ export default function NotesCommande({ commande, notes, surChangement, surMiseA
                     rows={2}
                     maxLength={2000}
                     disabled={enCours}
-                    placeholder="Ajouter une note (elle est aussi ajoutée à la commande WooCommerce)…"
+                    placeholder="Note (ajoutée aussi dans WooCommerce)…"
                     style={styles.saisie}
                 />
                 <div style={styles.etiquette}>Mouvement stock</div>
@@ -127,14 +125,13 @@ export default function NotesCommande({ commande, notes, surChangement, surMiseA
                         disabled={!pret || enCours}
                         style={{ ...styles.bouton, ...(!pret || enCours ? styles.boutonInactif : null) }}
                     >
-                        {enCours ? 'Enregistrement…' : erreur ? 'Réessayer' : 'Enregistrer la note'}
+                        {enCours ? 'Enregistrement…' : erreur ? 'Réessayer' : 'Enregistrer'}
                     </button>
-                    {!pret && !enCours && <span style={styles.raison}>Écrivez la note.</span>}
                 </div>
             </form>
 
             {notes.length === 0
-                ? <div style={styles.vide}>Aucune note de commande.</div>
+                ? null
                 : <ul style={styles.liste}>
                     {notes.map((n) => (
                         <li key={n.id} style={styles.note}>
@@ -143,7 +140,7 @@ export default function NotesCommande({ commande, notes, surChangement, surMiseA
                                 <span style={styles.qui}>{n.auteur}</span>
                                 {n.mouvement && <Badge ton="blue">{n.mouvement_libelle ?? n.mouvement}</Badge>}
                                 {n.woo_ok === false && (
-                                    <Badge ton="amber" title={n.woo_erreur ?? undefined}>non ajoutée à WooCommerce</Badge>
+                                    <Badge ton="amber" title={n.woo_erreur ?? undefined}>pas dans WooCommerce</Badge>
                                 )}
                             </div>
                             <div style={styles.noteTexte}>{n.texte}</div>
@@ -156,10 +153,6 @@ export default function NotesCommande({ commande, notes, surChangement, surMiseA
 
 const styles = {
     bloc: { marginTop: 4 },
-    sousTitre: {
-        fontSize: 11.5, textTransform: 'uppercase', letterSpacing: '0.06em',
-        color: C.soft, fontWeight: 700, margin: '14px 0 8px',
-    },
     formulaire: {
         padding: '12px 14px', background: C.card, border: `1px solid ${C.sageLine}`,
         borderRadius: 10, marginBottom: 12,
@@ -194,8 +187,6 @@ const styles = {
         border: 'none', borderRadius: 9, padding: '9px 16px', cursor: 'pointer',
     },
     boutonInactif: { background: C.sageLine, color: C.soft, cursor: 'default' },
-    raison: { font: `13px ${font}`, color: C.soft },
-    vide: { font: `italic 13px ${font}`, color: C.soft },
     liste: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 8 },
     note: { padding: '8px 12px', borderLeft: `3px solid ${C.blue}`, background: C.card, borderRadius: 6 },
     noteHaut: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', font: `12.5px ${font}`, color: C.soft },

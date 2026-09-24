@@ -382,9 +382,7 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surOuvrir
 
             {echec && (
                 <Carte style={styles.alerte}>
-                    <strong>Les données ne sont pas accessibles pour le moment.</strong>{' '}
-                    Impossible de savoir ce qu’il y a à faire. Ce n’est pas une
-                    liste vide : c’est une liste inconnue.
+                    <strong>Données inaccessibles.</strong>
                 </Carte>
             )}
 
@@ -468,7 +466,7 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surOuvrir
                         </>
                     )}
                     {filtre === 'commandes' && commandes && aValider.length === 0 && (
-                        <Carte><Vide>Aucune commande à valider.</Vide></Carte>
+                        <Carte><Vide>Rien à valider.</Vide></Carte>
                     )}
 
                     {/* 2. LES EXPEDITIONS EN RETARD — rouge. Clic : la commande. */}
@@ -485,7 +483,7 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surOuvrir
                         </>
                     )}
                     {filtre === 'retards' && commandes && retards.length === 0 && (
-                        <Carte><Vide>Aucune expédition en retard.</Vide></Carte>
+                        <Carte><Vide>Aucun retard.</Vide></Carte>
                     )}
 
                     {montrerTaches && montrerCommandes && (aValider.length > 0 || retards.length > 0)
@@ -498,7 +496,7 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surOuvrir
                         : donnees.taches.length === 0
                         ? <Carte><Vide>Rien à rappeler.</Vide></Carte>
                         : affichees.length === 0
-                        ? <Carte><Vide>Rien dans « {filtreActif.texte} ». Les autres pastilles ont encore des tâches.</Vide></Carte>
+                        ? <Carte><Vide>Rien ici.</Vide></Carte>
                         : affichees.map((t, rang) => (
                             <LigneTache
                                 key={t.id}
@@ -536,7 +534,7 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surOuvrir
                         </>
                     )}
                     {donnees.tronque && (
-                        <div style={styles.note}>Liste tronquée : toutes les tâches ne sont pas affichées.</div>
+                        <div style={styles.note}>Liste tronquée.</div>
                     )}
 
                     {/* TOUT l'etat Tasker vit EN BAS, apres la liste — la
@@ -583,19 +581,18 @@ function EtatTasker({ tasker }) {
         <>
             <div style={styles.piedTasker}>
                 {quand
-                    ? <>Dernier appel reçu le {dateHeure(quand)}.</>
-                    : <>Aucun appel reçu à ce jour.</>}
-                {!tasker?.fenetre_ouverte && <> Hors des heures d’ouverture.</>}
+                    ? <>Dernier appel reçu : {dateHeure(quand)}</>
+                    : <>Aucun appel reçu.</>}
+                {!tasker?.fenetre_ouverte && <> · Hors ouverture.</>}
             </div>
 
             {tasker?.silence_anormal && (
                 <Carte style={styles.panneBas}>
-                    <strong>Le téléphone ne transmet plus rien depuis plus de deux heures.</strong>
+                    <strong>Téléphone muet depuis plus de deux heures.</strong>
                     <div style={styles.panneDetail}>
                         {quand
-                            ? <>Dernier événement reçu le {dateHeure(quand)}. Les appels manqués
-                               n’arrivent probablement plus : la liste ci-dessus peut être incomplète.</>
-                            : <>Aucun événement n’a jamais été reçu. La liste ci-dessus ne peut pas être fiable.</>}
+                            ? <>Dernier événement : {dateHeure(quand)}. Appels manqués peut-être incomplets.</>
+                            : <>Aucun événement jamais reçu : liste non fiable.</>}
                     </div>
                 </Carte>
             )}
@@ -741,11 +738,11 @@ function CarteCommandeAValider({ commande, surOuvrirFiche, surOuvrirCommande, su
                         ? <button type="button" onClick={() => surOuvrirFiche(commande.client_id)} style={styles.lienClient}>
                             {commande.client_nom}
                           </button>
-                        : <span style={styles.sansFiche}>Aucune fiche client</span>}
+                        : <span style={styles.sansFiche}>Sans fiche</span>}
                     {commande.livraison_court && <Badge ton="ink">{commande.livraison_court}</Badge>}
                     {commande.primo && <Badge ton="blue">1re commande</Badge>}
                     {crm.retard_expedition && (
-                        <Badge ton="redVif">Expédition en retard · prévue le {jourCourt(crm.retard_expedition.prevu)}</Badge>
+                        <Badge ton="redVif">Retard · prévu {jourCourt(crm.retard_expedition.prevu)}</Badge>
                     )}
                 </div>
                 <Badge ton={crm.ton}>{crm.texte}</Badge>
@@ -778,15 +775,14 @@ function CarteRetard({ commande, surOuvrirCommande }) {
                     <span style={styles.numeroCommandeTexte}>
                         {numeroCommandeLisible(commande.numero_affiche ?? commande.id)}
                     </span>
-                    <span style={styles.nom}>{commande.client_nom ?? 'Aucune fiche client'}</span>
+                    <span style={styles.nom}>{commande.client_nom ?? 'Sans fiche'}</span>
                     {commande.livraison_court && <Badge ton="ink">{commande.livraison_court}</Badge>}
                     <Badge ton={crm.ton}>{crm.texte}</Badge>
                 </div>
-                <Badge ton="redVif">Expédition en retard · prévue le {jourCourt(retard?.prevu)}</Badge>
+                <Badge ton="redVif">Retard · prévu {jourCourt(retard?.prevu)}</Badge>
             </div>
             <div style={styles.ligneBas}>
-                {retard?.transporteur ? `Transporteur : ${retard.transporteur}` : 'Transporteur inconnu'}
-                {' · '}aucun scan du transporteur
+                {retard?.transporteur ? `${retard.transporteur} · ` : ''}aucun scan
             </div>
         </Carte>
     );
@@ -1069,9 +1065,9 @@ function PanneauQualification({ tache, surValidee, surAnnuler, surErreurDonnees 
 
     return (
         <form onSubmit={valider} style={styles.panneau}>
-            <div style={styles.panneauTitre}>Je suis en train d’appeler le client</div>
+            <div style={styles.panneauTitre}>Appel en cours</div>
 
-            <div style={styles.panneauEtiquette}>Problème rencontré</div>
+            <div style={styles.panneauEtiquette}>Problème</div>
             <ChoixBoutons
                 options={PROBLEMES_APPEL}
                 valeur={probleme}
@@ -1094,7 +1090,7 @@ function PanneauQualification({ tache, surValidee, surAnnuler, surErreurDonnees 
                 plus — un troisieme bouton dans Issue aurait force a choisir
                 entre les deux et perdu l'information a chaque fois.
                 `retirable` : voir ChoixBoutons. */}
-            <div style={styles.panneauEtiquette}>Ressenti client (facultatif)</div>
+            <div style={styles.panneauEtiquette}>Ressenti</div>
             <ChoixBoutons
                 options={RESSENTIS_APPEL}
                 valeur={ressenti}
@@ -1104,7 +1100,7 @@ function PanneauQualification({ tache, surValidee, surAnnuler, surErreurDonnees 
             />
 
             <label style={styles.panneauChampCommentaire}>
-                <span style={styles.panneauEtiquette}>Commentaire (facultatif)</span>
+                <span style={styles.panneauEtiquette}>Commentaire</span>
                 <textarea
                     value={commentaire}
                     onChange={(e) => setCommentaire(e.target.value)}

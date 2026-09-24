@@ -130,8 +130,8 @@ export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErr
                 <div style={styles.bascule}>
                     <BoutonSecondaire onClick={() => setFiltres((f) => ({ ...f, avecAnciens: !f.avecAnciens }))}>
                         {filtres.avecAnciens
-                            ? 'Masquer les colis de plus de 15 jours'
-                            : `Voir aussi les colis de plus de 15 jours (${donnees.anciens_masques})`}
+                            ? 'Masquer > 15 jours'
+                            : `Voir aussi > 15 jours (${donnees.anciens_masques})`}
                     </BoutonSecondaire>
                 </div>
             )}
@@ -139,13 +139,13 @@ export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErr
             {erreurAction && <Vide>{erreurAction}</Vide>}
 
             {echec && (
-                <Vide>Les colis n’ont pas pu être chargés — réessayez.</Vide>
+                <Vide>Colis inaccessibles — réessayez.</Vide>
             )}
 
             {!echec && donnees === null && <Vide>Chargement…</Vide>}
 
             {!echec && donnees !== null && colis.length === 0 && (
-                <Vide>{filtres.statut ? 'Aucun colis dans ce statut.' : 'Aucun colis en attente de livraison.'}</Vide>
+                <Vide>{filtres.statut ? 'Aucun colis.' : 'Aucun colis.'}</Vide>
             )}
 
             {!echec && colis.length > 0 && (
@@ -193,10 +193,12 @@ export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErr
  *  delai depasse). */
 function texteStatut(st) {
     const d = st.detail;
-    if (st.code === 'retard_expedition') return `${st.texte} · prévue le ${jourCourt(d?.prevu)}`;
-    if (st.code === 'pas_expedie' && d?.prevu) return `${st.texte} · prévu le ${jourCourt(d.prevu)}`;
-    if (st.code === 'retard_livraison') return `${st.texte} · ${d.ouvres} j ouvrés, max ${d.delai}`;
-    if (st.code === 'acheminement' && d) return `${st.texte} · ${d.ouvres} j ouvré${d.ouvres > 1 ? 's' : ''} / ${d.delai}`;
+    // Le minimum de mots (partie 2) : « Retard · 10 j », « Retard · prévu
+    // 23/09 », « En acheminement · 2 j / 3 ». Le survol garde le detail.
+    if (st.code === 'retard_expedition') return `Retard · prévu ${jourCourt(d?.prevu)}`;
+    if (st.code === 'pas_expedie' && d?.prevu) return `${st.texte} · prévu ${jourCourt(d.prevu)}`;
+    if (st.code === 'retard_livraison') return `Retard · ${d.ouvres} j`;
+    if (st.code === 'acheminement' && d) return `${st.texte} · ${d.ouvres} j / ${d.delai}`;
     return st.texte;
 }
 
@@ -247,7 +249,7 @@ function Ligne({ colis, surOuvrirFiche, surOuvrirCommande, surBasculerEcarte }) 
             </Td>
 
             <Td>
-                {libellePays(colis.pays) ?? <span style={styles.absent}>pays inconnu</span>}
+                {libellePays(colis.pays) ?? <span style={styles.absent}>—</span>}
             </Td>
 
             <Td>
@@ -263,11 +265,11 @@ function Ligne({ colis, surOuvrirFiche, surOuvrirCommande, surBasculerEcarte }) 
                 {colis.expedie_le
                     ? dateHeure(colis.expedie_le)
                     : colis.source === 'commande'
-                        ? <span style={styles.absent}>pas encore</span>
+                        ? <span style={styles.absent}>—</span>
                         /* evenements_woo est purge a 30 jours : la date de
                            depart d'un colis parti il y a plus d'un mois
                            n'existe plus. */
-                        : <span style={styles.absent}>date perdue (plus de 30 jours)</span>}
+                        : <span style={styles.absent}>&gt; 30 j</span>}
             </Td>
 
             <Td style={styles.age}>{age ?? '—'}</Td>
