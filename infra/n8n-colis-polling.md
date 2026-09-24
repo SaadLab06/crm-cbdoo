@@ -1165,3 +1165,208 @@ et elle seule.
 pas a `commandes`, n'ecrit rien pour Colissimo, et ne decouvre aucun
 numero. Un colis livre reste sans effet visible pour Jay tant que
 `n8n-tache-livraison.md` n'est pas en place.
+
+---
+
+## Correctif du 24/09/2026 — les codes Chronopost, et le dernier incident
+
+> ### Ce qui a ete constate (inventaire reel de `colis.dernier_code`)
+>
+> - **453474** : `dernier_code = RI` (« Colis remis au destinataire au
+>   point de retrait »), statut `en_cours`. Livre le 22/09 a 15h46, jamais
+>   passe `livre` : ni Terminee dans le CRM, ni appel de bienvenue. **RI
+>   est une livraison**, au meme titre que D — le noeud ne connaissait
+>   que D.
+> - **453341** : `dernier_code = SM` (« Destinataire informe par SMS ou
+>   mail »). Le vrai dernier etat, sur le site Chronopost, est « Colis
+>   retarde durant l'acheminement / Anomalie » (A2) depuis le 11/09. Le
+>   SM, qui n'est pas un etat du colis, l'a ecrase parce que le noeud
+>   prenait le DERNIER evenement de la timeline, quel qu'il soit.
+>
+> L'inventaire complet, et sa lecture, sont dans `CODES_COLIS`
+> (statut-commande.js) : livre = D, RI ; relais = AB ; pas encore expedie
+> = DC ; incident = A2, NA, AN, FI ; notification = SM ; tout le reste
+> (SC, O, TA, RB, CL, I) = en acheminement.
+
+Trois changements, a faire dans cet ordre : **la migration 024 d'abord**
+(trois colonnes sur `colis`), puis le noeud Code, puis le noeud Postgres.
+La branche GLS ne change pas.
+
+### C.1 — Code « Lire l'etat Chronopost » : remplacer la fin de la boucle
+
+Dans le code de l'etape 4.4, remplacer tout ce qui suit le commentaire
+`// LE PIEGE. Seul le code 'D' est une livraison.` jusqu'a la fin de la
+boucle `for` (le `sortie.push({ json: { ...vu, ... } });` inclus) par :
+
+```javascript
+    // LES CODES, PAR NATURE — inventaire reel du 24/09/2026, le meme que
+    // CODES_COLIS dans statut-commande.js. A tenir a jour AUX DEUX
+    // ENDROITS.
+    //   livre         D  (domicile)
+    //                 RI (remis au destinataire au point de retrait — le
+    //                     client A son colis, contrairement a AB qui n'est
+    //                     qu'une mise a disposition)
+    //   incident      A2, NA, AN, FI
+    //   notification  SM — « destinataire informe par SMS ou mail » : ce
+    //                 n'est pas un etat du colis, il ne doit JAMAIS devenir
+    //                 dernier_code. 453341 : un SM a ecrase l'A2 du 11/09.
+    const CODES_LIVRE = new Set(['D', 'RI']);
+    const CODES_INCIDENT = new Set(['A2', 'NA', 'AN', 'FI']);
+    const CODES_NOTIFICATION = new Set(['SM']);
+
+    // La chronologie : par eventDate quand TOUTES sont lisibles, sinon
+    // l'ordre rendu par Chronopost (qui est chronologique en pratique).
+    const horodate = (e) => {
+        const d = new Date(texte(e?.eventDate) ?? '');
+        return Number.isNaN(d.getTime()) ? null : d.getTime();
+    };
+    const tous = evenements.every((e) => horodate(e) !== null)
+        ? [...evenements].sort((a, b) => horodate(a) - horodate(b))
+        : evenements;
+
+    // Les evenements SIGNIFICATIFS : tout sauf les notifications.
+    const significatifs = tous.filter((e) => {
+        const c = texte(e.code);
+        return c !== null && !CODES_NOTIFICATION.has(c);
+    });
+
+    const livraison = tous.find((e) => CODES_LIVRE.has(texte(e.code)));
+    const dernier = significatifs[significatifs.length - 1] ?? null;
+    // Le dernier incident vu, meme si un evenement normal l'a suivi (colis
+    // retarde, puis remis en livraison) : dernier_code dit l'etat courant,
+    // incident_* dit ce qui s'est passe (migration 024).
+    const incident = [...significatifs].reverse().find((e) => CODES_INCIDENT.has(texte(e.code))) ?? null;
+
+    const libelle = (e) => texte(e?.eventLabel) ?? texte(e?.eventLibelle)
+                        ?? texte(e?.libelle)    ?? texte(e?.label);
+
+    // Que des notifications : rien a dire de l'etat, on note le passage.
+    if (!dernier) {
+        sortie.push({ json: vu });
+        continue;
+    }
+
+    sortie.push({ json: {
+        ...vu,
+        statut:         livraison ? 'livre' : 'en_cours',
+        // Le CHECK colis_livre_a_une_date refuse un 'livre' sans date : si
+        // eventDate manquait, l'UPDATE echouerait bruyamment dans
+        // Executions plutot que de perdre la livraison en silence.
+        livre_le:       livraison ? texte(livraison.eventDate) : null,
+        code:           texte(dernier.code),
+        label:          libelle(dernier),
+        evenement_le:   texte(dernier.eventDate),
+        incident_code:  incident ? texte(incident.code) : null,
+        incident_label: incident ? libelle(incident) : null,
+        incident_le:    incident ? texte(incident.eventDate) : null,
+    }});
+}
+```
+
+Et, plus haut dans la boucle, l'objet « j'ai regarde » prend les trois
+champs en plus, a null :
+
+```javascript
+    const vu = { colis_id: colis.id, statut: null, livre_le: null,
+                 code: null, label: null, evenement_le: null,
+                 incident_code: null, incident_label: null, incident_le: null };
+```
+
+### C.2 — Postgres « Ecrire l'etat chronopost » : trois colonnes de plus
+
+**Query Parameters**, en Expression — **sous la forme tableau**, et non
+plus la liste separee par des virgules : le libelle NA « Echec de
+livraison, en attente d'instructions » CONTIENT une virgule, et la forme
+en liste la couperait en deux (parametres decales, UPDATE en erreur).
+La forme tableau est immunisee :
+
+```
+{{ [ $json.colis_id, $json.statut, $json.livre_le, $json.code, $json.label, $json.evenement_le, $json.incident_code, $json.incident_label, $json.incident_le ] }}
+```
+
+Requete : celle de l'etape 3.6, avec trois lignes de plus dans le SET,
+**avant** `dernier_check_le` :
+
+```sql
+       incident_code        = COALESCE($7, incident_code),
+       incident_label       = COALESCE($8, incident_label),
+       incident_le          = COALESCE($9::timestamptz, incident_le),
+```
+
+Le reste ne bouge pas : COALESCE partout, `AND statut <> 'livre'`,
+`RETURNING`. Le noeud « Ecrire l'etat gls » garde ses six parametres
+(passer sa liste en forme tableau est une bonne idee, pour la meme
+raison, mais ce n'est pas requis).
+
+### C.3 — Rattraper les colis deja livres en RI
+
+A blanc d'abord, dans DBeaver :
+
+```sql
+SELECT c.id, c.commande_id, cmd.numero_affiche, c.numero_suivi,
+       c.dernier_code, c.dernier_label, c.dernier_evenement_le, cmd.primo,
+       EXISTS (SELECT 1 FROM taches t
+                WHERE t.type = 'appeler_nouveau' AND t.commande_id = c.commande_id) AS tache_existante,
+       c.dernier_evenement_le > now() - interval '7 days' AS livraison_recente
+  FROM colis c
+  JOIN commandes cmd ON cmd.id = c.commande_id
+ WHERE c.transporteur = 'chronopost'
+   AND c.statut = 'en_cours'
+   AND upper(trim(c.dernier_code)) = 'RI'
+ ORDER BY c.dernier_evenement_le;
+```
+
+Puis l'ecriture — `livre_le` = la date de l'evenement RI, pas
+« maintenant » :
+
+```sql
+UPDATE colis
+   SET statut = 'livre', livre_le = dernier_evenement_le, maj_le = now()
+ WHERE transporteur = 'chronopost'
+   AND statut = 'en_cours'
+   AND upper(trim(dernier_code)) = 'RI'
+   AND dernier_evenement_le IS NOT NULL
+RETURNING id, commande_id, livre_le;
+```
+
+**Effet sur l'appel de bienvenue** : le noeud de taches
+(`n8n-tache-livraison.md`) cree une tache pour un colis `livre` d'une
+commande **primo**, sans tache existante, dont `livre_le > now() - 7 j`.
+Une ligne avec `primo = true`, `tache_existante = false` et
+`livraison_recente = true` dans le SELECT ci-dessus recevra donc un
+appel de bienvenue au passage suivant — c'est voulu : le client a bien
+recu son colis il y a moins d'une semaine. Une livraison plus ancienne
+ne cree rien. Cote CRM, la commande passe Terminee des le prochain
+affichage.
+
+### C.4 — Codes non classes, tous transporteurs
+
+Un code absent des listes s'affiche « En acheminement » avec le code
+brut au survol. Pour voir ce qui reste a classer :
+
+```sql
+WITH classes (transporteur, code) AS (VALUES
+    ('chronopost', 'D'),  ('chronopost', 'RI'), ('chronopost', 'AB'),
+    ('chronopost', 'DC'), ('chronopost', 'SM'),
+    ('chronopost', 'A2'), ('chronopost', 'NA'), ('chronopost', 'AN'), ('chronopost', 'FI'),
+    ('chronopost', 'SC'), ('chronopost', 'O'),  ('chronopost', 'TA'), ('chronopost', 'RB'),
+    ('chronopost', 'CL'), ('chronopost', 'I'),
+    ('gls', 'DELIVERED'), ('gls', 'DELIVEREDPS'),
+    ('gls', 'NOTDELIVERED'), ('gls', 'CANCELED'), ('gls', 'FINAL'))
+SELECT c.transporteur, upper(trim(c.dernier_code)) AS code,
+       max(c.dernier_label) AS libelle, count(*) AS colis,
+       max(c.dernier_evenement_le)::date AS vu_le
+  FROM colis c
+  LEFT JOIN classes k ON k.transporteur = c.transporteur
+                     AND k.code = upper(trim(c.dernier_code))
+ WHERE c.dernier_code IS NOT NULL
+   AND k.code IS NULL
+ GROUP BY 1, 2
+ ORDER BY 1, 4 DESC;
+```
+
+Cote GLS, les codes d'acheminement (en transit, en livraison...) n'ont
+jamais ete classes : ils sortiront ici, et c'est normal tant qu'ils
+valent « En acheminement ». Un code qui devrait valoir livre ou incident
+se rajoute dans `CODES_COLIS` (statut-commande.js) ET dans le noeud Code
+correspondant.

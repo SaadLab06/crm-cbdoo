@@ -213,6 +213,11 @@ function Ligne({ colis, surOuvrirFiche, surOuvrirCommande, surBasculerEcarte }) 
         st.code_brut ? `Code transporteur : ${st.code_brut}` : null,
         colis.dernier_label ? colis.dernier_label : null,
         colis.dernier_evenement_le ? `le ${dateHeure(colis.dernier_evenement_le)}` : null,
+        // Le dernier incident vu par le transporteur (migration 024), meme
+        // si un evenement normal l'a suivi.
+        colis.incident_code
+            ? `Incident ${colis.incident_code}${colis.incident_label ? ` (${colis.incident_label})` : ''}${colis.incident_le ? ` le ${dateHeure(colis.incident_le)}` : ''}`
+            : null,
         colis.statut_woo ? `Statut WooCommerce : ${colis.statut_woo}` : null,
     ].filter(Boolean).join(' · ') || undefined;
 

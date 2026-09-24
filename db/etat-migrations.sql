@@ -69,7 +69,10 @@ SELECT m.numero, m.objet,
                    AND pg_get_constraintdef(oid) ILIKE '%archivee%')),
     ('023', 'rattrapages_statut + passages_rattrapage (trace du rattrapage des statuts Woo)', '023-rattrapages-statut.sql',
         to_regclass('public.rattrapages_statut') IS NOT NULL
-        AND to_regclass('public.passages_rattrapage') IS NOT NULL)
+        AND to_regclass('public.passages_rattrapage') IS NOT NULL),
+    ('024', 'colis : dernier incident transporteur (incident_code, incident_label, incident_le)', '024-colis-dernier-incident.sql',
+        EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'colis' AND column_name = 'incident_code'))
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 

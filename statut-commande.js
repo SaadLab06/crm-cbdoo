@@ -104,7 +104,10 @@ export const libelleAction = (valeur) =>
 export function estLivree(c) {
     return c.colis_etat === 'livre'
         || c.statut === SLUGS_WOO.lpcDelivered
-        || Boolean(c.livre_confirme_le);
+        || Boolean(c.livre_confirme_le)
+        // Le code du transporteur dit livre (RI, D) meme si n8n n'a pas
+        // encore bascule la ligne colis : l'ecran n'attend pas la base.
+        || codeDitLivre(c.colis_transporteur, c.colis_dernier_code);
 }
 
 /**
@@ -176,6 +179,9 @@ export function estScannee(c) {
     const slug = String(c.statut ?? '');
     if (slug.startsWith('lpc_')) return true;
     if (c.colis_etat === 'livre' || c.colis_etat === 'anomalie' || c.colis_etat === 'clos') return true;
+    // DC = « en cours de preparation chez l'expediteur » : le colis a un
+    // code mais n'est pas parti. Il compte comme sans scan.
+    if (codeDitNonScanne(c.colis_transporteur, c.colis_dernier_code)) return false;
     return Boolean(c.colis_dernier_code);
 }
 
@@ -256,29 +262,71 @@ const COLIS_PAR_CODE = new Map(STATUTS_COLIS.map((s) => [s.code, s]));
 export const statutColisParCode = (code) => COLIS_PAR_CODE.get(code) ?? COLIS_PAR_CODE.get('acheminement');
 
 /**
- * Les codes transporteur et ce qu'ils veulent dire. Releve du depot
- * (infra/n8n-colis-polling.md, outils/bancs/*-timeline.mjs) :
- *   Chronopost : AB = mis a disposition au point de retrait, D = livre,
- *                TA = pris en charge, DC = en cours de livraison.
- *   GLS : DELIVERED / DELIVEREDPS = livre, NOTDELIVERED / CANCELED / FINAL
- *         = le colis n'arrivera pas comme prevu.
- * LES CODES D'INCIDENT CHRONOPOST (retour expediteur, echec de livraison)
- * NE SONT PAS CONNUS DU DEPOT : la liste est vide et se complete ici des
- * qu'un vrai colis en montre un. Un code absent de toutes les listes vaut
- * « En acheminement », et reste visible brut au survol.
+ * Les codes transporteur et ce qu'ils veulent dire.
+ *
+ * CHRONOPOST — inventaire REEL de la base (colis.dernier_code), releve par
+ * Karol le 24/09/2026, qui corrige le releve initial (DC n'est pas « en
+ * cours de livraison », TA n'est pas « pris en charge ») :
+ *   D   Livraison effectuee                                  livre
+ *   RI  Colis remis au destinataire au point de retrait      LIVRE aussi
+ *       (453474 : RI depuis le 22/09, jamais passe livre, donc jamais
+ *       Terminee ni appel de bienvenue — c'est le cas qui a tout revele)
+ *   AB  Mis a disposition au point de retrait                relais
+ *   DC  Colis en cours de preparation chez l'expediteur     PAS ENCORE
+ *       EXPEDIE : compte comme un colis sans scan pour « Expedition en
+ *       retard »
+ *   SM  Destinataire informe par SMS ou mail                 NOTIFICATION,
+ *       pas un etat : n8n ne doit jamais l'ecrire en dernier_code (voir
+ *       infra/n8n-colis-polling.md, correctif du 24/09/2026) ; s'il y est
+ *       deja, l'ecran ne sait rien de plus qu'« en acheminement »
+ *   A2  Colis retarde a l'agence de distribution             incident
+ *   NA  Echec de livraison, en attente d'instructions        incident
+ *   AN  Remise du colis annulee par l'expediteur             incident
+ *   FI  Fin d'instance (non retire, retour)                  incident
+ *   SC, O, TA, RB, CL, I                                     en acheminement
+ *       (tri, acheminement, en cours de livraison — domicile ou point de
+ *       retrait —, instruction recue, en attente)
+ * GLS : DELIVERED / DELIVEREDPS = livre, NOTDELIVERED / CANCELED / FINAL
+ *       = le colis n'arrivera pas comme prevu.
+ *
+ * Un code absent de toutes les listes vaut « En acheminement », et reste
+ * visible brut au survol. Pour lister ce qui n'est pas classe, tous
+ * transporteurs, dans DBeaver : voir infra/n8n-colis-polling.md,
+ * « Codes non classes ».
  */
 export const CODES_COLIS = {
     chronopost: {
         relais: ['AB'],
-        livre: ['D'],
-        incident: [], // A COMPLETER : codes de retour / echec de livraison Chronopost
+        livre: ['D', 'RI'],
+        incident: ['A2', 'NA', 'AN', 'FI'],
+        non_scanne: ['DC'],
+        notification: ['SM'],
+        acheminement: ['SC', 'O', 'TA', 'RB', 'CL', 'I'],
     },
     gls: {
         relais: [],   // aucun statut « en attente au point relais » observe
         livre: ['DELIVERED', 'DELIVEREDPS'],
         incident: ['NOTDELIVERED', 'CANCELED', 'FINAL'],
+        non_scanne: [],
+        notification: [],
+        acheminement: [],
     },
 };
+const CODES_VIDES = { relais: [], livre: [], incident: [], non_scanne: [], notification: [], acheminement: [] };
+const codesDe = (transporteur) => CODES_COLIS[transporteur] ?? CODES_VIDES;
+const codeNormalise = (code) => (code ? String(code).trim().toUpperCase() : null);
+
+/** Le dernier code transporteur dit-il « livre » (D, RI, DELIVERED...) ? */
+export function codeDitLivre(transporteur, code) {
+    const c = codeNormalise(code);
+    return c !== null && codesDe(transporteur).livre.includes(c);
+}
+
+/** Le dernier code dit-il « pas encore parti » (DC) ? */
+export function codeDitNonScanne(transporteur, code) {
+    const c = codeNormalise(code);
+    return c !== null && codesDe(transporteur).non_scanne.includes(c);
+}
 
 /**
  * Le statut d'un colis de vue_colis, enrichi par le serveur (ligne
@@ -295,21 +343,26 @@ export function calculerStatutColis(k, maintenant = new Date()) {
     const rendre = (code, detail = null) => ({ ...statutColisParCode(code), code_brut: codeBrut, detail });
 
     // 1. Livre — sert au passage en Terminee, la liste ne l'affiche pas.
-    if (k.etat === 'livre' || slug === SLUGS_WOO.lpcDelivered || k.livre_confirme_le) {
+    //    Le code livre (D, RI) suffit, meme si la ligne colis est encore
+    //    en_cours : c'est le cas RI du 24/09/2026.
+    const codes = codesDe(transporteur);
+    if (k.etat === 'livre' || slug === SLUGS_WOO.lpcDelivered || k.livre_confirme_le
+        || (codeBrut && codes.livre.includes(codeBrut))) {
         return rendre('livre');
     }
 
     // 2. Incident : le transporteur a conclu, ou Colissimo signale une anomalie.
-    const codes = CODES_COLIS[transporteur] ?? { relais: [], livre: [], incident: [] };
     if (slug === SLUGS_WOO.lpcAnomaly || k.etat === 'anomalie' || k.etat === 'clos'
         || (codeBrut && codes.incident.includes(codeBrut))) {
         return rendre('incident');
     }
 
-    // 3. Pas encore expedie : connu, mais aucun scan. Peut etre en retard.
+    // 3. Pas encore expedie : connu, mais aucun scan — ou un DC, « en
+    //    preparation chez l'expediteur », qui vaut pas de scan. Peut etre
+    //    en retard.
     const scanne = transporteur === 'colissimo'
         ? slug.startsWith('lpc_')
-        : Boolean(codeBrut);
+        : Boolean(codeBrut) && !codes.non_scanne.includes(codeBrut);
     if (!scanne) {
         const retard = calculerRetardExpedition({
             ...k, colis_etat: k.etat, colis_transporteur: transporteur, colis_dernier_code: k.dernier_code,

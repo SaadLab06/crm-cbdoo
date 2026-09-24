@@ -662,6 +662,8 @@ app.get('/api/colis', exigerSession, async (req, res) => {
                     COALESCE(v.numero_suivi, cmd.tracking) AS numero_suivi,
                     v.expedie_le, v.dernier_evenement_le,
                     v.dernier_code, v.dernier_label, v.livre_le,
+                    -- Le dernier incident vu (migration 024), au survol.
+                    ci.incident_code, ci.incident_label, ci.incident_le,
                     cmd.suivi_ecarte_le,
                     cmd.statut, cmd.date_paiement, cmd.date_commande,
                     cmd.mode_livraison, cmd.transporteur AS livraison_transporteur,
@@ -673,6 +675,11 @@ app.get('/api/colis', exigerSession, async (req, res) => {
                FROM vue_colis v
                JOIN commandes cmd ON cmd.id = v.commande_id
                LEFT JOIN clients cl ON cl.id = v.client_id
+               -- La ligne colis derriere la vue (Chronopost / GLS) ; la
+               -- branche Colissimo de la vue n'a pas de numero, donc pas
+               -- de ligne : LEFT JOIN, colonnes a NULL.
+               LEFT JOIN colis ci ON ci.commande_id = v.commande_id
+                                 AND ci.numero_suivi = v.numero_suivi
               WHERE v.etat <> 'livre'
                 -- LE FILTRE J+15. L'AGE SE CALCULE SUR
                 -- COALESCE(expedie_le, date_commande), jamais sur expedie_le
@@ -704,7 +711,11 @@ app.get('/api/colis', exigerSession, async (req, res) => {
                 statut_colis: st,
                 source: 'colis',
             };
-        });
+        })
+            // Livre selon le CODE du transporteur (RI, D) alors que la
+            // ligne colis est encore en_cours : l'onglet ne montre que les
+            // colis en cours, il n'attend pas que n8n rattrape la base.
+            .filter((k) => k.statut_colis.code !== 'livre');
 
         // LES EXPEDITIONS EN RETARD SANS COLIS (E1, « Retard expedition ») :
         // une commande payee qui aurait du partir et que le transporteur
