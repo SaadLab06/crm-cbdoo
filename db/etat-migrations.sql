@@ -66,7 +66,10 @@ SELECT m.numero, m.objet,
         pg_get_viewdef('public.vue_colis'::regclass) ILIKE '%lpc_anomaly%'),
     ('022', 'taches.statut accepte archivee + archivage des vieilles taches', '022-archivage-taches.sql',
         EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'taches_statut_check'
-                   AND pg_get_constraintdef(oid) ILIKE '%archivee%'))
+                   AND pg_get_constraintdef(oid) ILIKE '%archivee%')),
+    ('023', 'rattrapages_statut + passages_rattrapage (trace du rattrapage des statuts Woo)', '023-rattrapages-statut.sql',
+        to_regclass('public.rattrapages_statut') IS NOT NULL
+        AND to_regclass('public.passages_rattrapage') IS NOT NULL)
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 
