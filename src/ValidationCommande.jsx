@@ -115,7 +115,7 @@ export function ProduitsCommande({ lignes }) {
  * d'annulation expire — le parent retire alors la ligne s'il le veut.
  */
 export default function ValidationCommande({ commande, surMiseAJour, surTermine, surErreurDonnees,
-                                             surAjouterNote }) {
+                                             surAjouterNote, sansProduits = false }) {
     const [signalement, setSignalement] = useState(false);
     const [motif, setMotif] = useState('');
     const [detail, setDetail] = useState('');
@@ -221,8 +221,14 @@ export default function ValidationCommande({ commande, surMiseAJour, surTermine,
                 <AdresseLivraison livraison={commande.livraison} telephoneFiche={commande.client_telephone} />
                 <div style={styles.colonneDroite}>
                     <NoteClient texte={commande.livraison?.note_client ?? null} />
-                    <div style={styles.produitsTitre}>Produits</div>
-                    <ProduitsCommande lignes={commande.lignes} />
+                    {/* `sansProduits` : la ligne du tableau les montre deja
+                        (onglet Commandes) — pas de seconde liste. */}
+                    {!sansProduits && (
+                        <>
+                            <div style={styles.produitsTitre}>Produits</div>
+                            <ProduitsCommande lignes={commande.lignes} />
+                        </>
+                    )}
                 </div>
             </div>
 

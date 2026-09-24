@@ -358,9 +358,14 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
     const crm = commande.crm;
     const lignes = commande.lignes ?? [];
     const retard = crm?.retard_expedition ?? null;
-    // Le bloc de validation, sous la ligne, sans clic : a valider, ou
-    // validee a l'instant (bandeau « Annuler »).
-    const blocValidation = crm && (crm.code === 'a_valider' || recemmentValidee(commande));
+    // LE BLOC DE VALIDATION EST REPLIE PAR DEFAUT dans l'onglet Commandes
+    // (fix du 24/09) : la ligne jaune montre « A valider » et un bouton
+    // « Verifier » ; un clic ouvre l'adresse, le telephone, la note et les
+    // boutons. Le bandeau « Annuler » apres validation s'affiche sans clic.
+    // La file du jour, elle, garde le bloc deplie (meme composant).
+    const [verification, setVerification] = useState(false);
+    const aValider = crm?.code === 'a_valider';
+    const blocValidation = crm && ((aValider && verification) || (!aValider && recemmentValidee(commande)));
 
     return (
         <>
@@ -380,6 +385,21 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
                     {crm
                         ? <Badge ton={crm.ton} title={`Statut WooCommerce : ${crm.slug || '(vide)'}`}>{crm.texte}</Badge>
                         : <Badge ton={statutWoo.ton}>{statutWoo.texte}</Badge>}
+                    {aValider && (
+                        <div style={styles.sousBadge}>
+                            <button
+                                type="button"
+                                onClick={() => setVerification((v) => !v)}
+                                aria-expanded={verification}
+                                style={{ ...styles.boutonVerifier, ...(verification ? styles.boutonVerifierOuvert : null) }}
+                            >
+                                {verification ? 'Fermer' : 'Vérifier'}
+                            </button>
+                        </div>
+                    )}
+                    {aValider && crm.avant_heure_limite && !verification && (
+                        <div style={styles.sousBadge}><Badge ton="jaune">{crm.avant_heure_limite}</Badge></div>
+                    )}
                     {(crm?.badges ?? []).map((b, i) => (
                         <div key={i} style={styles.sousBadge}><Badge ton={b.ton}>{b.texte}</Badge></div>
                     ))}
@@ -486,6 +506,7 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
                     <td colSpan={NB_COLONNES} style={styles.celluleValidation}>
                         <ValidationCommande
                             commande={commande}
+                            sansProduits
                             surMiseAJour={surMiseAJour}
                             surTermine={surRecharger}
                             surAjouterNote={() => surOuvrir('details')}
@@ -1145,6 +1166,11 @@ const styles = {
     celluleProduits: { minWidth: 220 },
     sousBadge: { marginTop: 5 },
     ligneAValider: { background: '#FFFDF2' },
+    boutonVerifier: {
+        font: `700 13px ${font}`, color: C.ink, background: C.jaune,
+        border: `1px solid ${C.jauneLigne}`, borderRadius: 8, padding: '6px 12px', cursor: 'pointer',
+    },
+    boutonVerifierOuvert: { background: C.forest, color: '#FFFFFF', borderColor: C.forest },
     celluleValidation: { padding: '0 14px 12px', borderBottom: `1px solid ${C.line}`, background: '#FFFDF2' },
     point: { display: 'inline-block', width: 9, height: 9, borderRadius: 999, marginRight: 7, verticalAlign: 'middle' },
     pastilleRetard: { color: C.redVif, borderColor: C.redVif, fontWeight: 700 },
