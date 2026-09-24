@@ -9,14 +9,16 @@
 // quand meme, sans lien — commandes.client_id est en ON DELETE SET NULL, ces
 // lignes existent, et montrer ce que la base sait vaut mieux que rien.
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
 import { lireCommandes, lireProduits, modifierCommande, lireExportCommande } from './api.js';
-import { Badge, Carte, TitreSection, Th, Td, Vide } from './composants.jsx';
+import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire } from './composants.jsx';
 import {
     cleJour, jourLong, heureCourte, euros, statutCommande, numeroCommandeLisible,
 } from './format.js';
-import { ancrage, memoriserDepart, useRetourEnPlace } from './navigation.js';
+import {
+    ancrage, memoriserDepart, useRetourEnPlace, filtresMemorises, memoriserFiltres,
+} from './navigation.js';
 // MEME code que le serveur, sur le modele de sms-segments.js : l'apercu
 // montre exactement ce qui sera construit, il ne peut pas en diverger.
 import {
@@ -31,30 +33,55 @@ import { sansMarqueCadeau } from '../mouvements-stock.js';
 // protege rien.
 const MAX_GRAMMES_AJOUT = 50;
 
+// Les filtres de l'ecran, avec leur valeur « pas de filtre ». Memorises
+// entre deux visites (navigation.js) : Jay retrouve sa page et ses filtres
+// au retour d'une fiche.
+const FILTRES_VIDES = { q: '', periode: 'tout', paiement: '', livraison: '', page: 1 };
+const PERIODES = [
+    { valeur: 'tout', texte: 'Tout' },
+    { valeur: 'aujourdhui', texte: 'Aujourd’hui' },
+    { valeur: '7j', texte: '7 jours' },
+    { valeur: '30j', texte: '30 jours' },
+];
+
+/** « 1 234 commandes » — l'espace fine des milliers vient de fr-FR. */
+const nombreCommandes = (n) => `${n.toLocaleString('fr-FR')} commande${n > 1 ? 's' : ''}`;
+
 export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(false);
     const [catalogue, setCatalogue] = useState(null);
     const [ouvert, setOuvert] = useState(null);
+    const [filtres, setFiltres] = useState(() => filtresMemorises('commandes', FILTRES_VIDES));
 
-    function charger() {
-        return lireCommandes()
-            .then((d) => { setDonnees(d); setEchec(false); })
-            .catch((err) => {
-                if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
-                setEchec(true);
-            });
+    useEffect(() => { memoriserFiltres('commandes', filtres); }, [filtres]);
+
+    // CHANGER UN FILTRE REVIENT A LA PAGE 1 : la page n'a de sens que pour
+    // une liste donnee. Seul `page` se change sans remise a zero.
+    function changerFiltre(champ, valeur) {
+        setFiltres((f) => (champ === 'page' ? { ...f, page: valeur } : { ...f, [champ]: valeur, page: 1 }));
     }
+    const filtreActif = filtres.q.trim() !== '' || filtres.periode !== 'tout'
+        || filtres.paiement !== '' || filtres.livraison !== '';
+
+    const charger = useCallback(() => lireCommandes({ ...filtres, q: filtres.q.trim() })
+        .then((d) => { setDonnees(d); setEchec(false); })
+        .catch((err) => {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setEchec(true);
+        }), [filtres, surErreurDonnees]);
+
+    // Recherche differee de 250 ms sur la frappe, immediate sur les autres
+    // filtres et la page — meme forme que Clients et Renvois.
+    useEffect(() => {
+        let vivant = true;
+        const minuteur = setTimeout(() => { if (vivant) charger(); },
+            filtres.q.trim().length === 0 ? 0 : 250);
+        return () => { vivant = false; clearTimeout(minuteur); };
+    }, [charger, filtres.q]);
 
     useEffect(() => {
         let vivant = true;
-        lireCommandes()
-            .then((d) => { if (vivant) { setDonnees(d); setEchec(false); } })
-            .catch((err) => {
-                if (!vivant) return;
-                if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
-                setEchec(true);
-            });
         // Le catalogue est charge une fois pour l'onglet, pas a chaque
         // ouverture de panneau : il change rarement et pese peu.
         // Son echec n'empeche PAS la lecture du tableau — il retire juste la
@@ -63,19 +90,81 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
             .then((d) => { if (vivant) setCatalogue(d.produits ?? []); })
             .catch(() => { if (vivant) setCatalogue([]); });
         return () => { vivant = false; };
-    }, [surErreurDonnees]);
+    }, []);
 
     const commandes = donnees?.commandes ?? [];
 
     useRetourEnPlace('commandes', donnees ? commandes.map((o) => o.id) : null);
 
+    const pagination = donnees && !echec && donnees.total > 0 && (
+        <Pagination
+            page={donnees.page}
+            pages={donnees.pages}
+            total={donnees.total}
+            surAller={(p) => changerFiltre('page', p)}
+        />
+    );
+
     return (
         <div style={styles.page}>
             <TitreSection
-                titre={donnees && !echec
-                    ? `Dernières commandes — ${commandes.length}`
-                    : 'Dernières commandes'}
+                titre={donnees && !echec ? `Commandes — ${nombreCommandes(donnees.total)}` : 'Commandes'}
+                droite={filtreActif && (
+                    <BoutonSecondaire onClick={() => setFiltres({ ...FILTRES_VIDES })}>
+                        Effacer les filtres
+                    </BoutonSecondaire>
+                )}
             />
+
+            {/* LES FILTRES, EN HAUT, COMBINABLES, COTE SERVEUR. Une seule
+                barre de recherche pour tout (numero avec ou sans espaces,
+                nom, e-mail, telephone), la periode en pastilles, paiement
+                et livraison en listes sur les libelles COURTS. */}
+            <div style={styles.filtres}>
+                <input
+                    value={filtres.q}
+                    onChange={(e) => changerFiltre('q', e.target.value)}
+                    placeholder="N° de commande, nom, e-mail ou téléphone…"
+                    style={styles.champRecherche}
+                    aria-label="Rechercher une commande"
+                />
+                <div style={styles.pastilles} role="tablist" aria-label="Période">
+                    {PERIODES.map((p) => (
+                        <button
+                            key={p.valeur}
+                            type="button"
+                            role="tab"
+                            aria-selected={filtres.periode === p.valeur}
+                            onClick={() => changerFiltre('periode', p.valeur)}
+                            style={{ ...styles.pastille, ...(filtres.periode === p.valeur ? styles.pastilleActive : null) }}
+                        >{p.texte}</button>
+                    ))}
+                </div>
+                <select
+                    value={filtres.paiement}
+                    onChange={(e) => changerFiltre('paiement', e.target.value)}
+                    style={styles.liste}
+                    aria-label="Paiement"
+                >
+                    <option value="">Paiement : tous</option>
+                    {(donnees?.filtres?.paiements ?? []).map((p) => (
+                        <option key={p} value={p}>{p}</option>
+                    ))}
+                </select>
+                <select
+                    value={filtres.livraison}
+                    onChange={(e) => changerFiltre('livraison', e.target.value)}
+                    style={styles.liste}
+                    aria-label="Livraison"
+                >
+                    <option value="">Livraison : toutes</option>
+                    {(donnees?.filtres?.livraisons ?? []).map((l) => (
+                        <option key={l} value={l}>{l}</option>
+                    ))}
+                </select>
+            </div>
+
+            {pagination}
 
             {echec && (
                 <Carte style={styles.echec}>
@@ -89,7 +178,11 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
 
             {!echec && donnees !== null && (
                 commandes.length === 0
-                    ? <Carte><Vide>Aucune commande dans la base.</Vide></Carte>
+                    ? <Carte><Vide>
+                        {filtreActif
+                            ? 'Aucune commande ne correspond à ces filtres.'
+                            : 'Aucune commande dans la base.'}
+                      </Vide></Carte>
                     : <Carte style={{ overflow: 'hidden' }}>
                         {/* Neuf colonnes : le tableau defile dans sa carte
                             plutot que de faire deborder la page. */}
@@ -115,7 +208,11 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
                                         s'insere a chaque changement de journee
                                         (heure de Paris, cleJour), et les lignes
                                         gardent l'heure seule. La colonne Date a
-                                        disparu — elle est dans l'en-tete. */}
+                                        disparu — elle est dans l'en-tete.
+                                        rang === 0 : la premiere ligne d'une PAGE
+                                        porte toujours son en-tete, donc un jour
+                                        coupe entre deux pages se relit en haut
+                                        de la suivante (lot B). */}
                                     {commandes.map((o, rang) => {
                                         const jour = cleJour(o.date_commande);
                                         const nouveauJour = rang === 0
@@ -144,7 +241,39 @@ export default function Commandes({ surOuvrirFiche, surOuvrirStock, surErreurDon
                       </Carte>
             )}
 
-            {donnees?.tronque && <div style={styles.etat}>Liste tronquée.</div>}
+            {pagination}
+        </div>
+    );
+}
+
+/**
+ * La navigation entre pages, rendue EN HAUT ET EN BAS de la liste :
+ * premiere, precedente, numero de page, suivante, derniere, et le total.
+ * Un bouton hors de portee est desactive, pas cache — la barre garde la
+ * meme forme d'une page a l'autre.
+ */
+function Pagination({ page, pages, total, surAller }) {
+    const premiere = page <= 1;
+    const derniere = page >= pages;
+    const bouton = (texte, cible, inactif, titre) => (
+        <button
+            type="button"
+            onClick={() => surAller(cible)}
+            disabled={inactif}
+            title={titre}
+            style={{ ...styles.boutonPage, ...(inactif ? styles.boutonPageInactif : null) }}
+        >{texte}</button>
+    );
+    return (
+        <div style={styles.pagination} role="navigation" aria-label="Pages">
+            <span style={styles.totalPages}>{nombreCommandes(total)}</span>
+            <span style={styles.boutonsPages}>
+                {bouton('«', 1, premiere, 'Première page')}
+                {bouton('‹', page - 1, premiere, 'Page précédente')}
+                <span style={styles.numeroPage}>page {page} / {pages}</span>
+                {bouton('›', page + 1, derniere, 'Page suivante')}
+                {bouton('»', pages, derniere, 'Dernière page')}
+            </span>
         </div>
     );
 }
@@ -221,10 +350,19 @@ function LigneCommande({ commande, surOuvrirFiche, surOuvrirStock, rang, catalog
                         : <span style={styles.absent}>—</span>}
                 </Td>
 
-                <Td>{commande.paiement || <span style={styles.absent}>—</span>}</Td>
+                {/* LIBELLES COURTS (lot B, dictionnaire libelles-commande.js),
+                    le brut au survol : « PayU » se lit, « PayU - Paiement
+                    securise par carte bancaire » se retrouve si besoin. */}
+                <Td>
+                    {commande.paiement_court
+                        ? <span title={commande.paiement ?? undefined}>{commande.paiement_court}</span>
+                        : <span style={styles.absent}>—</span>}
+                </Td>
 
                 <Td>
-                    {commande.transporteur || <span style={styles.absent}>—</span>}
+                    {commande.livraison_court
+                        ? <span title={commande.livraison_brut ?? undefined}>{commande.livraison_court}</span>
+                        : <span style={styles.absent}>—</span>}
                     {commande.tracking && (
                         <div style={styles.tracking}>{commande.tracking}</div>
                     )}
@@ -791,10 +929,42 @@ function preparerSuiteSav(groupes, grammesDe, ajouts, horsPoids, retires, entree
 const totalGrammes = (lignes) => lignes.reduce((s, l) => s + l.grammage * l.quantite, 0);
 
 const styles = {
-    page: { maxWidth: 1120, margin: '0 auto', padding: '28px 24px 48px' },
+    page: { maxWidth: 1180, margin: '0 auto', padding: '28px 24px 48px' },
     attente: { color: C.soft, padding: 40, textAlign: 'center' },
     attentePanneau: { color: C.soft, fontSize: 13.5, marginBottom: 12 },
     etat: { fontSize: 13, color: C.soft, margin: '10px 2px' },
+    // Les filtres (lot B) : une ligne, qui passe a la ligne sur un ecran etroit.
+    filtres: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginBottom: 12 },
+    champRecherche: {
+        font: `14px ${font}`, color: C.ink, padding: '9px 13px',
+        border: `1px solid ${C.sageLine}`, borderRadius: 9,
+        background: C.card, outlineColor: C.forest, minWidth: 300, flex: '1 1 300px',
+    },
+    liste: {
+        font: `13.5px ${font}`, color: C.ink, padding: '8px 10px',
+        border: `1px solid ${C.sageLine}`, borderRadius: 9, background: C.card,
+    },
+    pastilles: { display: 'flex', gap: 6, flexWrap: 'wrap' },
+    pastille: {
+        font: `600 13px ${font}`, color: C.ink, background: C.card,
+        border: `1px solid ${C.sageLine}`, borderRadius: 999,
+        padding: '7px 12px', cursor: 'pointer', whiteSpace: 'nowrap',
+    },
+    pastilleActive: { background: C.forest, borderColor: C.forest, color: '#FFFFFF' },
+    // La pagination, haut et bas.
+    pagination: {
+        display: 'flex', justifyContent: 'space-between', alignItems: 'center',
+        gap: 12, flexWrap: 'wrap', margin: '6px 2px 10px',
+    },
+    totalPages: { font: `600 13.5px ${font}`, color: C.soft },
+    boutonsPages: { display: 'inline-flex', gap: 4, alignItems: 'center' },
+    numeroPage: { font: `600 13.5px ${font}`, color: C.ink, padding: '0 10px', whiteSpace: 'nowrap' },
+    boutonPage: {
+        font: `700 15px ${font}`, color: C.forest, background: C.card,
+        border: `1px solid ${C.sageLine}`, borderRadius: 8, minWidth: 36,
+        padding: '5px 10px', cursor: 'pointer',
+    },
+    boutonPageInactif: { color: C.soft, background: C.paper, cursor: 'default', opacity: 0.6 },
     echec: { padding: '14px 16px', background: C.amberBg, borderColor: '#E8D3AE', color: C.amber, fontSize: 14 },
     defilement: { overflowX: 'auto' },
     tableau: { width: '100%', borderCollapse: 'collapse' },

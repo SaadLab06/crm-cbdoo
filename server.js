@@ -38,6 +38,11 @@ import {
     TYPES_MOUVEMENT, TYPE_CONTRE_PASSATION, typeMouvement, libelleType,
     grammesLigne, referenceTicket, sansMarqueCadeau,
 } from './mouvements-stock.js';
+// Partage avec src/Commandes.jsx : les libelles courts des paiements et des
+// livraisons, et le transporteur qu'on en deduit. Un seul dictionnaire.
+import {
+    libellePaiement, libelleLivraison, transporteurDeCommande,
+} from './libelles-commande.js';
 
 const RACINE = path.dirname(fileURLToPath(import.meta.url));
 const DIST = path.join(RACINE, 'dist');
@@ -3608,26 +3613,134 @@ app.post('/api/avis/ingerer', express.json({ limit: '256kb' }), async (req, res)
 });
 
 
+// =====================================================================
+// ONGLET COMMANDES — liste paginee et filtree (lot B, 24/09/2026)
+// =====================================================================
+//
+// PLUS DE LIMITE A 200 : toutes les commandes de la table locale, 50 par
+// page, et le total. La table locale ne porte que ce que le Lot 1 a ingere
+// (primo-commandes jusqu'au 22/08/2026, tout depuis) — pas les 87 000 de
+// WooCommerce, et c'est decide (brief du 24/09 : pas d'import).
+//
+// LA PAGINATION SE FAIT EN MEMOIRE, COTE SERVEUR, PAS EN SQL. Le brief
+// demandait LIMIT/OFFSET ; ce n'est pas ce qui est fait, et voici pourquoi :
+// le statut CRM et le retard d'expedition (lot C) se CALCULENT — validation
+// par Jay, livraison, anciennete du statut, calendrier d'expedition avec
+// heure limite, samedi Colissimo seul, jours ouvres. Ce calcul vit dans
+// statut-commande.js, partage avec l'appli ; le refaire en SQL pour
+// pouvoir filtrer et compter en base serait une seconde implementation qui
+// finirait par diverger de la premiere. La requete SQL fait donc ce qu'elle
+// sait faire (recherche, periode, paiement, livraison), le serveur calcule
+// le reste sur les lignes retenues, filtre, compte, et decoupe la page.
+// Cout : quelques centaines de lignes aujourd'hui, ~5 000 par an au rythme
+// de 15 commandes par jour. Rien pour PostgreSQL ni pour Node.
+// Le jour ou la table depasse 50 000 lignes, il faudra revoir ce choix ; ce
+// jour est loin et le commentaire est la pour qu'on s'en souvienne.
+//
+// LES FILTRES SONT COMBINABLES et tous en liste blanche : un parametre
+// inconnu est ignore, jamais interprete.
+
+const COMMANDES_PAR_PAGE = 50;
+const PERIODES_COMMANDES = new Set(['tout', 'aujourdhui', '7j', '30j']);
+
 /**
- * GET /api/commandes — les dernieres commandes, en tableau.
+ * Les libelles bruts distincts de la table, traduits en libelles courts.
+ * Rend { paiements: Map(court -> [bruts]), livraisons: Map(court -> [bruts]),
+ *        detail: { paiements: [...], livraisons: [...] } }.
+ * Sert aux listes deroulantes ET a traduire un filtre (un court) en la
+ * liste des bruts a chercher en SQL.
+ */
+async function libellesCommandes() {
+    const { rows } = await pool.query(
+        `SELECT 'paiement' AS genre, o.paiement AS brut, count(*)::int AS n
+           FROM commandes o WHERE o.paiement IS NOT NULL GROUP BY 1, 2
+         UNION ALL
+         SELECT 'livraison', COALESCE(o.mode_livraison, o.transporteur), count(*)::int
+           FROM commandes o WHERE COALESCE(o.mode_livraison, o.transporteur) IS NOT NULL
+          GROUP BY 1, 2`
+    );
+    const paiements = new Map();
+    const livraisons = new Map();
+    const detail = { paiements: [], livraisons: [] };
+    for (const r of rows) {
+        const t = r.genre === 'paiement' ? libellePaiement(r.brut) : libelleLivraison(r.brut);
+        const cible = r.genre === 'paiement' ? paiements : livraisons;
+        if (!cible.has(t.court)) cible.set(t.court, []);
+        cible.get(t.court).push(r.brut);
+        detail[r.genre === 'paiement' ? 'paiements' : 'livraisons']
+            .push({ brut: r.brut, court: t.court, connu: t.connu, n: r.n,
+                    ...(r.genre === 'livraison' ? { transporteur: t.transporteur } : {}) });
+    }
+    return { paiements, livraisons, detail };
+}
+
+/**
+ * GET /api/commandes/libelles — les libelles bruts et leur traduction,
+ * pour completer le dictionnaire (libelles-commande.js). Lecture seule.
+ * ?non_mappes=1 ne rend que ceux qui tombent sur le repli.
+ */
+app.get('/api/commandes/libelles', exigerSession, async (req, res) => {
+    try {
+        const { detail } = await libellesCommandes();
+        const seulementRepli = req.query.non_mappes === '1';
+        const filtre = (l) => (seulementRepli ? l.filter((x) => !x.connu) : l);
+        res.json({ paiements: filtre(detail.paiements), livraisons: filtre(detail.livraisons) });
+    } catch (err) {
+        console.error('[commandes] libelles illisibles :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * GET /api/commandes?page=1&q=&periode=tout|aujourdhui|7j|30j
+ *                   &paiement=<court>&livraison=<court>
  *
  * LEFT JOIN sur clients : une commande peut n'avoir AUCUN client, la cle
  * etrangere etant en ON DELETE SET NULL. Ces lignes s'affichent quand meme,
  * sans lien vers une fiche — meme traitement que partout ailleurs.
  *
- * `paiement` et `transporteur` existent bien dans le schema : verifie sur
- * db/schema.sql avant d'ecrire cette route, les deux colonnes sont du texte
- * libre et peuvent etre nulles.
+ * `q` est UNE barre pour tout : numero (avec ou sans espaces, id ou
+ * numero_affiche), nom, e-mail, telephone (par suffixe, comme /api/clients).
+ * La periode est en heure de Paris pour « aujourd'hui » (minuit de Paris,
+ * pas d'UTC), et en fenetre glissante pour 7 et 30 jours.
  *
  * Les lignes de produits remontent en JSON plutot qu'en texte assemble : la
  * mise en forme appartient a l'affichage, pas a SQL.
+ *
+ * Reponse : { commandes, total, page, pages, par_page, filtres: { paiements,
+ * livraisons } } — `filtres` porte les libelles courts distincts, pour les
+ * listes deroulantes de l'ecran.
  */
 app.get('/api/commandes', exigerSession, async (req, res) => {
+    const q = numeroSansEspaces(String(req.query.q ?? '').trim());
+    const periode = PERIODES_COMMANDES.has(req.query.periode) ? req.query.periode : 'tout';
+    const pageDemandee = Math.max(1, parseInt(String(req.query.page ?? '1'), 10) || 1);
+    const paiementVoulu = String(req.query.paiement ?? '').trim();
+    const livraisonVoulue = String(req.query.livraison ?? '').trim();
+
     try {
+        const libelles = await libellesCommandes();
+
+        // Un filtre sur un court inconnu ne rend rien — c'est ce qu'il dit.
+        const brutsPaiement = paiementVoulu ? (libelles.paiements.get(paiementVoulu) ?? []) : null;
+        const brutsLivraison = livraisonVoulue ? (libelles.livraisons.get(livraisonVoulue) ?? []) : null;
+
+        const motif = echapperLike(q);
+        const suffixe = q.length > 0 ? suffixeTelephone(q) : null;
+        const params = [
+            q.length === 0,            // $1 : pas de recherche
+            motif,                     // $2
+            suffixe,                   // $3
+            periode,                   // $4
+            brutsPaiement,             // $5 : NULL = pas de filtre
+            brutsLivraison,            // $6
+        ];
+
         const { rows } = await pool.query(
-            `SELECT o.id, o.numero_affiche, o.date_commande, o.statut, o.primo,
-                    o.paiement, o.transporteur, o.tracking, o.total_cts,
-                    o.client_id, c.nom AS client_nom,
+            `SELECT o.id, o.numero_affiche, o.date_commande, o.date_paiement,
+                    o.statut, o.primo, o.paiement, o.transporteur, o.mode_livraison,
+                    o.tracking, o.total_cts, o.pays,
+                    o.client_id, c.nom AS client_nom, c.telephone AS client_telephone,
                     -- ligne_id depuis le 21/09/2026 : « Modifier la commande »
                     -- doit pouvoir designer UNE ligne sans grammage (cadeau,
                     -- box, grinder) pour la retirer. Le nom ne suffit pas, une
@@ -3642,11 +3755,49 @@ app.get('/api/commandes', exigerSession, async (req, res) => {
                         '[]'::json) AS lignes
                FROM commandes o
                LEFT JOIN clients c ON c.id = o.client_id
-              ORDER BY o.date_commande DESC
-              LIMIT $1`,
-            [LIMITE_COMMANDES]
+              WHERE ($1::boolean
+                     OR o.id             ILIKE '%' || $2 || '%' ESCAPE '\\'
+                     OR o.numero_affiche ILIKE '%' || $2 || '%' ESCAPE '\\'
+                     OR c.nom            ILIKE '%' || $2 || '%' ESCAPE '\\'
+                     OR c.email          ILIKE '%' || $2 || '%' ESCAPE '\\'
+                     OR ($3::text IS NOT NULL AND c.telephone LIKE '%' || $3))
+                AND (CASE $4::text
+                        WHEN 'aujourdhui' THEN o.date_commande
+                            >= date_trunc('day', now() AT TIME ZONE 'Europe/Paris')
+                               AT TIME ZONE 'Europe/Paris'
+                        WHEN '7j'  THEN o.date_commande >= now() - interval '7 days'
+                        WHEN '30j' THEN o.date_commande >= now() - interval '30 days'
+                        ELSE true
+                     END)
+                AND ($5::text[] IS NULL OR o.paiement = ANY($5::text[]))
+                AND ($6::text[] IS NULL
+                     OR COALESCE(o.mode_livraison, o.transporteur) = ANY($6::text[]))
+              ORDER BY o.date_commande DESC, o.id DESC`,
+            params
         );
-        res.json({ commandes: rows, tronque: rows.length >= LIMITE_COMMANDES });
+
+        // Les libelles courts, poses sur chaque ligne : l'ecran n'a pas a
+        // refaire la correspondance, et le brut reste la pour le survol.
+        const commandes = rows.map((o) => ({
+            ...o,
+            paiement_court: libellePaiement(o.paiement).court,
+            livraison_court: libelleLivraison(o.mode_livraison ?? o.transporteur).court,
+            livraison_brut: o.mode_livraison ?? o.transporteur,
+        }));
+
+        const total = commandes.length;
+        const pages = Math.max(1, Math.ceil(total / COMMANDES_PAR_PAGE));
+        const page = Math.min(pageDemandee, pages);
+        const debut = (page - 1) * COMMANDES_PAR_PAGE;
+
+        res.json({
+            commandes: commandes.slice(debut, debut + COMMANDES_PAR_PAGE),
+            total, page, pages, par_page: COMMANDES_PAR_PAGE,
+            filtres: {
+                paiements: [...libelles.paiements.keys()].sort((a, b) => a.localeCompare(b, 'fr')),
+                livraisons: [...libelles.livraisons.keys()].sort((a, b) => a.localeCompare(b, 'fr')),
+            },
+        });
     } catch (err) {
         console.error('[commandes] lecture impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });

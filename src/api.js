@@ -118,8 +118,22 @@ export const lireFil = (numero) =>
 export const resoudreNumero = (saisie) =>
     appelerApi(`/api/numero?saisie=${encodeURIComponent(saisie)}`);
 
-/** Les dernieres commandes, tous clients confondus. */
-export const lireCommandes = () => appelerApi('/api/commandes');
+/**
+ * Les commandes, paginees et filtrees COTE SERVEUR (lot B).
+ * `filtres` : { page, q, periode, paiement, livraison, statut, retard } —
+ * seuls les champs non vides partent dans l'URL. La reponse porte la page,
+ * le total, le nombre de pages et les valeurs possibles des listes.
+ */
+export const lireCommandes = (filtres = {}) => {
+    const p = new URLSearchParams();
+    for (const [cle, valeur] of Object.entries(filtres)) {
+        if (valeur !== undefined && valeur !== null && valeur !== '' && valeur !== false) {
+            p.set(cle, String(valeur));
+        }
+    }
+    const chaine = p.toString();
+    return appelerApi(`/api/commandes${chaine ? `?${chaine}` : ''}`);
+};
 
 /**
  * Le catalogue : une variete, ses paliers de poids REELS.
