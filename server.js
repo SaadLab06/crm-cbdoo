@@ -864,7 +864,13 @@ app.get('/api/sante', exigerSession, async (req, res) => {
                     AS sms_bloques,
 
                 -- Le tuyau : c'est celui-ci qui alerte quand le webhook meurt.
-                (SELECT max(recu_le) FROM evenements_woo)
+                -- Les lignes topic 'rattrapage' sont ecrites par le workflow
+                -- n8n de rattrapage des statuts (migration 023), pas par
+                -- WooCommerce : comptees ici, elles masqueraient un webhook
+                -- mort. IS DISTINCT FROM : les vieilles lignes sans topic
+                -- restent comptees.
+                (SELECT max(recu_le) FROM evenements_woo
+                  WHERE topic IS DISTINCT FROM 'rattrapage')
                     AS woo_dernier_evenement,
 
                 -- Le metier.
