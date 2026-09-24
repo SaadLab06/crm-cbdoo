@@ -60,6 +60,34 @@ export const JOURS_ATTENTE_MAX = { 'on-hold': 2, pending: 2, 'wait-transfert': 5
 
 export const ZONE = 'Europe/Paris';
 
+// =====================================================================
+// 5. MISE EN SERVICE DU CYCLE DE VALIDATION (fix du 24/09/2026)
+//   Le CRM ne connait pas l'histoire complete des commandes anterieures a
+//   la refonte : les statuts Woo n'y sont pas fiables (voir le diagnostic
+//   du 24/09, branche fix/statuts-mise-en-service). Une commande dont
+//   date_commande est ANTERIEURE a cet instant n'est jamais « A valider »
+//   ni « Expedition en retard » : pas de boutons, pas de file du jour, pas
+//   de compteur rouge. Une ancienne encore en processing s'affiche
+//   « Ancienne ». Les autres statuts CRM restent calcules normalement.
+//   Minuit heure de Paris — la date est un jour de Jay, pas un instant UTC.
+// =====================================================================
+export const MISE_EN_SERVICE = { annee: 2026, mois: 9, jour: 24 };
+
+// =====================================================================
+// 6. ARCHIVAGE DES VIEILLES TACHES (migration 022)
+//   Une tache encore « a faire » plus vieille que ce seuil (jours
+//   calendaires depuis cree_le) est archivee : statut `archivee`, hors de
+//   la file du jour et des compteurs, visible dans l'onglet Historique,
+//   desarchivable d'un clic. JAMAIS a_completer : c'est la priorite de la
+//   direction, elle attend Jay aussi longtemps qu'il faut.
+//   Ces seuils sont RECOPIES dans db/migrations/022-archivage-taches.sql :
+//   du SQL ne peut pas lire ce fichier. Les changer ici sans y toucher
+//   changerait l'appli sans changer la migration deja jouee, ce qui est
+//   normal — la migration est un geste unique, ceci sert a l'archivage
+//   futur (route serveur) et a l'ecran.
+// =====================================================================
+export const JOURS_ARCHIVAGE_TACHES = { appeler_nouveau: 14, rappeler: 7 };
+
 // ---------------------------------------------------------------------
 // Outils de calendrier, heure de Paris.
 // ---------------------------------------------------------------------
@@ -233,4 +261,18 @@ export function joursCalendairesDepuis(depuis, jusqua = new Date()) {
     const ms = new Date(jusqua).getTime() - new Date(depuis).getTime();
     if (!Number.isFinite(ms)) return null;
     return Math.max(0, Math.floor(ms / 86_400_000));
+}
+
+/**
+ * La commande est-elle ANTERIEURE a la mise en service du cycle de
+ * validation ? Compare le jour de Paris de date_commande a MISE_EN_SERVICE.
+ * Une date absente ou illisible est traitee comme ancienne : on ne fait pas
+ * valider ce qu'on ne sait pas dater.
+ */
+export function estAvantMiseEnService(dateCommande) {
+    const p = partiesParis(dateCommande);
+    if (!p) return true;
+    const cle = cleJourParis(p);
+    const seuil = cleJourParis(MISE_EN_SERVICE);
+    return cle < seuil;
 }

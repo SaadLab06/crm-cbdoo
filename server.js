@@ -46,6 +46,7 @@ import {
 // Partage avec l'appli : le statut CRM (calcule a la lecture, jamais fige),
 // le retard d'expedition, le statut d'un colis, et les listes blanches des
 // motifs de probleme et des actions du journal. Lot C, 24/09/2026.
+import { estAvantMiseEnService, JOURS_ARCHIVAGE_TACHES } from './config-metier.js';
 import {
     STATUTS_CRM, MOTIFS_PROBLEME, ACTIONS_JOURNAL, SLUGS_WOO,
     enrichirCommande, calculerStatutColis, libelleMotifProbleme,
@@ -3826,7 +3827,7 @@ async function journaliser(client, { commandeId, commandeNumero, action, motif =
 /** L'en-tete d'une commande par son id, verrouillee dans la transaction. */
 async function verrouillerCommande(client, commandeId) {
     const { rows } = await client.query(
-        `SELECT id, numero_affiche, statut FROM commandes WHERE id = $1 FOR UPDATE`,
+        `SELECT id, numero_affiche, statut, date_commande FROM commandes WHERE id = $1 FOR UPDATE`,
         [commandeId]
     );
     return rows[0] ?? null;
@@ -4081,6 +4082,12 @@ app.post('/api/commandes/:id/valider', exigerSession, async (req, res) => {
         if (cmd.statut !== SLUGS_WOO.processing) {
             await client.query('ROLLBACK');
             return res.status(409).json({ erreur: 'Cette commande n’est plus à valider (statut WooCommerce : ' + cmd.statut + ').' });
+        }
+        // Anterieure a la mise en service du cycle (config-metier.js) : le
+        // CRM ne la propose pas a la validation, il ne l'accepte pas non plus.
+        if (estAvantMiseEnService(cmd.date_commande)) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ erreur: 'Cette commande est antérieure à la mise en service du cycle de validation.' });
         }
         // Le probleme ouvert AVANT le geste : la validation le leve, et le
         // journal doit dire lequel. Lu sous le verrou de la commande.

@@ -29,7 +29,7 @@
 import {
     jourExpeditionPrevu, instantAlerteRetardExpedition, badgeAvantHeureLimite,
     joursCalendairesDepuis, joursOuvresDepuis, delaiLivraisonMax,
-    JOURS_ENVOYEE_SANS_NOUVELLES, JOURS_ATTENTE_MAX,
+    JOURS_ENVOYEE_SANS_NOUVELLES, JOURS_ATTENTE_MAX, estAvantMiseEnService,
 } from './config-metier.js';
 import { transporteurDeCommande } from './libelles-commande.js';
 
@@ -40,6 +40,10 @@ import { transporteurDeCommande } from './libelles-commande.js';
 export const STATUTS_CRM = [
     { code: 'a_valider',   texte: 'À valider',        ton: 'jaune' },
     { code: 'prete',       texte: 'Prête à expédier', ton: 'blue' },
+    // Une commande processing ANTERIEURE a la mise en service (config-
+    // metier.js, MISE_EN_SERVICE) : le CRM ne sait pas si elle est
+    // vraiment a valider, il ne le pretend pas. Gris, slug Woo au survol.
+    { code: 'ancienne',    texte: 'Ancienne',         ton: 'gris' },
     { code: 'envoyee',     texte: 'Envoyée',          ton: 'ink' },
     { code: 'terminee',    texte: 'Terminée',         ton: 'sage' },
     { code: 'en_attente',  texte: 'En attente',       ton: 'gris' },
@@ -124,7 +128,9 @@ export function calculerStatutCrm(c, maintenant = new Date()) {
 
     if (slug === SLUGS_WOO.processing) {
         if (c.probleme_motif) badges.push({ texte: 'Problème', ton: 'amber' });
-        return rendre(c.validee_le ? 'prete' : 'a_valider');
+        if (c.validee_le) return rendre('prete');
+        // Anterieure a la mise en service : jamais « A valider ».
+        return rendre(estAvantMiseEnService(c.date_commande) ? 'ancienne' : 'a_valider');
     }
 
     if (slug === SLUGS_WOO.lpcDelivered || estLivree(c)) return rendre('terminee');
@@ -182,6 +188,9 @@ export function calculerRetardExpedition(c, maintenant = new Date()) {
     const slug = String(c.statut ?? '');
     const doitPartir = slug === SLUGS_WOO.processing || slug === SLUGS_WOO.completed;
     if (!doitPartir || estScannee(c) || estLivree(c)) return null;
+    // Anterieure a la mise en service : le CRM n'a pas l'histoire de cette
+    // commande, il ne crie pas au retard.
+    if (estAvantMiseEnService(c.date_commande)) return null;
 
     const transporteur = transporteurDeCommande(c);
     const prevu = jourExpeditionPrevu(c.date_paiement ?? c.date_commande, transporteur);
@@ -215,6 +224,7 @@ export function enrichirCommande(c, maintenant = new Date()) {
         expedition_prevue: prevu?.cle ?? null,
         retard_expedition: retard,
         avant_heure_limite: avantLimite,
+        ancienne: estAvantMiseEnService(c.date_commande),
         validee_le: c.validee_le ?? null,
         probleme: c.probleme_motif
             ? { motif: c.probleme_motif, texte: libelleMotifProbleme(c.probleme_motif),
