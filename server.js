@@ -49,6 +49,7 @@ import {
 import {
     STATUTS_CRM, MOTIFS_PROBLEME, ACTIONS_JOURNAL, SLUGS_WOO,
     enrichirCommande, calculerStatutColis, libelleMotifProbleme,
+    statutColisParCode as statutColisParCodeServeur,
 } from './statut-commande.js';
 
 const RACINE = path.dirname(fileURLToPath(import.meta.url));
@@ -632,47 +633,38 @@ app.post('/api/logout', (req, res) => {
 const LIMITE_COLIS = 200;
 
 app.get('/api/colis', exigerSession, async (req, res) => {
+    const maintenant = new Date();
     try {
         // La bascule « voir aussi les anciens ». Liste blanche implicite :
         // tout ce qui n'est pas exactement '1' laisse le filtre actif.
         const avecAnciens = req.query.anciens === '1';
 
         const { rows } = await pool.query(
-            // vue_colis porte TOUT ce qui concerne le colis : les deux
-            // jointures ne servent qu'a l'affichage — le nom du client, et
-            // le numero de suivi Colissimo.
+            // vue_colis porte TOUT ce qui concerne le colis ; les jointures
+            // ramenent le nom du client, le numero de suivi Colissimo, et —
+            // lot E — ce qu'il faut pour CALCULER le statut du colis
+            // (statut-commande.js, calculerStatutColis) : statut Woo, dates
+            // de paiement et de commande, mode de livraison, confirmation
+            // Colissimo.
             //
             // COALESCE(v.numero_suivi, cmd.tracking) : la vue rend NULL en
             // numero_suivi cote Colissimo (le plugin LPC n'a pas de ligne
             // dans `colis`), mais le numero EXISTE — le workflow de
             // decouverte le copie dans commandes.tracking depuis le payload
-            // du webhook. L'afficher, c'est rendre a Jay une information
-            // qu'on a deja ; l'omettre serait une case vide gratuite.
+            // du webhook.
             //
             // etat <> 'livre' : l'onglet ne montre QUE les colis en cours,
-            // en anomalie ou clos. Un colis livre n'a plus rien a dire ici.
-            // 'clos' (GLS CANCELED / FINAL) est inclus : le dossier est
-            // ferme chez le transporteur, donc le colis n'arrivera pas, donc
-            // c'est exactement ce que Jay doit voir.
-            //
-            // ORDER BY expedie_le ASC : les plus vieilles expeditions en
-            // tete. Ce n'est PAS un seuil — c'est un ordre de lecture, et
-            // Jay descend la liste tant qu'il juge que ca vaut la peine.
-            // NULLS LAST : une date manquante (webhook purge a 30 jours) ne
-            // doit pas se faire passer pour la plus ancienne.
+            // en anomalie ou clos. Un colis livre n'a plus rien a dire ici
+            // — « Livre » sert au passage en Terminee (lot C).
             `SELECT v.commande_id, v.client_id, cl.nom AS client_nom,
                     v.numero_affiche, v.transporteur, v.etat, v.pays,
                     COALESCE(v.numero_suivi, cmd.tracking) AS numero_suivi,
                     v.expedie_le, v.dernier_evenement_le,
-                    v.dernier_code, v.dernier_label,
-                    -- L'ETAT D'AFFICHAGE. Lu depuis commandes, PAS depuis
-                    -- vue_colis : la vue est celle du noeud de taches, et
-                    -- barrer ne doit jamais empecher une tache. Voir la
-                    -- migration 014.
+                    v.dernier_code, v.dernier_label, v.livre_le,
                     cmd.suivi_ecarte_le,
-                    -- Les deux faits du badge d'anciennete, MEMES QUE DANS
-                    -- LA LISTE CLIENTS : la regle vit dans src/format.js,
-                    -- ici on ne fournit que le compte et le bool_or.
+                    cmd.statut, cmd.date_paiement, cmd.date_commande,
+                    cmd.mode_livraison, cmd.transporteur AS livraison_transporteur,
+                    cmd.livre_confirme_le,
                     (SELECT count(*)::int FROM commandes o
                       WHERE o.client_id = v.client_id)        AS nb_commandes,
                     (SELECT bool_or(o.primo) FROM commandes o
@@ -681,30 +673,92 @@ app.get('/api/colis', exigerSession, async (req, res) => {
                JOIN commandes cmd ON cmd.id = v.commande_id
                LEFT JOIN clients cl ON cl.id = v.client_id
               WHERE v.etat <> 'livre'
-                -- LE FILTRE J+15. Une ligne qui traine depuis plus de deux
-                -- semaines n'apprend plus rien : elle encombre l'ecran.
-                -- L'AGE SE CALCULE SUR COALESCE(expedie_le, date_commande),
-                -- jamais sur expedie_le seul. expedie_le est RECALCULE
-                -- depuis evenements_woo, purge a 30 jours : il est NULL sur
-                -- les plus vieux colis, et « NULL > x » vaut UNKNOWN, pas
-                -- FALSE. Le filtre les exclurait par accident — bon
-                -- resultat, mauvaise raison — et la bascule ci-dessous les
-                -- ferait disparaitre des DEUX cotes.
-                -- date_commande est NOT NULL et immuable : l'age est
-                -- toujours calculable.
+                -- LE FILTRE J+15. L'AGE SE CALCULE SUR
+                -- COALESCE(expedie_le, date_commande), jamais sur expedie_le
+                -- seul : il est RECALCULE depuis evenements_woo, purge a 30
+                -- jours, donc NULL sur les plus vieux colis, et « NULL > x »
+                -- vaut UNKNOWN. date_commande est NOT NULL et immuable.
                 AND ($2::boolean
                      OR COALESCE(v.expedie_le, cmd.date_commande)
                         > now() - interval '15 days')
-              -- LES LIGNES BARREES EN BAS. false trie avant true : les
-              -- actives d'abord, du depart le plus ancien au plus recent,
-              -- puis les barrees dans le meme ordre. Le haut de l'ecran
-              -- reste ce qui demande une action.
-              ORDER BY (cmd.suivi_ecarte_le IS NOT NULL),
-                       COALESCE(v.expedie_le, cmd.date_commande) ASC,
-                       v.commande_id
+              ORDER BY COALESCE(v.expedie_le, cmd.date_commande) ASC, v.commande_id
               LIMIT $1`,
             [LIMITE_COLIS, avecAnciens]
         );
+
+        // LE STATUT DE CHAQUE COLIS (lot E1/E2), calcule ici et non a
+        // l'ecran : la meme regle sert au tri et aux compteurs.
+        const colis = rows.map((k) => {
+            const st = calculerStatutColis({
+                ...k,
+                mode_livraison: k.mode_livraison,
+                transporteur: k.transporteur,
+            }, maintenant);
+            const { statut, date_paiement, date_commande, mode_livraison, livraison_transporteur,
+                    livre_confirme_le, ...visible } = k;
+            return {
+                ...visible,
+                livraison_court: libelleLivraison(mode_livraison ?? livraison_transporteur).court,
+                statut_woo: statut,
+                statut_colis: st,
+                source: 'colis',
+            };
+        });
+
+        // LES EXPEDITIONS EN RETARD SANS COLIS (E1, « Retard expedition ») :
+        // une commande payee qui aurait du partir et que le transporteur
+        // n'a pas encore vue — processing, ou completed sans ligne colis
+        // (les notes Woo n'ont pas encore ete lues). Elles n'ont ni numero
+        // de suivi ni evenement ; elles ont un jour prevu depasse, et c'est
+        // ce que Jay doit voir ici aussi.
+        const retards = await pool.query(
+            `SELECT o.id, o.numero_affiche, o.date_commande, o.date_paiement, o.statut,
+                    o.paiement, o.transporteur, o.mode_livraison, o.tracking, o.total_cts, o.pays,
+                    o.client_id, c.nom AS client_nom, o.suivi_ecarte_le,
+                    '[]'::json AS lignes,
+                    ${SQL_COLONNES_STATUT_CRM}
+               FROM commandes o
+               LEFT JOIN clients c ON c.id = o.client_id
+               ${SQL_JOINTURES_STATUT_CRM}
+              WHERE o.statut IN ('processing', 'completed')
+                AND NOT EXISTS (SELECT 1 FROM vue_colis v WHERE v.commande_id = o.id)
+              ORDER BY o.date_commande ASC`
+        );
+        for (const o of retards.rows) {
+            const crm = enrichirCommande(o, maintenant);
+            if (!crm.retard_expedition) continue;
+            colis.push({
+                commande_id: o.id, client_id: o.client_id, client_nom: o.client_nom,
+                numero_affiche: o.numero_affiche, transporteur: crm.transporteur, etat: null,
+                pays: o.pays, numero_suivi: o.tracking, expedie_le: null,
+                dernier_evenement_le: null, dernier_code: null, dernier_label: null, livre_le: null,
+                suivi_ecarte_le: o.suivi_ecarte_le, nb_commandes: null, historique_complet: null,
+                livraison_court: libelleLivraison(o.mode_livraison ?? o.transporteur).court,
+                statut_woo: o.statut,
+                statut_colis: { ...statutColisParCodeServeur('retard_expedition'),
+                                code_brut: null, detail: { prevu: crm.retard_expedition.prevu } },
+                source: 'commande',
+                crm_code: crm.code,
+            });
+        }
+
+        // LE TRI (E3) : retard d'expedition, retard de livraison, incident,
+        // puis le reste du depart le plus ancien au plus recent. Les lignes
+        // BARREES en bas, dans le meme ordre — le haut de l'ecran garde ce
+        // qui demande une action.
+        const ageDe = (k) => new Date(k.expedie_le ?? k.date_commande ?? 0).getTime();
+        colis.sort((a, b) =>
+            (a.suivi_ecarte_le ? 1 : 0) - (b.suivi_ecarte_le ? 1 : 0)
+            || a.statut_colis.ordre - b.statut_colis.ordre
+            || ageDe(a) - ageDe(b)
+            || String(a.commande_id).localeCompare(String(b.commande_id)));
+
+        // Les compteurs des pastilles, sur les lignes actives (non barrees).
+        const compteurs = {};
+        for (const k of colis) {
+            if (k.suivi_ecarte_le) continue;
+            compteurs[k.statut_colis.code] = (compteurs[k.statut_colis.code] ?? 0) + 1;
+        }
 
         // Ce que la bascule ramenerait. Calcule meme quand elle est active
         // — le libelle du bouton dit alors combien on affiche en plus.
@@ -718,7 +772,8 @@ app.get('/api/colis', exigerSession, async (req, res) => {
         );
 
         res.json({
-            colis: rows,
+            colis,
+            compteurs,
             tronque: rows.length >= LIMITE_COLIS,
             anciens_masques: anciens.rows[0].n,
             avec_anciens: avecAnciens,

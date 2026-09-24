@@ -1,37 +1,27 @@
-// Onglet Transporteur — les colis NON LIVRES, tous transporteurs confondus.
+// Onglet Transporteur — les colis NON LIVRES, tous transporteurs confondus,
+// avec un STATUT calcule (lot E, 24/09/2026).
 //
 // =====================================================================
-// CE QUE CET ECRAN NE FAIT PAS, ET NE DOIT JAMAIS FAIRE.
+// CE QUE CET ECRAN FAIT, ET CE QU'IL NE FAIT PAS.
 //
-// 1. AUCUN SEUIL DE RETARD, AUCUNE COULEUR D'ALERTE.
-//    Pas de « en retard » en rouge au-dela de N jours. Un point relais et
-//    une livraison a domicile n'ont pas le meme rythme ; un envoi du
-//    vendredi soir n'a pas le meme sens qu'un envoi du mardi matin. Coder
-//    un seuil, ce serait decider a la place de Jay — et se tromper la
-//    moitie du temps, dans les deux sens : crier au loup sur un relais
-//    normal, et rester muet sur un domicile qui traine.
-//    L'ecran donne les faits — transporteur, age, dernier evenement — et
-//    les range du plus ancien au plus recent. Jay descend la liste tant
-//    qu'il juge que ca vaut la peine. C'est tout.
+// 1. UN STATUT PAR COLIS, en pastille, calcule par le serveur
+//    (statut-commande.js, calculerStatutColis) : Pas encore expedie /
+//    En acheminement / Disponible au point relais / Livre / Retard
+//    (expedition ou livraison) / Incident. Les seuils viennent de
+//    config-metier.js : heure limite d'expedition, delai de grace, delais
+//    de livraison en jours ouvres par transporteur et pays. Le code brut
+//    du transporteur reste visible au survol de la pastille.
 //
-// 2. AUCUNE ECRITURE. Pas de bouton « marquer livre », pas de statut
-//    modifiable. Les etats viennent des transporteurs par les workflows
-//    n8n, et une modification a la main serait ecrasee a l'interrogation
-//    suivante — une fausse promesse a l'ecran.
+// 2. AUCUNE ECRITURE sur les colis. Les etats viennent des transporteurs
+//    par les workflows n8n, et une modification a la main serait ecrasee
+//    a l'interrogation suivante. « Barrer » ne touche que
+//    commandes.suivi_ecarte_le (migration 014).
 //
-// 3. AUCUNE MENTION D'UNE AUTOMATISATION QUI N'EXISTE PAS. L'onglet
-//    « Chronopost » du prototype promettait une gestion des litiges : elle
-//    n'est pas reprise. Ici, on regarde des colis, on ne reclame rien.
+// 3. AUCUN TEXTE D'AIDE SUR LA PAGE : titre, compteur, pastilles de
+//    filtre, tableau. Colissimo n'a pas le detail des scans (le plugin
+//    LPC n'a pas d'API) : son statut vient de commandes.statut (lpc_*),
+//    d'ou « En acheminement » de l'expedition a la livraison.
 // =====================================================================
-//
-// COLISSIMO N'A PAS LE MEME SUIVI, ET L'ECRAN LE DIT.
-// Le plugin LPC n'a pas d'API : son etat vit dans commandes.statut
-// ('lpc_transit'), il n'a donc ni code, ni libelle, ni horodatage
-// d'evenement. Plutot que trois cases vides — que Jay lirait comme une
-// panne du CRM —, la ligne porte une phrase qui dit pourquoi.
-// Son numero de suivi, lui, EXISTE : le workflow de decouverte le copie
-// dans commandes.tracking depuis le payload du webhook, et le serveur le
-// remonte en COALESCE. Voir infra/n8n-colis-decouverte.md.
 
 import { useCallback, useEffect, useState } from 'react';
 import { filtresMemorises, memoriserFiltres } from './navigation.js';
@@ -39,34 +29,40 @@ import { C, font, mono } from './palette.js';
 import { lireColis, ecarterColis } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire } from './composants.jsx';
 import {
-    dateHeure, ageDepuis, libelleTransporteur, libellePays, badgeFidelite,
+    dateHeure, ageDepuis, libelleTransporteur, libellePays, numeroCommandeLisible,
 } from './format.js';
+import { STATUTS_COLIS } from '../statut-commande.js';
 
-export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
+/** Les pastilles de filtre, dans l'ordre du tri : « Livre » n'y est pas,
+ *  la liste ne montre pas les colis livres. */
+const FILTRES = STATUTS_COLIS.filter((s) => s.code !== 'livre');
+
+/** « 24/09 » depuis 'AAAA-MM-JJ'. */
+const jourCourt = (cle) => (cle ? `${cle.slice(8, 10)}/${cle.slice(5, 7)}` : '');
+
+export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(false);
-    const [avecAnciens, setAvecAnciens] = useState(() => filtresMemorises('transporteur', { avecAnciens: false }).avecAnciens);
+    const [filtres, setFiltres] = useState(() => filtresMemorises('transporteur', { avecAnciens: false, statut: '' }));
     const [erreurAction, setErreurAction] = useState(null);
 
-    useEffect(() => { memoriserFiltres('transporteur', { avecAnciens }); }, [avecAnciens]);
+    useEffect(() => { memoriserFiltres('transporteur', filtres); }, [filtres]);
 
     const charger = useCallback(async () => {
         try {
-            const d = await lireColis(avecAnciens);
+            const d = await lireColis(filtres.avecAnciens);
             setDonnees(d);
             setEchec(false);
         } catch (err) {
             if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
             setEchec(true);
         }
-    }, [avecAnciens, surErreurDonnees]);
+    }, [filtres.avecAnciens, surErreurDonnees]);
 
     /**
      * Barrer ou reactiver. PAS D'OPTIMISME — meme regle que la case
      * « traite » des Renvois : on recharge apres la reponse, y compris en
      * cas d'echec, pour que l'ecran revienne a l'etat REEL de la base.
-     * Barrer optimiste puis echouer laisserait Jay croire qu'il a traite une
-     * ligne qui reviendra demain.
      */
     async function basculerEcarte(commandeId, ecarte) {
         setErreurAction(null);
@@ -81,35 +77,63 @@ export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
 
     useEffect(() => { charger(); }, [charger]);
 
-    const colis = donnees?.colis ?? [];
+    const tous = donnees?.colis ?? [];
+    const colis = filtres.statut ? tous.filter((k) => k.statut_colis.code === filtres.statut) : tous;
+    const actifs = tous.filter((k) => !k.suivi_ecarte_le).length;
 
     return (
-        <Carte>
-            <TitreSection
-                titre="Colis en cours"
-                droite={
-                    <span style={styles.compte}>
-                        {donnees ? `${colis.length} colis non livré${colis.length > 1 ? 's' : ''}` : null}
-                    </span>
-                }
-            />
+        <div style={styles.page}>
+        <Carte style={styles.carte}>
+            <div style={{ padding: '0 14px' }}>
+                <TitreSection
+                    titre="Colis en cours"
+                    droite={
+                        <span style={styles.compte}>
+                            {donnees ? `${actifs} colis non livré${actifs > 1 ? 's' : ''}` : null}
+                        </span>
+                    }
+                />
+            </div>
 
-            {/* AUCUN TEXTE D'AIDE SUR LA PAGE (lot A, 24/09/2026) : le
-                paragraphe d'explication a ete retire, l'ecran est
-                minimaliste. Ce qu'il disait — un colis livre quitte la liste,
-                Colissimo n'a pas le detail des scans — reste vrai et vit dans
-                l'en-tete de ce fichier. */}
+            {/* LES PASTILLES DE STATUT (E4), avec compteur ; les retards et
+                les incidents en rouge des qu'il y en a. Un clic filtre, un
+                second clic sur la meme pastille ramene tout. */}
+            {donnees && (
+                <div style={styles.pastilles} role="tablist" aria-label="Statut du colis">
+                    <button
+                        type="button" role="tab" aria-selected={filtres.statut === ''}
+                        onClick={() => setFiltres((f) => ({ ...f, statut: '' }))}
+                        style={{ ...styles.pastille, ...(filtres.statut === '' ? styles.pastilleActive : null) }}
+                    >Tous ({actifs})</button>
+                    {FILTRES.map((s) => {
+                        const n = donnees.compteurs?.[s.code] ?? 0;
+                        const rouge = (s.code === 'retard_expedition' || s.code === 'retard_livraison' || s.code === 'incident') && n > 0;
+                        const actif = filtres.statut === s.code;
+                        return (
+                            <button
+                                key={s.code} type="button" role="tab" aria-selected={actif}
+                                onClick={() => setFiltres((f) => ({ ...f, statut: actif ? '' : s.code }))}
+                                style={{
+                                    ...styles.pastille,
+                                    ...(rouge ? styles.pastilleRouge : null),
+                                    ...(actif ? (rouge ? styles.pastilleRougeActive : styles.pastilleActive) : null),
+                                }}
+                            >{s.texte} ({n})</button>
+                        );
+                    })}
+                </div>
+            )}
 
-            {/* LA BASCULE DE L'AGE, ET RIEN D'AUTRE. Elle ne concerne PAS
-                les lignes barrees, qui restent visibles en permanence, en
-                bas de liste. Deux mecanismes independants : l'un cache ce
-                qui est vieux, l'autre marque ce qui est traite. */}
-            {donnees && (donnees.anciens_masques > 0 || avecAnciens) && (
-                <BoutonSecondaire onClick={() => setAvecAnciens((v) => !v)}>
-                    {avecAnciens
-                        ? 'Masquer les colis de plus de 15 jours'
-                        : `Voir aussi les colis de plus de 15 jours (${donnees.anciens_masques})`}
-                </BoutonSecondaire>
+            {/* LA BASCULE DE L'AGE. Elle ne concerne PAS les lignes barrees,
+                qui restent visibles en permanence, en bas de liste. */}
+            {donnees && (donnees.anciens_masques > 0 || filtres.avecAnciens) && (
+                <div style={styles.bascule}>
+                    <BoutonSecondaire onClick={() => setFiltres((f) => ({ ...f, avecAnciens: !f.avecAnciens }))}>
+                        {filtres.avecAnciens
+                            ? 'Masquer les colis de plus de 15 jours'
+                            : `Voir aussi les colis de plus de 15 jours (${donnees.anciens_masques})`}
+                    </BoutonSecondaire>
+                </div>
             )}
 
             {erreurAction && <Vide>{erreurAction}</Vide>}
@@ -121,7 +145,7 @@ export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
             {!echec && donnees === null && <Vide>Chargement…</Vide>}
 
             {!echec && donnees !== null && colis.length === 0 && (
-                <Vide>Aucun colis en attente de livraison.</Vide>
+                <Vide>{filtres.statut ? 'Aucun colis dans ce statut.' : 'Aucun colis en attente de livraison.'}</Vide>
             )}
 
             {!echec && colis.length > 0 && (
@@ -129,23 +153,24 @@ export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
                     <table style={styles.tableau}>
                         <thead>
                             <tr>
-                                <Th>Client</Th>
+                                <Th>Statut</Th>
                                 <Th>Commande</Th>
+                                <Th>Client</Th>
                                 <Th>Pays</Th>
                                 <Th>Transporteur</Th>
                                 <Th>N° suivi</Th>
                                 <Th>Expédié le</Th>
                                 <Th>Depuis</Th>
-                                <Th>Dernier événement</Th>
                                 <Th> </Th>
                             </tr>
                         </thead>
                         <tbody>
-                            {colis.map((c) => (
+                            {colis.map((k) => (
                                 <Ligne
-                                    key={`${c.commande_id}-${c.transporteur}-${c.numero_suivi ?? ''}`}
-                                    colis={c}
+                                    key={`${k.commande_id}-${k.transporteur}-${k.numero_suivi ?? ''}`}
+                                    colis={k}
                                     surOuvrirFiche={surOuvrirFiche}
+                                    surOuvrirCommande={surOuvrirCommande}
                                     surBasculerEcarte={basculerEcarte}
                                 />
                             ))}
@@ -156,83 +181,78 @@ export default function Transporteur({ surOuvrirFiche, surErreurDonnees }) {
 
             {donnees?.tronque && (
                 <p style={styles.tronque}>
-                    Liste tronquée : seuls les {colis.length} premiers colis
-                    sont affichés.
+                    Liste tronquée : seuls les {tous.length} premiers colis sont affichés.
                 </p>
             )}
         </Carte>
+        </div>
     );
 }
 
-function Ligne({ colis, surOuvrirFiche, surBasculerEcarte }) {
+/** Le texte de la pastille : le statut, et sa precision (jour prevu,
+ *  delai depasse). */
+function texteStatut(st) {
+    const d = st.detail;
+    if (st.code === 'retard_expedition') return `${st.texte} · prévue le ${jourCourt(d?.prevu)}`;
+    if (st.code === 'pas_expedie' && d?.prevu) return `${st.texte} · prévu le ${jourCourt(d.prevu)}`;
+    if (st.code === 'retard_livraison') return `${st.texte} · ${d.ouvres} j ouvrés, max ${d.delai}`;
+    if (st.code === 'acheminement' && d) return `${st.texte} · ${d.ouvres} j ouvré${d.ouvres > 1 ? 's' : ''} / ${d.delai}`;
+    return st.texte;
+}
+
+function Ligne({ colis, surOuvrirFiche, surOuvrirCommande, surBasculerEcarte }) {
     const ecarte = colis.suivi_ecarte_le !== null && colis.suivi_ecarte_le !== undefined;
-    const fidelite = badgeFidelite(colis.nb_commandes, colis.historique_complet);
-    const sansSuiviDetaille = colis.transporteur === 'colissimo';
-    // dernier_label est le libelle rendu par le transporteur ; dernier_code
-    // est son code brut. On prefere le libelle, et on retombe sur le code
-    // plutot que sur rien — un code inconnu reste plus informatif qu'un vide,
-    // meme regle que statutCommande.
-    const evenement = colis.dernier_label ?? colis.dernier_code;
+    const st = colis.statut_colis;
+    const rouge = st.code === 'retard_expedition' || st.code === 'retard_livraison' || st.code === 'incident';
     const age = ageDepuis(colis.expedie_le);
+    // Le code brut du transporteur (ou le statut Woo cote Colissimo), au
+    // survol : la pastille traduit, le survol montre la matiere.
+    const survol = [
+        st.code_brut ? `Code transporteur : ${st.code_brut}` : null,
+        colis.dernier_label ? colis.dernier_label : null,
+        colis.dernier_evenement_le ? `le ${dateHeure(colis.dernier_evenement_le)}` : null,
+        colis.statut_woo ? `Statut WooCommerce : ${colis.statut_woo}` : null,
+    ].filter(Boolean).join(' · ') || undefined;
 
     return (
         /* BARRE, PAS MASQUE. La ligne reste lisible : si le colis rebouge,
-           Jay le voit encore. Le trait et l'attenuation disent « je n'ai
-           plus rien a faire ici », pas « ceci n'existe plus ».
-           L'ordre du serveur les met en bas — le haut de l'ecran garde ce
-           qui demande une action. */
-        <tr style={ecarte ? styles.ligneEcartee : null}>
+           Jay le voit encore. L'ordre du serveur les met en bas. */
+        <tr style={{ ...(rouge && !ecarte ? styles.ligneRouge : null), ...(ecarte ? styles.ligneEcartee : null) }}>
+            <Td style={styles.celluleStatut}>
+                <Badge ton={st.ton} title={survol}
+                    style={{ whiteSpace: 'normal', display: 'inline-block', lineHeight: 1.35 }}>
+                    {texteStatut(st)}
+                </Badge>
+            </Td>
+
+            <Td>
+                <button
+                    type="button"
+                    style={styles.numero}
+                    title="Ouvrir dans l’onglet Commandes"
+                    onClick={() => surOuvrirCommande({ id: colis.commande_id, numero: colis.numero_affiche })}
+                >
+                    {numeroCommandeLisible(colis.numero_affiche ?? colis.commande_id)}
+                </button>
+            </Td>
+
             <Td>
                 {colis.client_id
-                    ? <button
-                        type="button"
-                        style={styles.lien}
-                        onClick={() => surOuvrirFiche(colis.client_id)}
-                      >
+                    ? <button type="button" style={styles.lien} onClick={() => surOuvrirFiche(colis.client_id)}>
                         {colis.client_nom}
                       </button>
                     /* Une commande peut avoir perdu son client (FK en
                        ON DELETE SET NULL). Le colis reste a suivre. */
                     : <span style={styles.absent}>Sans fiche</span>}
-                {/* MEME REGLE QUE LA FICHE ET LA LISTE CLIENTS, MEME
-                    FONCTION. Sous le nom plutot qu'en colonne : le tableau
-                    en porte deja huit, et l'information tient en deux mots.
-                    Aucun seuil de fidelite — le fait, pas le verdict. */}
-                {colis.client_id && (
-                    <div style={styles.fidelite}>
-                        <Badge ton={fidelite.ton}>{fidelite.texte}</Badge>
-                        {fidelite.precision && (
-                            <span style={styles.absent}>{fidelite.precision}</span>
-                        )}
-                    </div>
-                )}
             </Td>
 
-            <Td style={styles.mono}>{colis.numero_affiche ?? colis.commande_id}</Td>
-
-            {/* AFFICHE SUR TOUTES LES LIGNES, France comprise, ET SANS
-                AUCUNE MISE EN VALEUR. Jay balaie la colonne et voit
-                lui-meme ce qui part a l'etranger. Surligner l'etranger
-                reviendrait a dire « ici, c'est normal que ce soit long » —
-                donc a juger le delai a sa place, ce que cet ecran ne fait
-                nulle part.
-                C'est pourtant la colonne qui rend l'age lisible : trois
-                jours pour Barcelone n'ont rien a voir avec trois jours
-                pour Lille. Sans elle, « Depuis » ne veut rien dire. */}
             <Td>
-                {libellePays(colis.pays)
-                    ?? <span style={styles.absent}>pays inconnu</span>}
+                {libellePays(colis.pays) ?? <span style={styles.absent}>pays inconnu</span>}
             </Td>
 
             <Td>
                 <Badge>{libelleTransporteur(colis.transporteur)}</Badge>
-                {/* L'etat n'est pas colore, et c'est voulu : 'anomalie' est un
-                    FAIT rapporte par le transporteur, pas notre jugement sur
-                    un delai. Le mettre en rouge reviendrait a alerter a la
-                    place de Jay, ce que cet ecran ne fait jamais. */}
-                {colis.etat !== 'en_cours' && (
-                    <span style={styles.etat}>{colis.etat}</span>
-                )}
+                {colis.livraison_court && <div style={styles.livraison}>{colis.livraison_court}</div>}
             </Td>
 
             <Td style={styles.mono}>
@@ -242,42 +262,17 @@ function Ligne({ colis, surOuvrirFiche, surBasculerEcarte }) {
             <Td>
                 {colis.expedie_le
                     ? dateHeure(colis.expedie_le)
-                    /* evenements_woo est purge a 30 jours : la date de depart
-                       d'un colis parti il y a plus d'un mois n'existe plus.
-                       On le dit, plutot que d'afficher une case vide ou une
-                       date approchee presentee comme exacte. */
-                    : <span style={styles.absent}>date perdue (plus de 30 jours)</span>}
+                    : colis.source === 'commande'
+                        ? <span style={styles.absent}>pas encore</span>
+                        /* evenements_woo est purge a 30 jours : la date de
+                           depart d'un colis parti il y a plus d'un mois
+                           n'existe plus. */
+                        : <span style={styles.absent}>date perdue (plus de 30 jours)</span>}
             </Td>
 
             <Td style={styles.age}>{age ?? '—'}</Td>
 
-            <Td>
-                {sansSuiviDetaille
-                    /* « En acheminement » et non « suivi non detaille » :
-                       Jay lit un ETAT, pas une limite technique du plugin.
-                       L'explication est dans l'en-tete de ce fichier, plus
-                       a l'ecran (lot A : aucun texte d'aide sur la page). */
-                    ? <span style={styles.absent}>En acheminement</span>
-                    : evenement
-                        ? <>
-                            <div>{evenement}</div>
-                            {colis.dernier_evenement_le && (
-                                <div style={styles.quand}>
-                                    {dateHeure(colis.dernier_evenement_le)}
-                                </div>
-                            )}
-                          </>
-                        : <span style={styles.absent}>
-                            Aucun scan du transporteur pour l’instant
-                          </span>}
-            </Td>
-
-            {/* UN CLIC, SANS CONFIRMATION, ET C'EST CONFORME A LA REGLE.
-                « Ce qui peut detruire demande un geste explicite » : barrer
-                ne detruit rien. La ligne reste, la donnee reste, le meme
-                bouton revient en arriere. Demander une confirmation ici
-                userait le geste et rendrait suspects ceux qui en meritent
-                une. */}
+            {/* UN CLIC, SANS CONFIRMATION : barrer ne detruit rien. */}
             <Td>
                 <BoutonSecondaire
                     onClick={() => surBasculerEcarte(colis.commande_id, !ecarte)}
@@ -293,26 +288,39 @@ function Ligne({ colis, surOuvrirFiche, surBasculerEcarte }) {
 }
 
 const styles = {
-    // BARRE ET ATTENUE, pas masque. Le trait traverse la ligne entiere ;
-    // l'opacite la fait reculer sans la rendre illisible — Jay doit pouvoir
-    // la relire d'un coup d'oeil si le colis rebouge.
+    page: { maxWidth: 1320, margin: '0 auto', padding: '28px 24px 48px' },
+    carte: { padding: '18px 0 8px', overflow: 'hidden' },
     ligneEcartee: { textDecoration: 'line-through', opacity: 0.5 },
-    // Sous le nom, comme dans l'onglet Clients : une precision sur la
-    // ligne, pas une colonne de plus.
-    fidelite: { display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 },
+    ligneRouge: { background: C.redVifBg },
     compte: { font: `600 13px ${font}`, color: C.soft },
+    pastilles: { display: 'flex', gap: 8, flexWrap: 'wrap', margin: '0 14px 12px' },
+    pastille: {
+        font: `600 13px ${font}`, color: C.ink, background: C.card,
+        border: `1px solid ${C.sageLine}`, borderRadius: 999,
+        padding: '7px 12px', cursor: 'pointer', whiteSpace: 'nowrap',
+    },
+    pastilleActive: { background: C.forest, borderColor: C.forest, color: '#FFFFFF' },
+    pastilleRouge: { color: C.redVif, borderColor: C.redVif, fontWeight: 700 },
+    pastilleRougeActive: { background: C.redVif, borderColor: C.redVif, color: '#FFFFFF' },
+    bascule: { margin: '0 14px 12px' },
     debordement: { overflowX: 'auto' },
     tableau: { width: '100%', borderCollapse: 'collapse' },
+    celluleStatut: { minWidth: 170, maxWidth: 230 },
     mono: { font: `500 13px ${mono}` },
+    numero: {
+        font: `700 16px ${mono}`, letterSpacing: '0.02em', color: C.ink,
+        background: 'transparent', border: 'none', padding: 0, cursor: 'pointer',
+        textDecoration: 'underline', textUnderlineOffset: 4, textDecorationColor: C.sageLine,
+        whiteSpace: 'nowrap',
+    },
+    livraison: { font: `12px ${font}`, color: C.soft, marginTop: 4 },
     // L'age est la colonne que Jay balaie du regard : un peu plus lisible
     // que le reste, sans etre une alerte.
     age: { font: `600 14px ${font}`, whiteSpace: 'nowrap' },
-    quand: { font: `400 12px ${font}`, color: C.soft, marginTop: 2 },
-    etat: { font: `600 12px ${font}`, color: C.soft, marginLeft: 8 },
     absent: { font: `400 13px ${font}`, color: C.soft, fontStyle: 'italic' },
     lien: {
         background: 'none', border: 0, padding: 0, cursor: 'pointer',
         font: `600 14px ${font}`, color: C.forest, textAlign: 'left',
     },
-    tronque: { margin: '14px 0 0', font: `400 13px ${font}`, color: C.soft },
+    tronque: { margin: '14px 14px 0', font: `400 13px ${font}`, color: C.soft },
 };

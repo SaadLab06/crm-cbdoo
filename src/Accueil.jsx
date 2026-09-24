@@ -390,6 +390,7 @@ export default function Accueil({
                 {ecran.nom === 'transporteur' && (
                     <Transporteur
                         surOuvrirFiche={ouvrirFiche}
+                        surOuvrirCommande={ouvrirCommande}
                         surErreurDonnees={surErreurDonnees}
                     />
                 )}

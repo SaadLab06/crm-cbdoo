@@ -61,7 +61,9 @@ SELECT m.numero, m.objet,
         to_regclass('public.commandes_crm') IS NOT NULL
         AND to_regclass('public.journal_actions') IS NOT NULL),
     ('020', 'table notes_commande (notes de commande, lot D)', '020-notes-commande.sql',
-        to_regclass('public.notes_commande') IS NOT NULL)
+        to_regclass('public.notes_commande') IS NOT NULL),
+    ('021', 'vue_colis prend lpc_anomaly (etat anomalie)', '021-vue-colis-anomalie.sql',
+        pg_get_viewdef('public.vue_colis'::regclass) ILIKE '%lpc_anomaly%')
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 
