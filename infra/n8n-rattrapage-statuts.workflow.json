@@ -1,0 +1,589 @@
+{
+  "name": "CRM CBDOO - Rattrapage des statuts WooCommerce",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "r7a0-0001",
+      "name": "Lancement manuel",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "*/15 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "r7a0-0002",
+      "name": "Anneau chaud (toutes les 15 min)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ],
+      "disabled": true,
+      "notes": "DESACTIVE A L'IMPORT. A activer (clic droit > Activer) seulement a l'etape 8 de la mise en service, une fois le rattrapage initial fait. Force mode = ecriture, anneau = chaud."
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 6 * * *"
+            }
+          ]
+        }
+      },
+      "id": "r7a0-0003",
+      "name": "Anneau froid (6h)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        400
+      ],
+      "disabled": true,
+      "notes": "DESACTIVE A L'IMPORT. Meme regle que l'anneau chaud. Force mode = ecriture, anneau = froid."
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================================\n// PARAMETRES DU PASSAGE — LES QUATRE LIGNES A EDITER AVANT UN LANCEMENT\n// MANUEL (bouton « Test workflow » / « Execute workflow »).\n//\n// Les deux declencheurs planifies (anneaux) IGNORENT ces lignes : ils\n// forcent mode = 'ecriture', ids vide, limite 0, et l'anneau qui est le\n// leur. Tant qu'ils sont desactives, seul ce bloc commande le workflow.\n// ======================================================================\nconst MODE   = 'blanc';    // 'blanc'    : lit et compare, N'ECRIT RIEN dans commandes,\n                           //              evenements_woo ni taches (seule la trace 023 est posee)\n                           // 'ecriture' : ecrit les ecarts (verrou optimiste, pierres tombales)\nconst ANNEAU = 'chaud';    // 'chaud' : commandes de moins de 60 jours\n                           // 'froid' : commandes de 60 jours et plus\nconst IDS    = '';         // '' = selection par anneau.\n                           // Sinon des ids Woo SEPARES PAR DES ESPACES, ex. '451853 452237' :\n                           // la selection ne regarde alors QUE ceux-la, quel que soit leur statut.\nconst LIMITE = 0;          // 0 = tout ; sinon les n premieres commandes de la selection,\n                           // les plus anciennes (id le plus petit) d'abord.\n// ======================================================================\n\nconst declencheur = $prevNode.name;\nlet mode = MODE;\nlet anneau = ANNEAU;\nlet ids = String(IDS).trim().replace(/\\s+/g, ' ');\nlet limite = Number(LIMITE) || 0;\n\nif (declencheur.startsWith('Anneau chaud')) { mode = 'ecriture'; anneau = 'chaud'; ids = ''; limite = 0; }\nif (declencheur.startsWith('Anneau froid')) { mode = 'ecriture'; anneau = 'froid'; ids = ''; limite = 0; }\n\nif (!['blanc', 'ecriture'].includes(mode)) throw new Error(`MODE invalide : ${mode} (attendu blanc | ecriture)`);\nif (!['chaud', 'froid'].includes(anneau)) throw new Error(`ANNEAU invalide : ${anneau} (attendu chaud | froid)`);\nif (ids !== '' && !/^\\d+( \\d+)*$/.test(ids)) throw new Error(`IDS invalide : des ids numeriques separes par des espaces, ex. '451853 452237'`);\nif (!Number.isInteger(limite) || limite < 0) throw new Error(`LIMITE invalide : ${LIMITE}`);\n\nconst maintenant = new Date();\n// Lisible dans DBeaver et unique : 20260925T061500Z-chaud-ecriture\nconst passage_id = maintenant.toISOString().replace(/[-:]/g, '').replace(/\\.\\d+Z$/, 'Z')\n    + '-' + (ids ? 'ids' : anneau) + '-' + mode;\n\nreturn [{ json: {\n    passage_id,\n    mode,\n    anneau: ids ? 'ids' : anneau,   // ce qui est enregistre dans passages_rattrapage\n    anneau_selection: anneau,       // ce que la requete de selection recoit\n    ids,\n    limite,\n    declencheur,\n    lance_le: maintenant.toISOString(),\n} }];"
+      },
+      "id": "r7a0-0004",
+      "name": "Parametres",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO passages_rattrapage (passage_id, mode, anneau, ids, limite, sms_avant_n, sms_avant_max)\nSELECT $1::text, $2::text, $3::text, NULLIF($4::text, ''), NULLIF($5::int, 0),\n       (SELECT count(*)::int FROM sms_sortants), (SELECT max(id)::int FROM sms_sortants)\nRETURNING passage_id, lance_le, sms_avant_n, sms_avant_max;",
+        "options": {
+          "queryReplacement": "={{ [ $json.passage_id, $json.mode, $json.anneau, $json.ids, $json.limite ] }}"
+        }
+      },
+      "id": "r7a0-0005",
+      "name": "Ouvrir le passage",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        520,
+        200
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "MARQUEUR-A-REMPLIR",
+          "name": "MARQUEUR-A-REMPLIR : credential Postgres CRM (role crm_app), le meme que les workflows colis"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, statut, date_commande, primo, client_id, numero_affiche,\n       EXISTS (SELECT 1 FROM taches t\n                WHERE t.type = 'appeler_nouveau' AND t.commande_id = commandes.id) AS tache_bienvenue\n  FROM commandes\n WHERE source = 'woocommerce'\n   AND id ~ '^[0-9]+$'\n   AND (\n        ($2::text <> '' AND id = ANY (string_to_array($2::text, ' ')))\n     OR ($2::text = ''\n         AND (statut IN ('pending', 'on-hold', 'wait-transfert', 'processing',\n                         'lpc_transit', 'lpc_anomaly')\n              OR (statut IN ('completed', 'failed')\n                  AND date_commande > now() - interval '30 days'))\n         AND CASE WHEN $1::text = 'chaud'\n                  THEN date_commande >  now() - interval '60 days'\n                  ELSE date_commande <= now() - interval '60 days' END)\n   )\n ORDER BY id::bigint\n LIMIT NULLIF($3::int, 0);",
+        "options": {
+          "queryReplacement": "={{ [ $('Parametres').first().json.anneau_selection, $('Parametres').first().json.ids, $('Parametres').first().json.limite ] }}"
+        }
+      },
+      "id": "r7a0-0006",
+      "name": "Selection en base",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        780,
+        200
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "MARQUEUR-A-REMPLIR",
+          "name": "MARQUEUR-A-REMPLIR : credential Postgres CRM (role crm_app), le meme que les workflows colis"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "jsCode": "// Un item par lot de 100 ids, pour l'appel Woo (include= accepte 100 ids\n// avec per_page=100). Les 828 commandes en retard du 24/09/2026 = 9 lots.\nconst TAILLE = 100;\nconst ids = $input.all()\n    .map((i) => i.json && i.json.id)\n    .filter((v) => v !== undefined && v !== null && String(v) !== '')\n    .map(String);\n\nconst lots = [];\nfor (let i = 0; i < ids.length; i += TAILLE) {\n    const tranche = ids.slice(i, i + TAILLE);\n    lots.push({ json: { lot: lots.length + 1, n: tranche.length, ids: tranche.join(',') } });\n}\n// Selection vide : un lot factice. include=0 ne rend rien chez Woo, le\n// noeud HTTP sort quand meme un item (alwaysOutputData) et le passage se\n// ferme proprement avec ses compteurs a zero.\nif (lots.length === 0) lots.push({ json: { lot: 0, n: 0, ids: '0', vide: true } });\nreturn lots;"
+      },
+      "id": "r7a0-0007",
+      "name": "Grouper par 100",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "url": "=https://cbdoo.fr/wp-json/wc/v3/orders?include={{ $json.ids }}&per_page=100&status=any&orderby=id&order=asc&_fields=id,status,date_completed_gmt,date_modified_gmt,date_paid_gmt",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 2000
+            }
+          }
+        }
+      },
+      "id": "r7a0-0008",
+      "name": "Woo phase 1 : statuts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1300,
+        200
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "MARQUEUR-A-REMPLIR",
+          "name": "MARQUEUR-A-REMPLIR : credential WooCommerce Basic Auth, le meme que le noeud « Lire la commande » de crm-commande-lire"
+        }
+      },
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================================\n// LA COMPARAISON. Entree : les reponses Woo de la phase 1 (un item par\n// commande, champs id / status / dates). Sortie : UN SEUL item, le\n// rapport du passage, avec la liste des ecarts. Rien n'est ecrit ici.\n//\n// Trois verdicts par commande de la selection :\n//   identique    statut Woo = statut en base            -> compte, pas trace\n//   transition   statut Woo != statut en base           -> trace, ecrit en mode ecriture\n//   introuvable  absente de la reponse Woo (corbeille,  -> trace, JAMAIS ecrite\n//                supprimee) ou status 'trash'              automatiquement\n// ======================================================================\nconst params = $('Parametres').first().json;\nconst selection = $('Selection en base').all()\n    .map((i) => i.json)\n    .filter((j) => j && j.id !== undefined && j.id !== null);\n\n// Le noeud HTTP eclate le tableau JSON de Woo en un item par commande.\n// On accepte aussi un tableau non eclate, par prudence : AUCUN acces\n// direct a une forme supposee (discipline des workflows colis).\nconst woo = new Map();\nfor (const it of $input.all()) {\n    const j = it.json;\n    const liste = Array.isArray(j) ? j : (j && Array.isArray(j.data) ? j.data : [j]);\n    for (const o of liste) {\n        if (o && o.id !== undefined && o.id !== null && o.status !== undefined) woo.set(String(o.id), o);\n    }\n}\n\n// GARDE-FOUS : une reponse Woo vide ou tres incomplete n'est pas « tout\n// est introuvable », c'est une panne (URL, credential, site en\n// maintenance). On arrete le passage AVANT toute trace et toute\n// ecriture ; passages_rattrapage garde la ligne ouverte (termine_le\n// NULL) et l'execution n8n porte l'erreur.\nif (selection.length > 0 && woo.size === 0) {\n    throw new Error(`WooCommerce n'a rendu aucune commande pour ${selection.length} demandee(s) : passage abandonne, rien n'est ecrit. Verifier l'URL du site et le credential Woo.`);\n}\nconst manquantes = selection.filter((c) => !woo.has(String(c.id))).length;\nif (selection.length >= 20 && manquantes > selection.length * 0.2) {\n    throw new Error(`${manquantes} commandes sur ${selection.length} absentes de la reponse Woo (> 20 %) : passage abandonne, rien n'est ecrit. Une reponse partielle n'est pas une corbeille pleine.`);\n}\n\n// PIERRE TOMBALE : seuil = JOURS_ARCHIVAGE_TACHES.appeler_nouveau de\n// config-metier.js (14 jours, decision de Karol du 24/09/2026). Une\n// commande primo rattrapee plus recente garde son eventuel appel de\n// bienvenue. Memes exclusions de statut que les deux noeuds n8n qui\n// creent les appels de bienvenue (livraison et filet J+7).\nconst SEUIL_TOMBALE_MS = 14 * 24 * 3600 * 1000;\nconst SANS_BIENVENUE = ['failed', 'cancelled', 'wait-transfert'];\nconst maintenant = Date.now();\n\nconst transitions = [];\nconst introuvables = [];\nlet identiques = 0;\n\nfor (const c of selection) {\n    const o = woo.get(String(c.id));\n    const base = { commande_id: String(c.id), numero_affiche: c.numero_affiche ?? null, statut_base: c.statut };\n    if (!o || !o.status || o.status === 'trash') {\n        introuvables.push({ ...base, statut_woo: null, verdict: 'introuvable' });\n        continue;\n    }\n    if (o.status === c.statut) { identiques++; continue; }\n\n    const dateCommande = c.date_commande ? new Date(c.date_commande).getTime() : NaN;\n    const tombale_due = Boolean(c.primo)\n        && c.client_id !== null && c.client_id !== undefined\n        && !c.tache_bienvenue\n        && !Number.isNaN(dateCommande) && dateCommande < maintenant - SEUIL_TOMBALE_MS\n        && !SANS_BIENVENUE.includes(o.status);\n\n    transitions.push({\n        ...base,\n        statut_woo: o.status,\n        verdict: 'transition',\n        primo: Boolean(c.primo),\n        client_id: c.client_id ?? null,\n        date_commande: c.date_commande ?? null,\n        tache_bienvenue: Boolean(c.tache_bienvenue),\n        tombale_due,\n        date_completed_gmt: o.date_completed_gmt ?? null,\n        date_modified_gmt: o.date_modified_gmt ?? null,\n        date_paid_gmt: o.date_paid_gmt ?? null,\n    });\n}\n\nconst par_transition = {};\nfor (const t of transitions) {\n    const cle = `${t.statut_base} -> ${t.statut_woo}`;\n    if (!par_transition[cle]) par_transition[cle] = { n: 0, exemples: [] };\n    par_transition[cle].n++;\n    if (par_transition[cle].exemples.length < 5) par_transition[cle].exemples.push(t.commande_id);\n}\n\nreturn [{ json: {\n    passage_id: params.passage_id,\n    mode: params.mode,\n    anneau: params.anneau,\n    selection_n: selection.length,\n    woo_n: woo.size,\n    identiques_n: identiques,\n    transitions_n: transitions.length,\n    introuvables_n: introuvables.length,\n    tombales_prevues_n: transitions.filter((t) => t.tombale_due).length,\n    vers_completed_n: transitions.filter((t) => t.statut_woo === 'completed').length,\n    par_transition,\n    transitions,\n    introuvables,\n} }];"
+      },
+      "id": "r7a0-0009",
+      "name": "Comparer",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO rattrapages_statut\n       (passage_id, commande_id, numero_affiche, statut_base, statut_woo, verdict, mode)\nSELECT $1::text, e.commande_id, e.numero_affiche, e.statut_base, e.statut_woo, e.verdict, $2::text\n  FROM jsonb_to_recordset($3::jsonb)\n       AS e(commande_id text, numero_affiche text, statut_base text, statut_woo text, verdict text)\nRETURNING id, commande_id, verdict;",
+        "options": {
+          "queryReplacement": "={{ [ $json.passage_id, $json.mode, JSON.stringify([ ...$json.transitions, ...$json.introuvables ].map((e) => ({ commande_id: e.commande_id, numero_affiche: e.numero_affiche, statut_base: e.statut_base, statut_woo: e.statut_woo, verdict: e.verdict }))) ] }}"
+        }
+      },
+      "id": "r7a0-0010",
+      "name": "Tracer les ecarts",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        1820,
+        200
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "MARQUEUR-A-REMPLIR",
+          "name": "MARQUEUR-A-REMPLIR : credential Postgres CRM (role crm_app), le meme que les workflows colis"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "r7a0-cond-1",
+              "leftValue": "={{ $('Parametres').first().json.mode === 'ecriture' && $('Comparer').first().json.transitions_n > 0 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "r7a0-0011",
+      "name": "Ecriture ?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2080,
+        200
+      ],
+      "notes": "Vrai = mode ecriture ET au moins une transition : phase 2 puis ecriture. Faux (mode a blanc, ou rien a ecrire) : droit au bilan. RIEN n'est ecrit dans commandes / evenements_woo / taches sur la branche fausse."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Phase 2 : les commandes COMPLETES, mais seulement celles qui changent.\n// Meme decoupe que la phase 1 (lots de 100).\nconst TAILLE = 100;\nconst transitions = $('Comparer').first().json.transitions || [];\nconst ids = transitions.map((t) => t.commande_id);\nconst lots = [];\nfor (let i = 0; i < ids.length; i += TAILLE) {\n    const tranche = ids.slice(i, i + TAILLE);\n    lots.push({ json: { lot: lots.length + 1, n: tranche.length, ids: tranche.join(',') } });\n}\nif (lots.length === 0) lots.push({ json: { lot: 0, n: 0, ids: '0', vide: true } });\nreturn lots;"
+      },
+      "id": "r7a0-0012",
+      "name": "Grouper les transitions par 100",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2340,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "url": "=https://cbdoo.fr/wp-json/wc/v3/orders?include={{ $json.ids }}&per_page=100&status=any&orderby=id&order=asc",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 2000
+            }
+          }
+        }
+      },
+      "id": "r7a0-0013",
+      "name": "Woo phase 2 : commandes completes",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2600,
+        100
+      ],
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "MARQUEUR-A-REMPLIR",
+          "name": "MARQUEUR-A-REMPLIR : credential WooCommerce Basic Auth, le meme que le noeud « Lire la commande » de crm-commande-lire"
+        }
+      },
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "jsCode": "// ======================================================================\n// UNE LIGNE A ECRIRE PAR TRANSITION : le statut cible, la date recu_le,\n// et le payload complet. Rien n'est ecrit ici, tout est prepare pour le\n// noeud « Ecrire » (une instruction SQL atomique par commande).\n//\n// LA REGLE DE recu_le (decision de Karol, partie 6) :\n//   nouveau statut completed  -> date_completed_gmt de Woo  (la vraie date\n//                                d'expedition : vue_colis.expedie_le et le\n//                                statut CRM la lisent)\n//   autre statut              -> date_modified_gmt (meilleure approximation\n//                                disponible : Woo ne date pas chaque\n//                                changement de statut intermediaire)\n//   absente ou dans le futur  -> now()\n// Les dates *_gmt de l'API Woo sont en UTC SANS suffixe Z : on l'ajoute.\n//\n// POURQUOI LE PAYLOAD COMPLET (et pas seulement le statut) : le bloc de\n// validation de l'appli lit l'adresse et la note client dans le DERNIER\n// evenements_woo de la commande ; le noeud « Pays de livraison » y lit\n// shipping.country ; la branche Colissimo de colis-decouverte y cherche\n// meta_data.lpc_outward_parcel_number. Un payload mince ferait\n// disparaitre l'adresse a l'ecran.\n// ======================================================================\nconst params = $('Parametres').first().json;\nconst rapport = $('Comparer').first().json;\n\nconst completes = new Map();\nfor (const it of $input.all()) {\n    const j = it.json;\n    const liste = Array.isArray(j) ? j : (j && Array.isArray(j.data) ? j.data : [j]);\n    for (const o of liste) {\n        if (o && o.id !== undefined && o.id !== null && o.status !== undefined) completes.set(String(o.id), o);\n    }\n}\n\nfunction dateGmt(s) {\n    if (!s || typeof s !== 'string') return null;\n    const avecZone = /[zZ]$|[+-]\\d\\d:?\\d\\d$/.test(s) ? s : s + 'Z';\n    const d = new Date(avecZone);\n    return Number.isNaN(d.getTime()) ? null : d;\n}\n\nconst sortie = [];\nfor (const t of rapport.transitions || []) {\n    const o = completes.get(t.commande_id);\n    // Un item « ignore » garde commande_id = null : le noeud Ecrire ne\n    // trouve rien a mettre a jour (ecrit = false) et n'insere rien. Le\n    // bilan le liste depuis ce noeud-ci.\n    if (!o) {\n        sortie.push({ json: { commande_id: null, statut_base: t.statut_base, statut_woo: t.statut_woo,\n            recu_le: null, source_date: null, date_paid: null, payload: null, passage_id: params.passage_id,\n            ignoree: `commande ${t.commande_id} absente de la phase 2` , commande_ignoree: t.commande_id } });\n        continue;\n    }\n    if (o.status !== t.statut_woo) {\n        sortie.push({ json: { commande_id: null, statut_base: t.statut_base, statut_woo: t.statut_woo,\n            recu_le: null, source_date: null, date_paid: null, payload: null, passage_id: params.passage_id,\n            ignoree: `commande ${t.commande_id} : statut Woo passe de ${t.statut_woo} a ${o.status} entre les deux phases, reprise au prochain passage`,\n            commande_ignoree: t.commande_id } });\n        continue;\n    }\n\n    let recu = null;\n    let source = 'now';\n    if (t.statut_woo === 'completed' && dateGmt(o.date_completed_gmt)) {\n        recu = dateGmt(o.date_completed_gmt); source = 'date_completed_gmt';\n    } else if (dateGmt(o.date_modified_gmt)) {\n        recu = dateGmt(o.date_modified_gmt); source = 'date_modified_gmt';\n    }\n    if (!recu || recu.getTime() > Date.now()) { recu = new Date(); source = 'now'; }\n\n    const datePaid = dateGmt(o.date_paid_gmt);\n    const payload = { ...o, _rattrapage: {\n        de: t.statut_base, vers: t.statut_woo, source_date: source,\n        recu_le: recu.toISOString(), passage_id: params.passage_id,\n    } };\n\n    sortie.push({ json: {\n        commande_id: t.commande_id,\n        statut_base: t.statut_base,\n        statut_woo: t.statut_woo,\n        recu_le: recu.toISOString(),\n        source_date: source,\n        date_paid: datePaid ? datePaid.toISOString() : null,\n        payload: JSON.stringify(payload),\n        passage_id: params.passage_id,\n        tombale_due: Boolean(t.tombale_due),\n    } });\n}\n\nif (sortie.length === 0) {\n    sortie.push({ json: { commande_id: null, statut_base: null, statut_woo: null, recu_le: null,\n        source_date: null, date_paid: null, payload: null, passage_id: params.passage_id, vide: true } });\n}\nreturn sortie;"
+      },
+      "id": "r7a0-0014",
+      "name": "Preparer les ecritures",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2860,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH maj AS (\n    UPDATE commandes\n       SET statut        = $3::text,\n           maj_le        = now(),\n           date_paiement = COALESCE(date_paiement, $5::timestamptz)\n     WHERE id = $1::text\n       AND statut = $2::text\n     RETURNING id, primo, client_id, date_commande\n),\nev AS (\n    INSERT INTO evenements_woo (commande_woo, topic, recu_le, payload)\n    SELECT id, 'rattrapage', $4::timestamptz, $6::jsonb\n      FROM maj\n    RETURNING id AS evenement_id\n),\ntombale AS (\n    INSERT INTO taches (client_id, commande_id, type, detail, priorite, statut)\n    SELECT m.client_id, m.id, 'appeler_nouveau',\n           'Rattrapage de statut (' || $2::text || ' -> ' || $3::text\n               || ') : commande de plus de 14 jours, pas d''appel de bienvenue',\n           'basse', 'archivee'\n      FROM maj m\n     WHERE m.primo\n       AND m.client_id IS NOT NULL\n       AND m.date_commande < now() - interval '14 days'\n       AND $3::text NOT IN ('failed', 'cancelled', 'wait-transfert')\n    ON CONFLICT DO NOTHING\n    RETURNING id AS tache_id\n),\ntrace AS (\n    -- La ligne de trace n'est completee QUE si l'ecriture a eu lieu :\n    -- verrou refuse = elle reste ecrit = false, telle que posee.\n    UPDATE rattrapages_statut t\n       SET ecrit           = true,\n           ecrit_le        = now(),\n           recu_le_utilise = $4::timestamptz,\n           source_date     = $7::text,\n           evenement_id    = (SELECT evenement_id FROM ev),\n           tombale_id      = (SELECT tache_id FROM tombale)\n     WHERE t.passage_id = $8::text\n       AND t.commande_id = $1::text\n       AND EXISTS (SELECT 1 FROM maj)\n     RETURNING t.id\n)\nSELECT $1::text AS commande_id, $2::text AS statut_base, $3::text AS statut_woo,\n       EXISTS (SELECT 1 FROM maj)          AS ecrit,\n       (SELECT evenement_id FROM ev)       AS evenement_id,\n       (SELECT tache_id FROM tombale)      AS tombale_id,\n       (SELECT id FROM trace)              AS trace_id,\n       -- Pourquoi rien n'a ete ecrit, quand c'est le cas.\n       CASE WHEN EXISTS (SELECT 1 FROM maj) THEN NULL\n            ELSE 'verrou : statut en base = '\n                 || COALESCE((SELECT statut FROM commandes WHERE id = $1::text), 'commande absente')\n       END                                 AS motif_refus;",
+        "options": {
+          "queryReplacement": "={{ [ $json.commande_id, $json.statut_base, $json.statut_woo, $json.recu_le, $json.date_paid, $json.payload, $json.source_date, $json.passage_id ] }}"
+        }
+      },
+      "id": "r7a0-0015",
+      "name": "Ecrire",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        3120,
+        100
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "MARQUEUR-A-REMPLIR",
+          "name": "MARQUEUR-A-REMPLIR : credential Postgres CRM (role crm_app), le meme que les workflows colis"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Le bilan du passage, quel que soit le chemin pris (a blanc, ou\n// ecriture). UN item, pour « Fermer le passage ».\nconst params = $('Parametres').first().json;\nconst rapport = $('Comparer').first().json;\n\n// Ces deux noeuds n'ont pas tourne en mode a blanc : $('...') leve alors\n// une erreur, d'ou les try.\nlet ecrits = [];\nlet prepares = [];\ntry { ecrits = $('Ecrire').all().map((i) => i.json); } catch (e) { ecrits = []; }\ntry { prepares = $('Preparer les ecritures').all().map((i) => i.json); } catch (e) { prepares = []; }\n\nconst reussis = ecrits.filter((e) => e && e.ecrit === true);\nconst refuses = ecrits.filter((e) => e && e.ecrit === false && e.commande_id);\nconst erreurs = ecrits.filter((e) => e && e.error);\nconst ignorees = prepares.filter((p) => p && p.ignoree);\nconst tombales = reussis.filter((e) => e.tombale_id !== null && e.tombale_id !== undefined);\n\nconst resume = {\n    par_transition: rapport.par_transition,\n    introuvables: (rapport.introuvables || []).map((i) => i.commande_id),\n    tombales_prevues_n: rapport.tombales_prevues_n,\n    vers_completed_n: rapport.vers_completed_n,\n    ecrits: reussis.map((e) => e.commande_id),\n    refuses: refuses.map((e) => ({ commande_id: e.commande_id, motif: e.motif_refus })),\n    erreurs: erreurs.map((e) => ({ commande_id: e.commande_id ?? null, erreur: String((e.error && e.error.message) || e.error) })),\n    ignorees: ignorees.map((p) => ({ commande_id: p.commande_ignoree, motif: p.ignoree })),\n    tombales: tombales.map((e) => ({ commande_id: e.commande_id, tache_id: e.tombale_id })),\n};\n\nreturn [{ json: {\n    passage_id: params.passage_id,\n    mode: params.mode,\n    selection_n: rapport.selection_n,\n    identiques_n: rapport.identiques_n,\n    transitions_n: rapport.transitions_n,\n    introuvables_n: rapport.introuvables_n,\n    ecrits_n: reussis.length,\n    tombales_n: tombales.length,\n    refuses_n: refuses.length,\n    erreurs_n: erreurs.length,\n    ignorees_n: ignorees.length,\n    resume: JSON.stringify(resume),\n} }];"
+      },
+      "id": "r7a0-0016",
+      "name": "Bilan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3380,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE passages_rattrapage\n   SET termine_le     = now(),\n       selection_n    = $2::int,\n       identiques_n   = $3::int,\n       transitions_n  = $4::int,\n       introuvables_n = $5::int,\n       ecrits_n       = $6::int,\n       tombales_n     = $7::int,\n       sms_apres_n    = (SELECT count(*)::int FROM sms_sortants),\n       sms_apres_max  = (SELECT max(id)::int FROM sms_sortants),\n       resume         = $8::jsonb\n WHERE passage_id = $1::text\nRETURNING passage_id, lance_le, termine_le, selection_n, identiques_n, transitions_n,\n          introuvables_n, ecrits_n, tombales_n,\n          sms_avant_n, sms_apres_n, sms_avant_max, sms_apres_max,\n          (sms_apres_n = sms_avant_n AND sms_apres_max IS NOT DISTINCT FROM sms_avant_max) AS sms_ok;",
+        "options": {
+          "queryReplacement": "={{ [ $json.passage_id, $json.selection_n, $json.identiques_n, $json.transitions_n, $json.introuvables_n, $json.ecrits_n, $json.tombales_n, $json.resume ] }}"
+        }
+      },
+      "id": "r7a0-0017",
+      "name": "Fermer le passage",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.4,
+      "position": [
+        3640,
+        200
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "MARQUEUR-A-REMPLIR",
+          "name": "MARQUEUR-A-REMPLIR : credential Postgres CRM (role crm_app), le meme que les workflows colis"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "// Le rapport lisible, en sortie du dernier noeud : ouvrir l'execution\n// dans n8n, cliquer ce noeud, lire le champ `texte`. La meme chose est\n// dans passages_rattrapage.resume (DBeaver).\nconst p = $input.first().json;              // la ligne passages_rattrapage fermee\nconst bilan = $('Bilan').first().json;\nconst resume = JSON.parse(bilan.resume || '{}');\n\nconst lignes = [];\nlignes.push(`PASSAGE ${p.passage_id} — mode ${bilan.mode.toUpperCase()} — ${p.selection_n} commande(s) verifiee(s) chez WooCommerce`);\nlignes.push(`identiques ${p.identiques_n} | transitions ${p.transitions_n} | introuvables ${p.introuvables_n}`);\nif (bilan.mode === 'ecriture') {\n    lignes.push(`ecrites ${p.ecrits_n} | pierres tombales posees ${p.tombales_n} | refus du verrou ${bilan.refuses_n} | ignorees ${bilan.ignorees_n} | erreurs ${bilan.erreurs_n}`);\n} else {\n    lignes.push(`A BLANC : rien n'a ete ecrit dans commandes, evenements_woo ni taches.`);\n    lignes.push(`Pierres tombales qui SERAIENT posees en ecriture : ${resume.tombales_prevues_n ?? 0}`);\n}\nlignes.push(`Transitions vers completed : ${resume.vers_completed_n ?? 0} (au plus autant de commandes dont colis-decouverte lira les notes Woo, a 50 par heure)`);\nconst smsOk = p.sms_ok === true;\nlignes.push(`CONTROLE SMS : sms_sortants ${p.sms_avant_n} -> ${p.sms_apres_n} lignes, max(id) ${p.sms_avant_max ?? 'aucun'} -> ${p.sms_apres_max ?? 'aucun'} : `\n    + (smsOk ? 'OK, aucun SMS parti pendant le passage.'\n             : 'ATTENTION, sms_sortants a bouge pendant le passage. Le rattrapage n\\'a aucun chemin vers sms_sortants : c\\'est un SMS envoye a la main par Jay au meme moment. Verifier la table avant de conclure.'));\nlignes.push('');\nlignes.push('TRANSITIONS (statut en base -> statut Woo : nombre, jusqu\\'a 5 exemples)');\nconst paires = Object.entries(resume.par_transition || {}).sort((a, b) => b[1].n - a[1].n);\nif (paires.length === 0) lignes.push('  (aucune)');\nfor (const [cle, v] of paires) lignes.push(`  ${cle} : ${v.n}   ex. ${v.exemples.join(' ')}`);\nif ((resume.introuvables || []).length) {\n    lignes.push('');\n    lignes.push(`INTROUVABLES chez Woo — jamais ecrites automatiquement, a decider une par une dans DBeaver : ${resume.introuvables.join(' ')}`);\n}\nif ((resume.refuses || []).length) {\n    lignes.push('');\n    lignes.push('REFUS DU VERROU (un vrai webhook est passe entre la lecture et l\\'ecriture ; rien touche) :');\n    for (const r of resume.refuses) lignes.push(`  ${r.commande_id} : ${r.motif}`);\n}\nif ((resume.ignorees || []).length) {\n    lignes.push('');\n    lignes.push('IGNOREES ce passage :');\n    for (const r of resume.ignorees) lignes.push(`  ${r.commande_id} : ${r.motif}`);\n}\nif ((resume.erreurs || []).length) {\n    lignes.push('');\n    lignes.push('ERREURS D\\'ECRITURE (commande non modifiee, a relancer par ids apres lecture de l\\'erreur) :');\n    for (const r of resume.erreurs) lignes.push(`  ${r.commande_id ?? '?'} : ${r.erreur}`);\n}\nif ((resume.tombales || []).length) {\n    lignes.push('');\n    lignes.push(`PIERRES TOMBALES posees (taches appeler_nouveau en 'archivee', visibles dans Historique > Taches archivees) : ${resume.tombales.map((t) => `${t.commande_id} (tache ${t.tache_id})`).join(', ')}`);\n}\n\nreturn [{ json: { ...p, ...bilan, resume, texte: lignes.join('\\n') } }];"
+      },
+      "id": "r7a0-0018",
+      "name": "Rapport",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3900,
+        200
+      ]
+    }
+  ],
+  "connections": {
+    "Lancement manuel": {
+      "main": [
+        [
+          {
+            "node": "Parametres",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anneau chaud (toutes les 15 min)": {
+      "main": [
+        [
+          {
+            "node": "Parametres",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anneau froid (6h)": {
+      "main": [
+        [
+          {
+            "node": "Parametres",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parametres": {
+      "main": [
+        [
+          {
+            "node": "Ouvrir le passage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ouvrir le passage": {
+      "main": [
+        [
+          {
+            "node": "Selection en base",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Selection en base": {
+      "main": [
+        [
+          {
+            "node": "Grouper par 100",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Grouper par 100": {
+      "main": [
+        [
+          {
+            "node": "Woo phase 1 : statuts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Woo phase 1 : statuts": {
+      "main": [
+        [
+          {
+            "node": "Comparer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Comparer": {
+      "main": [
+        [
+          {
+            "node": "Tracer les ecarts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Tracer les ecarts": {
+      "main": [
+        [
+          {
+            "node": "Ecriture ?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ecriture ?": {
+      "main": [
+        [
+          {
+            "node": "Grouper les transitions par 100",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Bilan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Grouper les transitions par 100": {
+      "main": [
+        [
+          {
+            "node": "Woo phase 2 : commandes completes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Woo phase 2 : commandes completes": {
+      "main": [
+        [
+          {
+            "node": "Preparer les ecritures",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Preparer les ecritures": {
+      "main": [
+        [
+          {
+            "node": "Ecrire",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ecrire": {
+      "main": [
+        [
+          {
+            "node": "Bilan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Bilan": {
+      "main": [
+        [
+          {
+            "node": "Fermer le passage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fermer le passage": {
+      "main": [
+        [
+          {
+            "node": "Rapport",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Paris",
+    "saveManualExecutions": true,
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  },
+  "pinData": {}
+}
