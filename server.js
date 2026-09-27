@@ -23,14 +23,12 @@ import { verify as verifierArgon2 } from '@node-rs/argon2';
 // ordinaire s'arrete au premier caractere different : la duree de la reponse
 // renseigne alors sur le prefixe juste, et la seule route sans session de
 // l'appli se devine caractere par caractere.
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import pg from 'pg';
 import { analyser } from './sms-segments.js';
 // Partage avec src/Commandes.jsx : l'apercu montre a Jay exactement ce que
 // le serveur va construire, parce que c'est le meme code.
-import {
-    classerLignes, composerGrammage, decouperProduit, nommerProduit, redigerNote,
-} from './composition-commande.js';
+import { decouperProduit, nommerProduit, redigerNoteModification } from './composition-commande.js';
 import { catalogueBoutique, normaliserNom } from './catalogue-boutique.js';
 // Partage avec src/Stock.jsx : les six types de mouvement de stock, leurs
 // libelles et ce que chacun exige. Une seule liste des deux cotes.
@@ -88,9 +86,10 @@ const SECRET_WEBHOOK_MAIL = process.env.CRM_SECRET_WEBHOOK_MAIL;
 const URL_WEBHOOK_RENVOI_CREER = process.env.CRM_WEBHOOK_RENVOI_CREER;
 const URL_WEBHOOK_RENVOI_MODIFIER = process.env.CRM_WEBHOOK_RENVOI_MODIFIER;
 const URL_WEBHOOK_RENVOI_SUPPRIMER = process.env.CRM_WEBHOOK_RENVOI_SUPPRIMER;
-// Le webhook n8n qui applique une modification de commande dans WooCommerce
-// (onglet Commandes, « Modifier la commande »). Memes regles que les mails et
-// les renvois : POST, authentifie par x-crm-secret, meme secret.
+// Le webhook n8n qui ajoute une note a customer_note dans WooCommerce
+// (onglet Commandes, panneau « Modifier ») — LA SEULE ecriture Woo du CRM,
+// jamais les lignes ni le total (27/09/2026). Memes regles que les mails
+// et les renvois : POST, authentifie par x-crm-secret, meme secret.
 //
 // POURQUOI PAR n8n ET NON EN DIRECT. L'appli n'a PAS les identifiants
 // WooCommerce et ne doit pas les avoir : .env.example le dit explicitement,
@@ -102,9 +101,9 @@ const URL_WEBHOOK_COMMANDE = process.env.CRM_WEBHOOK_COMMANDE_MODIFIER;
 // identifiant). Voir catalogue-boutique.js : c'est ce qui donne les
 // `variation_id`, sans lesquels WooCommerce ne sait pas ajouter une ligne.
 const URL_BOUTIQUE = process.env.CRM_BOUTIQUE_URL;
-// Plafonds de « Modifier la commande », cote serveur. Le front les applique
-// aussi, mais c'est ICI qu'ils font foi : un front est une suggestion.
-const MAX_GRAMMES_AJOUT = 50;          // cahier des charges du 21/09/2026
+// Plafond de « Modifier » (lignes par saisie), cote serveur. Le front
+// l'applique aussi, mais c'est ICI qu'il fait foi : un front est une
+// suggestion.
 const LIMITE_LIGNES_MODIFICATION = 40; // garde-fou contre une saisie aberrante
 const DELAI_WEBHOOK_COMMANDE_MS = 20000;
 // --- STOCK SAV ------------------------------------------------------
@@ -273,8 +272,8 @@ for (const [nom, url] of [
 
 // L'adresse de la boutique. Elle n'est PAS un secret : la Store API est
 // publique, c'est celle que sert le site a ses visiteurs. Mais sans elle,
-// « Modifier la commande » ne sait pas quels grammages existent ni quel
-// variation_id envoyer, donc l'ecran ne peut rien proposer de juste.
+// le panneau « Modifier » et l'onglet Stock SAV ne savent pas quels
+// grammages existent ni quel variation_id porter sur un mouvement.
 if (!URL_BOUTIQUE || !URL_BOUTIQUE.startsWith('https://')) {
     refuser(
         "CRM_BOUTIQUE_URL est absente, vide, ou ne commence pas par https://.\n" +
@@ -4254,29 +4253,26 @@ app.get('/api/commandes/:id/details', exigerSession, async (req, res) => {
 });
 
 // =====================================================================
-// NOTES DE COMMANDE — lot D, migration 020
+// NOTES DE COMMANDE — lot D (migration 020), redefini le 27/09/2026
 // =====================================================================
 //
-// Une note ecrite depuis le CRM est STOCKEE ICI (notes_commande) ET part
-// vers customer_note WooCommerce par le mecanisme existant — le webhook
-// crm-commande-modifier, appele avec un diff de lignes VIDE et la note
-// seule. La base d'abord, le webhook ensuite, jamais de rollback : une
-// note en base sans son reflet Woo vaut mieux qu'une note perdue, et
-// `woo_ok` dit a l'ecran ce qui s'est passe.
+// REGLE DEFINITIVE (Karol, 27/09/2026) : LE CRM NE MODIFIE JAMAIS LES
+// PRODUITS NI LE TOTAL D'UNE COMMANDE WOOCOMMERCE. La seule ecriture Woo
+// autorisee est l'ajout de texte a customer_note, par le webhook n8n
+// crm-commande-modifier — qui ne recoit PLUS AUCUNE LIGNE (pas meme
+// `line_items: []`) et n'envoie a WooCommerce que customer_note.
 //
-// LE MOUVEMENT DE STOCK N'EST PAS CREE ICI. La note porte le type de
-// mouvement demande (`mouvement`), l'ecran ouvre la saisie Stock SAV
-// preremplie, et c'est Jay qui la valide dans l'onglet Stock — c'est LA
-// que la ligne mouvements_sav est ecrite et journalisee. Deux gestes,
-// deux traces, aucun double comptage entre les deux.
-
-/** Les types de mouvement qu'une note peut demander (D2) : les six de
- *  mouvements-stock.js sauf « Retour revendable », qui n'est pas une
- *  consigne aux preparateurs. */
-const MOUVEMENTS_NOTE = new Set([
-    'annulation_export', 'echantillon', 'cadeau_ajout', 'echange_envoi', 'renvoi_colis_perdu',
-]);
-const LIMITE_TEXTE_NOTE = 2_000;
+// Le 27/09, le panneau « Modifier la commande » a change le total d'une
+// commande en prod (457668 : 61,50 EUR au lieu du montant paye) parce
+// qu'il reecrivait les line_items. C'est fini : le panneau « Modifier »
+// ecrit UNE NOTE (ce que le preparateur doit ajouter ou retirer) et LES
+// MOUVEMENTS STOCK SAV correspondants, directement — et rien dans
+// lignes_commande : la commande affichee reste celle qui a ete payee, et
+// l'export compte toujours la commande d'origine.
+//
+// Une note en base sans son reflet Woo vaut mieux qu'une note perdue :
+// la base d'abord, le webhook ensuite, jamais de rollback, et `woo_ok`
+// dit a l'ecran ce qui s'est passe.
 
 async function lireNotesCommande(commandeId) {
     const { rows } = await pool.query(
@@ -4289,13 +4285,13 @@ async function lireNotesCommande(commandeId) {
 }
 
 /**
- * Le reflet d'une note dans customer_note WooCommerce, par le webhook de
- * modification avec un diff vide. Rend { ok, erreur }. Ne leve jamais.
+ * Le reflet d'une note dans customer_note WooCommerce, par le webhook
+ * crm-commande-modifier. Rend { ok, erreur }. Ne leve jamais.
  *
- * A VERIFIER AU PREMIER ESSAI REEL : le noeud n8n construit
- * `line_items: []` a partir d'un diff vide (infra/n8n-commande-modifier.md,
- * 3.4). WooCommerce ignore un tableau vide — il n'y a rien a retirer ni a
- * ajouter — mais ce cas n'a jamais ete joue en production.
+ * LE CORPS NE PORTE QUE LA NOTE. Ni `retirer`, ni `ajouter`, ni
+ * `line_items` : n8n n'a plus rien a faire des lignes, et le workflow
+ * ignore de toute facon tout ce qui ressemblerait a une ligne
+ * (infra/n8n-commande-modifier.md, correctif du 27/09/2026).
  */
 async function envoyerNoteWoo(commande, texte) {
     try {
@@ -4305,7 +4301,7 @@ async function envoyerNoteWoo(commande, texte) {
             body: JSON.stringify({
                 commande_id: commande.id,
                 numero_affiche: commande.numero_affiche,
-                retirer: [], ajouter: [], note: texte,
+                note: texte,
             }),
             signal: AbortSignal.timeout(DELAI_WEBHOOK_COMMANDE_MS),
         });
@@ -4317,70 +4313,6 @@ async function envoyerNoteWoo(commande, texte) {
         return { ok: false, erreur: String(err.message ?? err).slice(0, 200) };
     }
 }
-
-/**
- * POST /api/commandes/:id/notes — { texte, mouvement }.
- * Rend { ok, note, woo_ok, commande } ; `woo_ok: false` n'est pas une
- * erreur HTTP : la note est en base, l'ecran avertit.
- */
-app.post('/api/commandes/:id/notes', exigerSession, express.json({ limit: '16kb' }), async (req, res) => {
-    const commandeId = idCommandeDe(req);
-    if (!commandeId) return res.status(400).json({ erreur: 'commande invalide' });
-    const texte = typeof req.body?.texte === 'string' ? req.body.texte.trim() : '';
-    if (texte.length === 0) return res.status(400).json({ erreur: 'la note est vide' });
-    if (texte.length > LIMITE_TEXTE_NOTE) return res.status(400).json({ erreur: 'note trop longue' });
-    const mouvementBrut = req.body?.mouvement ?? null;
-    const mouvement = mouvementBrut === null || mouvementBrut === '' ? null : String(mouvementBrut);
-    if (mouvement !== null && !MOUVEMENTS_NOTE.has(mouvement)) {
-        return res.status(400).json({ erreur: 'type de mouvement inconnu' });
-    }
-
-    const client = await pool.connect();
-    let note;
-    let cmd;
-    try {
-        await client.query('BEGIN');
-        cmd = await verrouillerCommande(client, commandeId);
-        if (!cmd) { await client.query('ROLLBACK'); return res.status(404).json({ erreur: 'commande introuvable' }); }
-        const { rows } = await client.query(
-            `INSERT INTO notes_commande (commande_id, commande_numero, texte, auteur, mouvement)
-             VALUES ($1, $2, $3, $4, $5) RETURNING *`,
-            [commandeId, cmd.numero_affiche ?? commandeId, texte, UTILISATEUR_SAV, mouvement]
-        );
-        note = rows[0];
-        await journaliser(client, {
-            commandeId, commandeNumero: cmd.numero_affiche, action: 'note',
-            motif: mouvement,
-            detail: texte.length > 200 ? `${texte.slice(0, 200)}…` : texte,
-        });
-        await client.query('COMMIT');
-    } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        console.error('[commandes] note impossible :', err.message);
-        return res.status(503).json({ erreur: 'La note n’a pas pu être enregistrée. Votre saisie est conservée.' });
-    } finally {
-        client.release();
-    }
-
-    // Le reflet WooCommerce, ensuite, sans rollback.
-    const woo = await envoyerNoteWoo(cmd, texte);
-    if (!woo.ok) console.error('[commandes] note non reflétée dans WooCommerce :', woo.erreur);
-    try {
-        await pool.query(
-            `UPDATE notes_commande SET woo_ok = $2, woo_erreur = $3 WHERE id = $1`,
-            [note.id, woo.ok, woo.erreur]
-        );
-    } catch (err) {
-        console.error('[commandes] etat woo de la note non enregistre :', err.message);
-    }
-    res.json({
-        ok: true,
-        note: { ...note, woo_ok: woo.ok, woo_erreur: woo.erreur,
-                mouvement_libelle: mouvement ? libelleType(mouvement) : null },
-        woo_ok: woo.ok,
-        commande: await lireCommandeEnrichie(commandeId),
-    });
-});
 
 /**
  * GET /api/commandes/a-traiter — ce que la FILE DU JOUR montre en tete
@@ -4472,33 +4404,31 @@ app.get('/api/journal', exigerSession, async (req, res) => {
 });
 
 // =====================================================================
-// MODIFIER LA COMMANDE — onglet Commandes, cahier des charges du 21/09/2026
+// MODIFIER LA COMMANDE — onglet Commandes. Redefini le 27/09/2026.
 // =====================================================================
 //
-// CE QUE LE CATALOGUE IMPOSE, ET QUI N'EST PAS NEGOCIABLE ICI
-//   La boutique ne vend PAS au gramme. Elle vend des references a poids
-//   fixe : « WHITE WIDOW V3 - 20 grammes » est un produit, « ... - 15
-//   grammes » n'existe pour aucune variete. Releve du 21/09/2026 : 127
-//   varietes, paliers 1, 2, 4, 5, 10, 20, 50, 100 et 200 g.
+// CE QUE « MODIFIER » VEUT DIRE DEPUIS LE 27/09/2026
+//   Jay dit ce qu'il faut AJOUTER (ajout, echantillon, echange) ou
+//   ENLEVER (annulation) dans le colis, produit par produit, au
+//   catalogue. Le CRM en fait, en une fois :
+//     a. la note generee, ajoutee a customer_note WooCommerce
+//        (crm-commande-modifier) — c'est le preparateur qui la lit ;
+//     b. les mouvements Stock SAV, ecrits directement (mouvements_sav +
+//        webhook crm-stock-mouvement), exportee ou non : les lignes Woo
+//        ne changent plus, l'export comptera toujours la commande
+//        d'origine, donc chaque ecart doit etre dans le stock ;
+//     c. notes_commande + journal_actions ;
+//     d. RIEN dans lignes_commande.
+//   AUCUNE LIGNE NE PART VERS WOOCOMMERCE, jamais. Voir le bloc « NOTES DE
+//   COMMANDE » plus haut, et DECISIONS-stock.md, D3.
 //
-//   Or Jay doit pouvoir poser 15 g. La reponse ne s'invente pas, elle est
-//   DEJA dans les donnees : les montants non standard sont composes en
-//   empilant des paliers. Commande 451987 = BLUE SHERBET 10 g + 4 g,
-//   commande 450877 = GORILLA GLUE 4 g + 1 g. Le serveur fait donc la
-//   meme chose, automatiquement : 15 g devient 10 + 4 + 1.
-//
-//   Consequence a ne jamais perdre de vue : un prix ne se CALCULE pas.
-//   Les paliers ne sont pas lineaires (LIFTER USA vaut 3,96 EUR/g en 4 g
-//   et 3,08 EUR/g en 10 g), donc aucune regle de trois n'est juste. Le
-//   prix d'un palier se LIT, jamais ne se deduit.
-//
-// QUI DECIDE DU PRIX FINAL
-//   WooCommerce, et lui seul. Une meme reference a ete vendue a plusieurs
-//   prix (441 couples variete/poids sur 569 en portent au moins deux) :
-//   l'historique des commandes ne vaut donc pas tarif. Le serveur envoie
-//   la composition a n8n, n8n l'applique dans WooCommerce, et RENVOIE les
-//   lignes telles que WooCommerce les a enregistrees, prix compris. C'est
-//   cela qui est ecrit en base, jamais notre estimation.
+// IDEMPOTENCE PAR UUID
+//   Le navigateur donne un uuid a chaque saisie et le garde jusqu'au
+//   succes complet. Chaque ligne de mouvement en derive le sien
+//   (uuidDerive) : un nouvel essai retrouve ce qui est deja en base, ne
+//   reecrit rien, et ne refait que ce qui a echoue — la note Woo si
+//   woo_ok est faux, les lignes stock en echec. Rien n'est compte deux
+//   fois, rien n'est silencieux.
 
 /**
  * Le catalogue, lu sur la boutique. Detail dans catalogue-boutique.js.
@@ -4535,293 +4465,263 @@ app.get('/api/produits', exigerSession, async (req, res) => {
     }
 });
 
+
+// Ce que le panneau peut demander. Les codes sont ceux de
+// mouvements-stock.js ; « Renvoi colis perdu » et « Retour revendable »
+// restent dans l'onglet Stock SAV.
+const MOTIFS_AJOUT = new Set(['cadeau_ajout', 'echantillon', 'echange_envoi']);
+const MOTIF_RETRAIT = 'annulation_export';
+const QUANTITE_MAX_LIGNE = 20;
+const LIMITE_COMMENTAIRE_NOTE = 1_000;
+const FORME_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * L'uuid d'une ligne de mouvement, derive de l'uuid de la saisie et du
+ * rang de la ligne (forme v5 : sha1, version 5, variante RFC 4122). Le
+ * meme couple donne toujours le meme uuid : c'est ce qui rend un nouvel
+ * essai inoffensif, ici comme dans la base Stock (D12).
+ */
+function uuidDerive(base, rang) {
+    const h = createHash('sha1').update(`${String(base).toLowerCase()}:${rang}`).digest('hex');
+    const v = h.slice(0, 12) + '5' + h.slice(13, 16)
+        + ((parseInt(h.slice(16, 17), 16) & 0x3) | 0x8).toString(16) + h.slice(17, 20)
+        + h.slice(20, 32);
+    return `${v.slice(0, 8)}-${v.slice(8, 12)}-${v.slice(12, 16)}-${v.slice(16, 20)}-${v.slice(20, 32)}`;
+}
+
+/**
+ * Une ligne de stock depuis le catalogue : { variete, grammage, quantite,
+ * hors_catalogue }. Rend { ok: true, ligne } ou { ok: false, erreur }.
+ * Partagee par le panneau « Modifier » et l'onglet Stock SAV : une seule
+ * facon de refuser une variete inconnue ou un palier qui n'existe pas.
+ *
+ * HORS CATALOGUE, accepte dans UN cas : un produit qu'on ENLEVE d'une
+ * commande (retire de la vente, cadeau simple) — il faut pouvoir
+ * l'annuler. Le grammage vient alors du nom du produit, sans
+ * identifiant boutique, comme pour une ligne de commande (D17).
+ */
+function preparerLigneCatalogue(catalogue, { variete, grammage, quantite = 1, hors_catalogue = false }) {
+    const nom = typeof variete === 'string' ? variete.trim() : '';
+    if (nom.length === 0) return { ok: false, erreur: 'variété manquante' };
+    const entree = catalogue?.get(normaliserNom(nom)) ?? null;
+    if (!entree) {
+        if (hors_catalogue !== true) return { ok: false, erreur: `variété inconnue : ${nom}` };
+        const grammes = grammesLigne(grammage, quantite);
+        if (grammes === null) return { ok: false, erreur: `quantité ou grammage invalide pour ${nom}` };
+        return { ok: true, ligne: { variete: nom, produit: nommerProduit(nom, grammage),
+                                    product_id: null, variation_id: null, grammage, quantite, grammes } };
+    }
+    if (!entree.poids.has(grammage)) {
+        return { ok: false, erreur: `${grammage} g n'existe pas pour ${entree.nom}, cette variété existe `
+            + `en ${[...entree.poids.keys()].sort((a, b) => a - b).join(', ')} g.` };
+    }
+    const grammes = grammesLigne(grammage, quantite);
+    if (grammes === null) return { ok: false, erreur: `quantité invalide pour ${entree.nom}` };
+    return { ok: true, ligne: { variete: entree.nom, produit: nommerProduit(entree.nom, grammage),
+                                product_id: entree.product_id, variation_id: entree.poids.get(grammage),
+                                grammage, quantite, grammes } };
+}
+
 /**
  * POST /api/commandes/:id/modifier
  *
- * Corps attendu :
+ * Corps :
  *   {
- *     varietes: [ { nom: 'WHITE WIDOW V3', grammes: 15 } ],  // etat VOULU
- *     retirer_lignes: [ 8412 ]                               // lignes_commande.id
+ *     uuid: '...',                       // l'identifiant de la saisie, garde par le navigateur
+ *     lignes: [
+ *       { action: 'ajouter', motif: 'cadeau_ajout' | 'echantillon' | 'echange_envoi',
+ *         variete: 'WHITE WIDOW V3', grammage: 10, quantite: 1 },
+ *       { action: 'enlever', variete: 'GORILLA GLUE', grammage: 4, quantite: 1 },
+ *       { action: 'enlever', variete: 'Grinder', grammage: null, quantite: 1 }   // sans poids : note seule
+ *     ],
+ *     commentaire: 'facultatif'
  *   }
  *
- * `varietes` porte l'etat CIBLE, pas un delta : le serveur compare avec
- * la commande et en deduit ce qui bouge. Un delta obligerait les deux
- * cotes a s'accorder sur un point de depart, et un double clic
- * appliquerait deux fois la meme soustraction.
- *
- * ORDRE DES ECRITURES, NON NEGOCIABLE : WooCommerce d'abord, la base
- * ensuite, avec ce que WooCommerce a repondu. Voir la migration 016.
- * Un echec du webhook n'ecrit RIEN et laisse la saisie de Jay a l'ecran.
+ * Rend { ok, deja, note: { id, texte, woo_ok, woo_erreur }, mouvements,
+ *        commande } — 200 MEME si Woo ou le stock a echoue : la base est
+ * ecrite, l'ecran montre ce qui manque, et « Réessayer » (meme uuid) ne
+ * refait que ce qui a echoue.
  */
-app.post('/api/commandes/:id/modifier', exigerSession,
-    express.json({ limit: '16kb' }), async (req, res) => {
-
-    const commandeId = String(req.params.id ?? '').trim();
-    if (commandeId.length === 0) {
-        return res.status(400).json({ erreur: 'commande invalide' });
-    }
-
+app.post('/api/commandes/:id/modifier', exigerSession, express.json({ limit: '32kb' }), async (req, res) => {
+    const commandeId = idCommandeDe(req);
+    if (!commandeId) return res.status(400).json({ erreur: 'commande invalide' });
     const corps = req.body ?? {};
-    const cibles = Array.isArray(corps.varietes) ? corps.varietes : null;
-    const retirer = Array.isArray(corps.retirer_lignes) ? corps.retirer_lignes : [];
-    if (cibles === null) {
-        return res.status(400).json({ erreur: 'varietes manquantes' });
+    const uuid = typeof corps.uuid === 'string' && FORME_UUID.test(corps.uuid) ? corps.uuid.toLowerCase() : null;
+    if (!uuid) return res.status(400).json({ erreur: 'identifiant de saisie manquant' });
+    const brutes = Array.isArray(corps.lignes) ? corps.lignes : [];
+    if (brutes.length > LIMITE_LIGNES_MODIFICATION) return res.status(400).json({ erreur: 'trop de lignes' });
+    const commentaire = typeof corps.commentaire === 'string'
+        ? corps.commentaire.trim().slice(0, LIMITE_COMMENTAIRE_NOTE) : '';
+    if (brutes.length === 0 && commentaire.length === 0) {
+        return res.status(400).json({ erreur: 'rien à enregistrer' });
     }
-    if (cibles.length > LIMITE_LIGNES_MODIFICATION
-        || retirer.length > LIMITE_LIGNES_MODIFICATION) {
-        return res.status(400).json({ erreur: 'trop de lignes' });
-    }
-    for (const id of retirer) {
-        if (!Number.isInteger(id) || id <= 0) {
-            return res.status(400).json({ erreur: 'ligne invalide' });
+
+    // --- La forme, avant tout -------------------------------------------
+    const lignes = [];
+    for (const l of brutes) {
+        const action = l?.action === 'enlever' ? 'enlever' : l?.action === 'ajouter' ? 'ajouter' : null;
+        if (!action) return res.status(400).json({ erreur: 'action inconnue' });
+        const motif = action === 'enlever' ? MOTIF_RETRAIT : String(l?.motif ?? '');
+        if (action === 'ajouter' && !MOTIFS_AJOUT.has(motif)) {
+            return res.status(400).json({ erreur: 'motif inconnu' });
         }
-    }
-    const voulu = new Map();
-    for (const v of cibles) {
-        const nom = typeof v?.nom === 'string' ? v.nom.trim() : '';
-        const grammes = v?.grammes;
-        if (nom.length === 0) {
-            return res.status(400).json({ erreur: 'variété invalide' });
+        const variete = typeof l?.variete === 'string' ? l.variete.trim() : '';
+        if (variete.length === 0) return res.status(400).json({ erreur: 'variété manquante' });
+        const quantite = l?.quantite ?? 1;
+        if (!Number.isInteger(quantite) || quantite < 1 || quantite > QUANTITE_MAX_LIGNE) {
+            return res.status(400).json({ erreur: `quantité invalide pour ${variete}` });
         }
-        if (!Number.isInteger(grammes) || grammes < 0) {
-            return res.status(400).json({ erreur: `quantité invalide pour ${nom}` });
+        const grammage = l?.grammage === null || l?.grammage === undefined ? null : l.grammage;
+        if (grammage !== null && (!Number.isInteger(grammage) || grammage <= 0)) {
+            return res.status(400).json({ erreur: `grammage invalide pour ${variete}` });
         }
-        if (voulu.has(nom)) {
-            return res.status(400).json({ erreur: `${nom} apparaît deux fois` });
+        // Sans poids (grinder, box) : on ne peut que l'ENLEVER, et ca ne
+        // fait pas de mouvement de stock — la note seule.
+        if (grammage === null && action === 'ajouter') {
+            return res.status(400).json({ erreur: `${variete} : un ajout se fait au catalogue, avec un poids` });
         }
-        voulu.set(nom, grammes);
+        lignes.push({ action, motif, variete, grammage, quantite });
     }
 
     try {
-        const { rows: entete } = await pool.query(
-            `SELECT id, numero_affiche FROM commandes WHERE id = $1`,
-            [commandeId]
-        );
-        if (entete.length === 0) {
-            return res.status(404).json({ erreur: 'commande introuvable' });
-        }
-
-        // COMMANDE EXPORTEE : PAS DE BLOCAGE, un avertissement a l'ecran
-        // (decision de Karol du 23/09/2026, DECISIONS-stock.md D3). Le
-        // panneau lit GET /api/commandes/:id/export a l'ouverture et dit a
-        // Jay quelle saisie Stock SAV doit accompagner sa modification :
-        // « Cadeau ou ajout » (-) pour un ajout, « Annulation partielle »
-        // (+) pour un retrait. C'est Jay qui la valide, dans l'onglet Stock.
-
-        const { rows: lignes } = await pool.query(
-            `SELECT id, woo_line_id, produit, quantite, prix_unitaire_cts
-               FROM lignes_commande WHERE commande_id = $1 ORDER BY id`,
-            [commandeId]
-        );
-
-        const catalogue = await lireCatalogue();
-
-        // Le tri est dans composition-commande.js, partage avec l'appli :
-        // les deux cotes doivent ranger un cadeau du meme cote.
-        const { groupes, horsPoids } = classerLignes(lignes, catalogue);
-        const actuel = new Map(groupes.map((g) => [g.nom, g.commande]));
-
-        const idsConnus = new Set(lignes.map((l) => l.id));
-        for (const id of retirer) {
-            if (!idsConnus.has(id)) {
-                return res.status(400).json({ erreur: 'ligne absente de cette commande' });
-            }
-        }
-
-        // --- Validation metier, AVANT toute ecriture ---------------------
-        //
-        // ON ENVOIE UN DIFF, PAS L'ETAT COMPLET. C'est la forme que
-        // WooCommerce attend : une ligne retiree est son `id` avec une
-        // quantite a zero, une ligne ajoutee est un couple
-        // product_id / variation_id SANS `id`. Renvoyer toute la commande
-        // obligerait n8n a reconcilier, donc a deviner, sur des lignes
-        // qu'on ne touche pas.
-        const lignesParVariete = new Map();
+        // --- Les lignes de stock, depuis le catalogue -------------------
+        const catalogue = lignes.some((l) => l.grammage !== null) ? await lireCatalogue() : null;
+        const aEcrire = [];
+        const pourNote = [];
         for (const l of lignes) {
-            const d = decouperProduit(l.produit);
-            if (!d) continue;
-            const cle = normaliserNom(d.variete);
-            if (!lignesParVariete.has(cle)) lignesParVariete.set(cle, []);
-            lignesParVariete.get(cle).push(l);
-        }
-
-        const aAjouter = [];       // { produit, product_id, variation_id, quantite }
-        const aRetirerWoo = [];    // woo_line_id
-        const retraits = [];
-        const ajouts = [];
-
-        for (const [variete, grammes] of voulu) {
-            const cle = normaliserNom(variete);
-            const entree = catalogue.get(cle);
-            if (!entree) {
-                return res.status(400).json({ erreur: `variété inconnue : ${variete}` });
-            }
-            const avant = actuel.get(variete) ?? 0;
-            if (grammes === avant) continue;   // rien a faire sur celle-ci
-
-            // Le plafond de 50 g porte sur ce qui est AJOUTE, pas sur le
-            // total : une commande de 100 g existante reste modifiable.
-            if (grammes > avant && grammes - avant > MAX_GRAMMES_AJOUT) {
-                return res.status(400).json({
-                    erreur: `Maximum ${MAX_GRAMMES_AJOUT} g par variété.`,
-                });
-            }
-
-            const dispo = [...entree.poids.keys()].sort((a, b) => a - b);
-            const compo = composerGrammage(dispo, grammes);
-            if (compo === null) {
-                return res.status(400).json({
-                    erreur: `${grammes} g impossible pour ${entree.nom}, `
-                        + `cette variété existe en ${dispo.join(', ')} g.`,
-                });
-            }
-
-            // La variete est RECOMPOSEE entierement : ses anciennes lignes
-            // partent, la nouvelle composition arrive. Passer de 10 + 4 a
-            // 15 g n'est pas un ajustement de ligne, c'est un autre
-            // decoupage, et tenter de le faire par retouches produirait
-            // des lignes orphelines.
-            for (const l of lignesParVariete.get(cle) ?? []) {
-                if (l.woo_line_id) aRetirerWoo.push(l.woo_line_id);
-            }
-            for (const p of compo.paliers) {
-                aAjouter.push({
-                    produit: nommerProduit(entree.nom, p),
-                    product_id: entree.product_id,
-                    variation_id: entree.poids.get(p),
-                    quantite: 1,
-                });
-            }
-
-            if (grammes < avant) retraits.push(`enlever ${avant - grammes} g ${entree.nom}`);
-            else ajouts.push(`ajouter ${grammes - avant} g ${entree.nom}`);
-        }
-
-        // Une variete absente de `varietes` est LAISSEE INTACTE. Ne rien
-        // dire n'est pas demander un retrait : c'est la difference entre un
-        // etat cible partiel et un effacement.
-
-        const aRetirer = new Set(retirer);
-        for (const l of horsPoids) {
-            if (!aRetirer.has(l.id)) continue;
-            if (l.woo_line_id) aRetirerWoo.push(l.woo_line_id);
-            retraits.push(`retirer ${l.produit}`);
-        }
-
-        const note = redigerNote(retraits, ajouts);
-        if (note === null) {
-            return res.status(400).json({ erreur: 'aucun changement demandé' });
-        }
-        // Une commande vide n'existe pas chez WooCommerce non plus.
-        if (aRetirerWoo.length >= lignes.length && aAjouter.length === 0) {
-            return res.status(400).json({ erreur: 'une commande ne peut pas être vidée' });
-        }
-
-        // --- WooCommerce d'abord ----------------------------------------
-        let reponse;
-        try {
-            const r = await fetch(URL_WEBHOOK_COMMANDE, {
-                method: 'POST',
-                headers: {
-                    'content-type': 'application/json',
-                    'x-crm-secret': SECRET_WEBHOOK_MAIL,
-                },
-                body: JSON.stringify({
-                    commande_id: commandeId,
-                    numero_affiche: entete[0].numero_affiche,
-                    // Le diff, dans la forme que WooCommerce attend.
-                    // `retirer` : des woo_line_id, a passer en quantite 0.
-                    // `ajouter` : product_id + variation_id, sans `id`.
-                    // n8n ne cherche AUCUN produit par son nom : trois
-                    // produits s'appellent presque « WHITE WIDOW V3 », et
-                    // une recherche finirait par prendre le mauvais.
-                    retirer: aRetirerWoo,
-                    ajouter: aAjouter,
-                    note,
-                }),
-                signal: AbortSignal.timeout(DELAI_WEBHOOK_COMMANDE_MS),
+            if (l.grammage === null) { pourNote.push(l); continue; }
+            const p = preparerLigneCatalogue(catalogue, {
+                variete: l.variete, grammage: l.grammage, quantite: l.quantite,
+                hors_catalogue: l.action === 'enlever',
             });
-            if (!r.ok) throw new Error(`statut ${r.status}`);
-            reponse = await r.json();
-        } catch (err) {
-            // Le detail technique reste dans le journal, et surtout le
-            // secret n'apparait nulle part. Le front garde la saisie.
-            console.error('[commandes] webhook WooCommerce injoignable :', err.message);
-            return res.status(502).json({
-                erreur: 'La commande n’a pas pu être modifiée dans WooCommerce. '
-                    + 'Votre saisie est conservée.',
-            });
+            if (!p.ok) return res.status(400).json({ erreur: p.erreur });
+            aEcrire.push({ type: l.motif, uuid: uuidDerive(uuid, aEcrire.length), ...p.ligne });
+            pourNote.push({ ...l, variete: p.ligne.variete });
+        }
+        const note = redigerNoteModification(pourNote, commentaire);
+
+        // --- Deja enregistre ? (nouvel essai apres un echec) ------------
+        let ecrites = [];
+        let deja = false;
+        if (aEcrire.length > 0) {
+            const { rows } = await pool.query(
+                `${SQL_MOUVEMENTS_SAV} WHERE m.uuid = ANY($1::uuid[]) ORDER BY m.id`,
+                [aEcrire.map((l) => l.uuid)]
+            );
+            if (rows.length > 0) { deja = true; ecrites = rows; }
         }
 
-        // n8n doit rendre les lignes TELLES QUE WooCommerce les a
-        // enregistrees. Sans elles on ecrirait notre estimation, donc une
-        // base qui ment sur les prix. Mieux vaut refuser.
-        const lignesWoo = Array.isArray(reponse?.lignes) ? reponse.lignes : null;
-        if (!reponse?.ok || lignesWoo === null || lignesWoo.length === 0) {
-            console.error('[commandes] reponse webhook inexploitable');
-            return res.status(502).json({
-                erreur: 'WooCommerce n’a pas confirmé la modification. '
-                    + 'Votre saisie est conservée.',
-            });
-        }
-
-        // --- La base ensuite, dans une transaction ----------------------
         const client = await pool.connect();
+        let cmd;
+        let noteRow = null;
         try {
             await client.query('BEGIN');
-            // FOR UPDATE : deux validations simultanees du meme panneau se
-            // serialisent ici au lieu de s'ecraser. Meme garde que la
-            // qualification d'appel.
-            await client.query(`SELECT id FROM commandes WHERE id = $1 FOR UPDATE`,
-                [commandeId]);
+            cmd = await verrouillerCommande(client, commandeId);
+            if (!cmd) { await client.query('ROLLBACK'); return res.status(404).json({ erreur: 'commande introuvable' }); }
 
-            // DELETE borne a CETTE commande, puis reecriture. Voir la
-            // justification ligne a ligne dans la migration 016.
-            await client.query(`DELETE FROM lignes_commande WHERE commande_id = $1`,
-                [commandeId]);
-
-            let total = 0;
-            for (const l of lignesWoo) {
-                const produit = typeof l?.produit === 'string' ? l.produit.trim() : '';
-                const quantite = Number.isInteger(l?.quantite) ? l.quantite : 1;
-                const prix = Number.isInteger(l?.prix_unitaire_cts) ? l.prix_unitaire_cts : null;
-                if (produit.length === 0 || prix === null) {
-                    throw new Error('ligne WooCommerce incomplete');
-                }
-                await client.query(
-                    `INSERT INTO lignes_commande
-                            (commande_id, woo_line_id, produit, quantite, prix_unitaire_cts)
-                     VALUES ($1, $2, $3, $4, $5)`,
-                    [commandeId,
-                     typeof l.woo_line_id === 'string' ? l.woo_line_id : null,
-                     produit, quantite, prix]
-                );
-                total += prix * quantite;
+            // La note existante, sur un nouvel essai (meme texte, meme
+            // commande). Une note seule, sans mouvement, se retrouve de la
+            // meme facon dans les 24 heures : pas de doublon non plus.
+            const { rows: existantes } = await client.query(
+                `SELECT * FROM notes_commande
+                  WHERE commande_id = $1 AND texte = $2
+                    AND ($3::boolean OR cree_le > now() - interval '24 hours')
+                  ORDER BY id DESC LIMIT 1`,
+                [commandeId, note, deja]
+            );
+            if (existantes.length > 0 && (deja || aEcrire.length === 0)) {
+                deja = true;
+                noteRow = existantes[0];
             }
 
-            // Le total rendu par WooCommerce fait foi s'il est la : il
-            // porte le port et les remises, que nos lignes ignorent.
-            const totalCts = Number.isInteger(reponse.total_cts) ? reponse.total_cts : total;
-            await client.query(
-                `UPDATE commandes SET total_cts = $2, maj_le = now() WHERE id = $1`,
-                [commandeId, totalCts]
-            );
+            if (!deja) {
+                const { rows } = await client.query(
+                    `INSERT INTO notes_commande (commande_id, commande_numero, texte, auteur, mouvement)
+                     VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+                    [commandeId, cmd.numero_affiche ?? commandeId, note, UTILISATEUR_SAV,
+                     aEcrire[0]?.type ?? null]
+                );
+                noteRow = rows[0];
+                await journaliser(client, {
+                    commandeId, commandeNumero: cmd.numero_affiche, action: 'note',
+                    motif: aEcrire[0]?.type ?? null,
+                    detail: note.length > 200 ? `${note.slice(0, 200)}…` : note,
+                });
+                const reference = cmd.numero_affiche ?? cmd.id;
+                for (const l of aEcrire) {
+                    const { rows: [{ nextval }] } = await client.query(
+                        `SELECT nextval('mouvements_sav_id_seq') AS nextval`
+                    );
+                    const { rows: inseres } = await client.query(
+                        `INSERT INTO mouvements_sav
+                                (id, uuid, type, variete, produit, product_id, variation_id,
+                                 grammage, quantite, grammes, reference, commande_id,
+                                 saisi_par, commentaire)
+                         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                         ON CONFLICT (uuid) DO NOTHING
+                         RETURNING *`,
+                        [Number(nextval), l.uuid, l.type, l.variete, l.produit, l.product_id,
+                         l.variation_id, l.grammage, l.quantite, l.grammes, reference, cmd.id,
+                         UTILISATEUR_SAV, commentaire || null]
+                    );
+                    if (inseres[0]) ecrites.push(inseres[0]);
+                }
+                // Le journal : une ligne par type de mouvement, comme l'onglet
+                // Stock SAV.
+                const parType = new Map();
+                for (const l of ecrites) {
+                    const t = parType.get(l.type) ?? { n: 0, grammes: 0 };
+                    t.n += 1; t.grammes += l.grammes ?? 0;
+                    parType.set(l.type, t);
+                }
+                for (const [code, t] of parType) {
+                    const sens = typeMouvement(code)?.sens ?? -1;
+                    await journaliser(client, {
+                        commandeId, commandeNumero: cmd.numero_affiche,
+                        action: 'mouvement_stock', motif: code,
+                        detail: `${libelleType(code)} : ${t.n} ligne${t.n > 1 ? 's' : ''}, `
+                            + `${sens === 1 ? '+' : '−'}${t.grammes} g`
+                            + (commentaire ? ` — ${commentaire}` : ''),
+                    });
+                }
+            }
             await client.query('COMMIT');
-            res.json({ ok: true, note, total_cts: totalCts });
         } catch (err) {
             await client.query('ROLLBACK').catch(() => {});
-            // WooCommerce a ete modifie, la base non : c'est un ecart REEL,
-            // et il doit se voir. La prochaine resynchronisation n8n le
-            // corrigera, mais Jay doit le savoir maintenant.
-            console.error('[commandes] ecriture en base impossible APRES WooCommerce :',
-                err.message);
-            res.status(500).json({
-                erreur: 'La commande a été modifiée dans WooCommerce mais pas dans le CRM. '
-                    + 'Rechargez la liste dans quelques minutes.',
-            });
+            console.error('[commandes] modification impossible :', err.message);
+            return res.status(503).json({ erreur: 'La saisie n’a pas pu être enregistrée. Votre saisie est conservée.' });
         } finally {
             client.release();
         }
+
+        // --- WooCommerce : la note, et rien d'autre ----------------------
+        let wooOk = noteRow?.woo_ok === true;
+        let wooErreur = noteRow?.woo_erreur ?? null;
+        if (noteRow && !wooOk) {
+            const woo = await envoyerNoteWoo(cmd, note);
+            wooOk = woo.ok; wooErreur = woo.erreur;
+            if (!woo.ok) console.error('[commandes] note non reflétée dans WooCommerce :', woo.erreur);
+            try {
+                await pool.query(`UPDATE notes_commande SET woo_ok = $2, woo_erreur = $3 WHERE id = $1`,
+                    [noteRow.id, woo.ok, woo.erreur]);
+            } catch (err) {
+                console.error('[commandes] etat woo de la note non enregistre :', err.message);
+            }
+        }
+
+        // --- Le stock : ligne par ligne, celles qui ne sont pas parties --
+        const resultats = [];
+        for (const l of ecrites) {
+            resultats.push(l.envoi_statut === 'envoye' ? l : await envoyerEtNoter(l));
+        }
+
+        res.json({
+            ok: true,
+            deja,
+            note: noteRow ? { id: noteRow.id, texte: noteRow.texte, woo_ok: wooOk, woo_erreur: wooErreur } : null,
+            mouvements: resultats.map((m) => presenterMouvement(m)),
+            commande: await lireCommandeEnrichie(commandeId),
+        });
     } catch (err) {
         console.error('[commandes] modification impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
@@ -5123,16 +5023,6 @@ app.get('/api/stock/commande', exigerSession, async (req, res) => {
 });
 
 /**
- * GET /api/commandes/:id/export — l'etat d'export seul, pour le panneau
- * « Modifier la commande » (garde d'affichage, DECISIONS-stock.md D3).
- */
-app.get('/api/commandes/:id/export', exigerSession, async (req, res) => {
-    const commandeId = String(req.params.id ?? '').trim();
-    if (commandeId.length === 0) return res.status(400).json({ erreur: 'commande invalide' });
-    res.json(await lireExportCommande(commandeId));
-});
-
-/**
  * GET /api/commandes/client?numero=457308 — le client d'une commande, par
  * son numero (id WooCommerce ou numero_affiche, avec ou sans espaces).
  *
@@ -5327,47 +5217,14 @@ app.post('/api/stock/mouvements', exigerSession, express.json({ limit: '32kb' })
                 });
             } else {
                 if (catalogue === null) catalogue = await lireCatalogue();
-                const nom = typeof l?.variete === 'string' ? l.variete.trim() : '';
-                const grammage = l?.grammage;
-                const quantite = l?.quantite ?? 1;
-                if (nom.length === 0) return res.status(400).json({ erreur: 'variété manquante' });
-                const entree = catalogue.get(normaliserNom(nom));
-                if (!entree) {
-                    // HORS CATALOGUE, accepte dans UN cas : la ligne vient du
-                    // panneau « Modifier la commande » (produit retire d'une
-                    // commande exportee, grammage lu dans le nom du produit,
-                    // comme pour une ligne de commande). Un produit retire de
-                    // la vente ou un cadeau simple n'est pas au catalogue, et
-                    // il faut pourtant pouvoir l'annuler. Sans identifiants
-                    // boutique, comme identifiantsBoutique() quand il seche.
-                    if (l?.hors_catalogue !== true) {
-                        return res.status(400).json({ erreur: `variété inconnue : ${nom}` });
-                    }
-                    const grammes = grammesLigne(grammage, quantite);
-                    if (grammes === null) {
-                        return res.status(400).json({ erreur: `quantité ou grammage invalide pour ${nom}` });
-                    }
-                    aEcrire.push({
-                        variete: nom, produit: nommerProduit(nom, grammage),
-                        product_id: null, variation_id: null, grammage, quantite, grammes,
-                    });
-                    continue;
-                }
-                if (!entree.poids.has(grammage)) {
-                    return res.status(400).json({
-                        erreur: `${grammage} g n'existe pas pour ${entree.nom}, cette variété existe `
-                            + `en ${[...entree.poids.keys()].sort((a, b) => a - b).join(', ')} g.`,
-                    });
-                }
-                const grammes = grammesLigne(grammage, quantite);
-                if (grammes === null) {
-                    return res.status(400).json({ erreur: `quantité invalide pour ${entree.nom}` });
-                }
-                aEcrire.push({
-                    variete: entree.nom, produit: nommerProduit(entree.nom, grammage),
-                    product_id: entree.product_id, variation_id: entree.poids.get(grammage),
-                    grammage, quantite, grammes,
+                // Meme controle que le panneau « Modifier » (preparerLigneCatalogue) ;
+                // hors catalogue seulement avec le drapeau (D17).
+                const p = preparerLigneCatalogue(catalogue, {
+                    variete: l?.variete, grammage: l?.grammage, quantite: l?.quantite ?? 1,
+                    hors_catalogue: l?.hors_catalogue === true,
                 });
+                if (!p.ok) return res.status(400).json({ erreur: p.erreur });
+                aEcrire.push(p.ligne);
             }
         }
 

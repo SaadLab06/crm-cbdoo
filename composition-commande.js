@@ -143,22 +143,42 @@ export function classerLignes(lignes, varietesConnues) {
 }
 
 /**
- * Le texte ajoute a la « customer note » WordPress.
+ * Le texte ajoute a la « customer note » WordPress, depuis le panneau
+ * « Modifier » (27/09/2026 — le CRM ne touche plus aux lignes Woo, la
+ * note EST la modification, avec les mouvements Stock SAV derriere).
  *
- * Format impose par le cahier des charges du 21/09/2026 :
- *   « Enlever 20 g Super Royal Haze. Ajouter 10 g White Widow V3 ;
- *     ajouter 5 g Weneed - Tarmac »
- * Les retraits d'abord, les ajouts ensuite, « ; » a l'interieur d'un
- * groupe, « . » entre les deux groupes.
+ * `lignes` : [{ action: 'ajouter' | 'enlever', motif, variete, grammage,
+ *              quantite }] — grammage null pour un produit sans poids.
+ * `commentaire` : le texte libre de Jay, ou vide.
  *
- * ECRIT EN GRAMMES, PAS EN PALIERS. Jay a demande 15 g, le client lit
- * 15 g. Que la commande porte trois lignes derriere est un detail
- * d'execution qui n'a rien a faire dans une note client.
+ *   « Ajouter 10 g WHITE WIDOW V3 ; échantillon 1 g AMNESIA ;
+ *     échange 4 g LIFTER ; retirer 4 g GORILLA GLUE — pour l'anniversaire. »
+ *
+ * Une quantite de plus d'un se lit « 2 × 10 g ». Les ajouts d'abord,
+ * dans l'ordre saisi, les retraits ensuite. Rend null s'il n'y a ni
+ * ligne ni commentaire : rien a ecrire.
  */
-export function redigerNote(retraits, ajouts) {
+export const VERBES_NOTE = {
+    cadeau_ajout: 'ajouter',
+    echantillon: 'échantillon',
+    echange_envoi: 'échange',
+    annulation_export: 'retirer',
+};
+
+export function redigerNoteModification(lignes, commentaire = '') {
     const bouts = [];
-    if (retraits.length) bouts.push(retraits.join(' ; '));
-    if (ajouts.length) bouts.push(ajouts.join(' ; '));
-    if (!bouts.length) return null;
-    return bouts.map((b) => b.charAt(0).toUpperCase() + b.slice(1)).join('. ') + '.';
+    const ordre = (l) => (l.action === 'enlever' ? 1 : 0);
+    for (const l of [...(lignes ?? [])].sort((a, b) => ordre(a) - ordre(b))) {
+        const verbe = l.action === 'enlever' ? VERBES_NOTE.annulation_export
+            : (VERBES_NOTE[l.motif] ?? 'ajouter');
+        const q = Number(l.quantite) > 1 ? `${l.quantite} × ` : '';
+        const poids = Number.isInteger(l.grammage) && l.grammage > 0 ? `${l.grammage} g ` : '';
+        bouts.push(`${verbe} ${q}${poids}${String(l.variete ?? '').trim()}`.replace(/\s+/g, ' ').trim());
+    }
+    const libre = String(commentaire ?? '').trim();
+    if (bouts.length === 0 && libre.length === 0) return null;
+    let texte = bouts.join(' ; ');
+    if (texte.length > 0) texte = texte.charAt(0).toUpperCase() + texte.slice(1);
+    if (libre.length > 0) texte = texte.length > 0 ? `${texte} — ${libre}` : libre;
+    return /[.!?]$/.test(texte) ? texte : `${texte}.`;
 }

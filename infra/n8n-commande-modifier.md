@@ -1,11 +1,31 @@
 # n8n — Modifier la commande dans WooCommerce
 
-Workflow appele par le CRM quand Jay valide le panneau « Modifier la
-commande » (onglet Commandes, cahier des charges du 21/09/2026).
+> ### CORRECTIF DU 27/09/2026 — LIRE D'ABORD
+>
+> **Regle definitive (Karol) : le CRM ne modifie JAMAIS les produits ni
+> le total d'une commande WooCommerce. La seule ecriture Woo autorisee
+> est l'ajout de texte a `customer_note`.**
+>
+> Test sur 457668 : le panneau « Modifier la commande » reecrivait les
+> `line_items`, et le TOTAL de la commande a change (61,50 EUR au lieu
+> du montant paye). Depuis le 27/09, le CRM n'envoie plus aucune ligne
+> (ni `retirer`, ni `ajouter`, pas meme `line_items: []`) : le corps ne
+> porte que `commande_id`, `numero_affiche` et `note`. Et ce workflow,
+> de son cote, **ignore tout ce qui ressemblerait a une ligne** et ne
+> met dans le PUT que `customer_note`. Les deux protections se
+> doublent : l'une ne suffit pas sans l'autre.
+>
+> Les trois noeuds a modifier, texte exact, sont dans la section
+> « Correctif du 27/09/2026 » en fin de document. Tout ce qui, dans les
+> sections 2 a 5 ci-dessous, parle de diff de lignes, de `line_items`,
+> de `lignes` rendues ou de `total_cts` decrit l'ANCIEN contrat, garde
+> pour memoire.
 
-Il fait UNE chose : appliquer un diff de lignes dans WooCommerce, ajouter
-le texte a la note client, et rendre au CRM les lignes telles que
-WooCommerce les a enregistrees.
+Workflow appele par le CRM quand Jay enregistre le panneau « Modifier »
+(onglet Commandes).
+
+Il fait UNE chose : ajouter un texte a la note client (`customer_note`)
+de la commande WooCommerce, et repondre `ok`.
 
 ---
 
@@ -356,3 +376,72 @@ Etat de depart releve le 21/09/2026 :
   permet.
 - **Il ne cree ni ne supprime de commande.** Modifier n'est jamais
   supprimer.
+
+
+---
+
+## Correctif du 27/09/2026 — customer_note seule, texte exact des noeuds
+
+Trois noeuds changent. **Webhook**, **Lire la commande** et **Repondre au
+CRM** ne bougent pas. Ordre conseille : modifier n8n D'ABORD (il devient
+tolerant a l'ancien corps comme au nouveau), deployer le CRM ensuite.
+Retour arriere : reimporter `infra/n8n-commande-modifier.workflow.json`
+tel qu'il etait avant ce commit (historique git), ou recoller les anciens
+textes des sections 3.4 a 3.6.
+
+### Contrat, depuis le 27/09
+
+Le CRM envoie `{ commande_id, numero_affiche, note }`. n8n repond
+`{ ok: true, customer_note }` (la note complete apres ajout) ou
+`{ ok: false, erreur }`. Le CRM ne lit que `ok`.
+
+### 3.4 — Code « Construire la modification » : REMPLACER TOUT le code par
+
+```javascript
+const corps = $('Webhook').first().json.body;
+const commande = $input.first().json;
+
+// REGLE DEFINITIVE DU 27/09/2026 : ce workflow n'ecrit QUE customer_note.
+// Tout ce qui ressemble a une ligne dans le corps recu (retirer, ajouter,
+// line_items, varietes...) est IGNORE, quel que soit l'emetteur. Le CRM
+// n'en envoie plus ; s'il en envoyait encore, WooCommerce ne les verrait
+// pas. Le total d'une commande ne bouge jamais par ici.
+const note = typeof corps.note === 'string' ? corps.note.trim() : '';
+if (!note) throw new Error('note vide : rien a ecrire dans customer_note');
+
+// LA NOTE S'AJOUTE A LA SUITE, elle n'ecrase pas.
+const ancienne = (commande.customer_note ?? '').trim();
+const customer_note = ancienne ? `${ancienne}\n${note}` : note;
+
+return [{ json: { commande_id: corps.commande_id, customer_note } }];
+```
+
+### 3.5 — HTTP Request « Appliquer » : le corps JSON (champ *JSON Body*) devient
+
+```
+{{ JSON.stringify({ customer_note: $json.customer_note }) }}
+```
+
+Rien d'autre ne change sur ce noeud : methode PUT, meme URL, meme
+credential Basic Auth.
+
+### 3.6 — Code « Mettre en forme la reponse » : REMPLACER TOUT le code par
+
+```javascript
+const o = $input.first().json;
+// Le CRM ne lit que `ok`. customer_note est rendue pour le banc d'essai :
+// on doit y lire la note precedente PUIS la nouvelle, sur deux lignes.
+return [{ json: { ok: true, customer_note: o.customer_note ?? null } }];
+```
+
+### Verifier, sur une commande de TEST
+
+1. Depuis le CRM, panneau « Modifier » : enlever un produit, ajouter un
+   echantillon, un commentaire, Enregistrer.
+2. Dans WooCommerce : la commande a la meme liste de produits et LE MEME
+   TOTAL qu'avant ; `customer_note` a une ligne de plus, celle du CRM.
+3. Dans n8n, l'execution : le noeud « Appliquer » a envoye un corps qui ne
+   contient que `customer_note`.
+4. Dans le CRM : la note dans le panneau, sans badge « pas dans
+   WooCommerce » ; l'onglet Stock SAV › Mouvements montre les lignes de la
+   saisie, envoyees.
