@@ -100,6 +100,7 @@ est `confirme_tardif`, `primo` reste `false`.
 | `anterieure_woo_telephone` | false | `GET /orders?search=<numéro>` en deux formes (`612345678`, `06 12 34 56 78`), résultats filtrés sur `billing.phone` **normalisé** = le nôtre |
 | `confirme` | true | rien trouvé nulle part |
 | `confirme_tardif` | false (inchangé) | rien trouvé, mais commande de plus de 14 jours et `primo` était faux |
+| `non_primo_lot1` | false (inchangé) | `primo` était faux et la commande a plus de 14 jours : le verdict ne pourrait rien changer, **Woo n'est pas interrogé** (allègement du 27/09) |
 | *(aucun)* | inchangé | une réponse Woo en erreur et rien de décisif ailleurs : la commande reste non vérifiée et repasse au prochain passage |
 
 Le téléphone chez Woo est du meilleur effort : Woo n'a pas de filtre
@@ -118,9 +119,64 @@ Quatre constantes en tête du nœud **« Parametres »** :
 | Constante | Valeurs | Effet |
 |---|---|---|
 | `MODE` | `'blanc'` (défaut) / `'ecriture'` | À blanc : tout est calculé et compté, **rien n'est écrit**. |
-| `PORTEE` | `'recentes'` / `'taches_ouvertes'` | Récentes : commandes **non vérifiées** de moins de 30 jours. Tâches ouvertes : les commandes qui portent une tâche de bienvenue `a_faire` (le nettoyage), qu'elles aient déjà été vérifiées ou non. |
+| `PORTEE` | `'recentes'` / `'taches_ouvertes'` | Récentes : commandes **non vérifiées** de moins de 30 jours, **les plus récentes d'abord, 100 par passage** (`PLAFOND_RECENTES`). Tâches ouvertes : les commandes qui portent une tâche de bienvenue `a_faire` (le nettoyage), sans plafond. |
 | `IDS` | `''` ou `'453474 453341'` | Seulement ces commandes. |
-| `LIMITE` | `0` ou n | Les n plus anciennes. |
+| `LIMITE` | `0` ou n | 0 = le plafond (récentes) ou tout (autres portées) ; n = les n premières. |
+
+> ### Allègement du 27/09/2026
+>
+> Premier passage `recentes` à blanc en prod : ~1 000 commandes, 4 734
+> requêtes Woo à 1/s — trop long, et des recherches en continu sur la
+> boutique. Deux choses ont changé, la logique de verdict non :
+>
+> 1. **Woo n'est interrogé que si le verdict peut changer quelque chose** :
+>    `primo = true` (un appel de bienvenue à tort est possible), ou
+>    `primo = false` depuis moins de 14 jours (il peut encore repasser à
+>    true — règle `confirme_tardif`). Les autres reçoivent
+>    `non_primo_lot1` sans appel et ne sont plus reprises. Colonne
+>    `woo_requis` de la sélection.
+> 2. **Plafond de 100 commandes par passage**, les plus récentes d'abord :
+>    au pire 4 appels × 100 à 1/s = 7 minutes, sous les 15 minutes du
+>    déclencheur. Le stock se résorbe passage après passage.
+>
+> Pour compter ce qui reste et estimer les appels, avant / après, dans
+> DBeaver :
+>
+> ```sql
+> WITH statuts (s) AS (VALUES ('processing'), ('completed'), ('lpc_transit'), ('lpc_delivered'),
+>                             ('lpc_anomaly'), ('wait-transfert'), ('refunded')),
+>      tel_internes AS (SELECT valeur FROM exclusions_bienvenue WHERE type = 'telephone'),
+>      dom_internes AS (SELECT lower(valeur) AS valeur FROM exclusions_bienvenue WHERE type = 'domaine_email'),
+>      a AS (
+>        SELECT o.id, o.primo,
+>               ((c.telephone IS NOT NULL AND c.telephone IN (SELECT valeur FROM tel_internes))
+>                OR lower(split_part(coalesce(c.email, ''), '@', 2)) IN (SELECT valeur FROM dom_internes)) AS interne,
+>               EXISTS (SELECT 1 FROM commandes p
+>                        WHERE p.id <> o.id AND p.date_commande < o.date_commande
+>                          AND p.statut IN (SELECT s FROM statuts)
+>                          AND (p.client_id = o.client_id
+>                               OR (c.telephone IS NOT NULL AND c.telephone NOT IN (SELECT valeur FROM tel_internes)
+>                                   AND p.client_id IN (SELECT id FROM clients WHERE telephone = c.telephone))
+>                               OR (c.woo_customer_id > 0
+>                                   AND p.client_id IN (SELECT id FROM clients WHERE woo_customer_id = c.woo_customer_id)))) AS anterieure_crm,
+>               (o.primo OR o.date_commande > now() - interval '14 days') AS woo_requis,
+>               (CASE WHEN c.woo_customer_id > 0 THEN 1 ELSE 0 END
+>                + CASE WHEN coalesce(c.email, '') <> '' THEN 1 ELSE 0 END
+>                + CASE WHEN c.telephone IS NOT NULL THEN 2 ELSE 0 END) AS appels
+>          FROM commandes o JOIN clients c ON c.id = o.client_id
+>         WHERE o.primo_verifie_le IS NULL AND o.date_commande > now() - interval '30 days')
+> SELECT count(*)                                                              AS a_verifier,
+>        count(*) FILTER (WHERE NOT interne AND NOT anterieure_crm)             AS avec_woo_avant,
+>        sum(appels) FILTER (WHERE NOT interne AND NOT anterieure_crm)          AS appels_woo_avant,
+>        count(*) FILTER (WHERE NOT interne AND NOT anterieure_crm AND woo_requis)      AS avec_woo_apres,
+>        sum(appels) FILTER (WHERE NOT interne AND NOT anterieure_crm AND woo_requis)   AS appels_woo_apres,
+>        count(*) FILTER (WHERE NOT interne AND NOT anterieure_crm AND NOT woo_requis)  AS non_primo_lot1,
+>        ceil(count(*)::numeric / 100)                                          AS passages_de_100
+>   FROM a;
+> ```
+>
+> `appels` compte 2 pour le téléphone (deux formes) : une estimation
+> haute, la seconde forme est parfois identique à la première.
 
 Le déclencheur planifié (toutes les 15 min, à :07 :22 :37 :52 — décalé
 du rattrapage des statuts) force `ecriture` / `recentes`. **Désactivé à
@@ -194,11 +250,10 @@ paramètre ne doit tourner qu'une fois, pas une fois par item reçu.
    SELECT id, nom, email, telephone, woo_customer_id FROM clients
     WHERE telephone = (SELECT telephone FROM clients WHERE id = <client_id>);
    ```
-4. **À blanc, `PORTEE = 'recentes'`** — les ~1000 commandes des 30
-   derniers jours (≈ 30 à 40 appels Woo par minute, un quart d'heure).
-   Lire « primo qui changent » et le compteur `confirme_tardif` : ce sont
-   des corrections silencieuses (aucune tâche créée), mais autant les
-   connaître.
+4. **À blanc, `PORTEE = 'recentes'`** — les 100 commandes les plus
+   récentes non vérifiées (au plus 7 minutes). Lire « primo qui
+   changent », `confirme_tardif` et `non_primo_lot1` : des corrections
+   silencieuses (aucune tâche créée), mais autant les connaître.
 5. **Écriture sur une commande de test** (`IDS`, la commande de test du
    rattrapage fait l'affaire) — vérif : `primo_verifie_le` posé,
    `primo_motif`, `sms_sortants` inchangé.
@@ -206,7 +261,9 @@ paramètre ne doit tourner qu'une fois, pas une fois par item reçu.
    archivées (les détails commencent par « Appel de bienvenue archivé »),
    Historique › Actions (utilisateur `n8n`, action Archivage auto), la
    File du jour de Jay allégée des cas injustifiés, `sms_sortants`.
-7. **Écriture `PORTEE = 'recentes'`** — le stock des 30 jours.
+7. **Écriture `PORTEE = 'recentes'`** — 100 commandes, les plus récentes.
+   Le reste du stock se résorbe tout seul après l'activation, 100 par
+   passage.
 8. **Activation** : le déclencheur, puis le workflow. Surveiller deux
    jours :
    ```sql
