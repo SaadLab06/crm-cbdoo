@@ -23,18 +23,40 @@ le stock » : un écran de contrôle, pas une logique métier. L'appli reçoit u
 rôle `stock_lecture` avec `SELECT` seul. Aucune route d'écriture n'existe vers
 `stock_cbdoo` depuis l'appli, tout passe par le webhook n8n.
 
-## D3. Le panneau de Saad AVERTIT sur une commande exportée, il ne bloque pas
+## D3. Le CRM ne modifie JAMAIS les produits ni le total d'une commande Woo ; « Modifier » = une note + les mouvements, directement
 
-**Décision de Karol, 23/09/2026** (remplace le défaut « bloquer » du brief,
-appliqué une matinée puis retiré). Sur une commande exportée, le panneau
-« Modifier la commande » affiche un avertissement — colis peut-être déjà
-préparé ; un **ajout** doit être accompagné d'une saisie Stock SAV « Cadeau
-ou ajout » (−), un **retrait** d'une « Annulation partielle » (+), sinon le
-stock sera faux — et laisse Jay modifier. Après Valider, le panneau propose
-ces saisies **préremplies** (variété, palier, quantité, déduits de ce qui a
-bougé) ; c'est Jay qui les valide dans l'onglet Stock SAV. Sur une commande
-non exportée : aucun avertissement, aucune saisie. État d'export inconnu :
-une ligne d'avertissement, rien de plus. Aucune garde côté serveur.
+**Décision de Karol, 27/09/2026 — définitive. Remplace la D3 du 23/09**
+(qui laissait le panneau de Saad réécrire les lignes WooCommerce en
+avertissant sur une commande exportée). Test sur 457668 : le panneau
+changeait le **total** de la commande (61,50 € au lieu du montant payé).
+Interdit.
+
+- **Seule écriture Woo autorisée : ajout de texte dans `customer_note`**,
+  par `crm-commande-modifier`, qui ne reçoit plus aucune ligne et ignore
+  tout `line_items`.
+- **Un seul panneau, « Modifier »** (le bouton « Notes » a disparu : les
+  deux faisaient doublon, Jay n'utilisait les notes que pour ajouter ou
+  enlever des produits). Pour chaque produit, Jay choisit **Ajouter** (motif
+  Ajout, Échantillon ou Échange : sortie de stock) ou **Enlever**
+  (Annulation : entrée de stock), avec la quantité, plus un commentaire
+  libre facultatif. « Renvoi colis perdu » et « Retour revendable » restent
+  dans l'onglet Stock SAV.
+- **Enregistrer fait tout en une fois** : la note générée
+  (`redigerNoteModification`, « Ajouter 10 g WHITE WIDOW V3 ; échantillon
+  1 g X ; retirer 4 g Y — commentaire. ») vers `customer_note` ; les
+  mouvements Stock SAV **écrits directement** (`mouvements_sav` +
+  `crm-stock-mouvement`), plus d'écran prérempli à valider ; `notes_commande`
+  et `journal_actions` ; **rien dans `lignes_commande`** — la commande
+  affichée reste celle qui a été payée.
+- **Exportée ou non, toujours** : les lignes Woo ne changent plus, donc
+  l'export compte toujours la commande d'origine, et chaque écart doit être
+  dans le stock. La garde « annulation seulement si exportée » (D11) reste
+  vraie pour l'onglet Stock SAV, pas pour ce panneau.
+- **Idempotence par uuid** : le navigateur donne un uuid à la saisie et le
+  garde jusqu'au succès complet ; chaque ligne de stock en dérive le sien.
+  Un échec Woo ou stock est écrit à l'écran avec sa raison ; « Réessayer »
+  ne recrée rien et ne refait que ce qui a échoué. Jamais silencieux, jamais
+  de doublon.
 
 ## D4. La contre-passation est implémentée : type technique `contre_passation` + `annule_uuid`
 
@@ -69,9 +91,9 @@ décoche rien.
 
 **Validé par Karol le 23/09/2026** : « produit non envoyé » = annulation
 partielle d'une commande exportée, sens **+** (le produit est remis en stock).
-Depuis le même jour, le formulaire d'annulation accepte aussi un produit qui
-n'est **plus** dans la commande (retiré via le panneau de Saad après l'export),
-choisi au catalogue ou prérempli depuis le panneau.
+Depuis le 27/09 (D3), c'est le panneau « Modifier » qui écrit cette
+annulation directement quand Jay **enlève** un produit du colis, exportée ou
+non ; le formulaire de l'onglet Stock SAV reste pour les autres cas.
 
 ## D7. Pas de ticket SAV aujourd'hui : le CRM génère `SAV-<n°>` pour un échantillon sans commande
 
@@ -177,11 +199,13 @@ le panneau écrit, plus celle de la 014. `grants.sql` et `verif-crm-web.sql`
 suivent. Vérifié : l'UPDATE du panneau passe en `crm_web`, un UPDATE de
 `statut` est refusé, le banc de Saad passe.
 
-## D17. Un produit hors catalogue s'annule seulement s'il vient du panneau
+## D17. Un produit hors catalogue s'annule seulement s'il vient d'une ligne de commande
 
-Un produit retiré d'une commande exportée via le panneau peut ne plus être
-au catalogue (retiré de la vente, cadeau simple). La ligne préremplie porte
-alors `hors_catalogue: true` et le grammage lu dans le nom du produit ; le
-serveur l'accepte sans identifiant boutique, comme il le fait pour une ligne
-de commande. Tapée à la main sans ce drapeau, une variété inconnue reste
+Un produit qu'on **enlève** d'une commande peut ne plus être au catalogue
+(retiré de la vente, cadeau simple). Depuis le 27/09, le panneau « Modifier »
+envoie ces lignes avec le grammage lu dans le nom du produit, et le serveur
+(`preparerLigneCatalogue`, hors catalogue autorisé pour un retrait) les
+accepte sans identifiant boutique, comme pour une ligne de commande. Un
+**ajout**, lui, se fait toujours au catalogue. Tapée à la main dans l'onglet
+Stock SAV sans le drapeau `hors_catalogue`, une variété inconnue reste
 refusée : le catalogue protège de la faute de frappe, pas du produit disparu.

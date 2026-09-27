@@ -289,10 +289,10 @@ function FormulaireSaisie({ prerempli, catalogue, surSaisi, surErreurDonnees }) 
     const [commandeErreur, setCommandeErreur] = useState(null);
     const [commandeEnCours, setCommandeEnCours] = useState(false);
     const [cochees, setCochees] = useState(new Set());
-    // Preremplissage depuis « Modifier la commande » (commande exportee) :
-    // les lignes de stock que la modification fait partir ou revenir. Dans
-    // ce cas, AUCUNE ligne de la commande n'est cochee d'office : ce qui
-    // reste dans la commande part bien, seul ce qui a bouge se saisit.
+    // Preremplissage par un autre ecran (`prerempli`), garde pour le jour
+    // ou un ecran en aura besoin : depuis le 27/09/2026, le panneau
+    // « Modifier » ecrit ses mouvements lui-meme et n'ouvre plus l'onglet
+    // Stock. Dans ce cas, AUCUNE ligne de la commande n'est cochee d'office.
     const prerempliLignes = Array.isArray(prerempli?.lignes_catalogue)
         && prerempli.lignes_catalogue.length > 0
         ? prerempli.lignes_catalogue.map((l) => ({
@@ -557,7 +557,7 @@ function FormulaireSaisie({ prerempli, catalogue, surSaisi, surErreurDonnees }) 
                 {def && def.produits === 'commande' && commande && !horsCommandeOuvert && (
                     <button type="button" style={{ ...styles.boutonSecondaire, marginTop: 8 }}
                         onClick={() => setHorsCommandeOuvert(true)}>
-                        + Un produit qui n’est plus dans la commande (retiré via « Modifier la commande »)
+                        + Un produit hors de la commande
                     </button>
                 )}
 

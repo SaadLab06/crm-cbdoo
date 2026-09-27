@@ -163,18 +163,6 @@ export const signalerProbleme = (id, { motif, detail }) =>
 export const lireDetailsCommande = (id) =>
     appelerApi(`/api/commandes/${encodeURIComponent(id)}/details`);
 
-/**
- * Ajouter une note de commande (lot D) : { texte, mouvement } — mouvement
- * = un code de mouvements-stock.js ou null (« Aucun »). La note est
- * stockee cote CRM ET envoyee vers customer_note WooCommerce ; `woo_ok`
- * dit si ce second pas a reussi (false n'est pas une erreur : la note est
- * en base, l'ecran avertit).
- */
-export const ajouterNoteCommande = (id, { texte, mouvement }) =>
-    appelerApi(`/api/commandes/${encodeURIComponent(id)}/notes`, {
-        methode: 'POST', corps: { texte, mouvement },
-    });
-
 /** La tete de la file du jour : commandes a valider et expeditions en retard. */
 export const lireCommandesATraiter = () => appelerApi('/api/commandes/a-traiter');
 
@@ -196,23 +184,24 @@ export const lireJournal = ({ date, action, numero } = {}) => {
 export const lireProduits = () => appelerApi('/api/produits');
 
 /**
- * Modifier les produits d'une commande.
+ * « Modifier » une commande (27/09/2026) : UNE NOTE vers customer_note
+ * WooCommerce et LES MOUVEMENTS Stock SAV, en une fois. Jamais les lignes
+ * ni le total de la commande.
  *
- * `varietes` porte l'etat VOULU, pas un delta : [{ nom, grammes }]. Le
- * serveur compare avec la commande et en deduit ce qui bouge, ce qui rend
- * un double envoi inoffensif. Une variete absente de la liste est laissee
- * intacte, elle n'est pas retiree.
+ *   uuid        l'identifiant de la saisie, garde jusqu'au succes complet :
+ *               un nouvel essai ne recree rien, il refait ce qui a echoue.
+ *   lignes      [{ action: 'ajouter' | 'enlever', motif, variete, grammage,
+ *                  quantite }] — motif : cadeau_ajout | echantillon |
+ *               echange_envoi pour un ajout ; un retrait est une annulation.
+ *   commentaire texte libre, facultatif.
  *
- * `retirer_lignes` porte les `lignes_commande.id` des lignes SANS
- * grammage a supprimer : un cadeau, une box, un grinder.
- *
- * Le serveur ecrit dans WooCommerce AVANT d'ecrire en base. Un echec
- * n'ecrit rien nulle part et la saisie doit rester a l'ecran.
+ * Rend 200 meme si Woo ou le stock a echoue : la base est ecrite, `note.woo_ok`
+ * et `mouvements[].envoi_statut` disent ce qui manque.
  */
-export const modifierCommande = (id, { varietes, retirer_lignes }) =>
+export const modifierCommande = (id, { uuid, lignes, commentaire }) =>
     appelerApi(`/api/commandes/${encodeURIComponent(id)}/modifier`, {
         methode: 'POST',
-        corps: { varietes, retirer_lignes: retirer_lignes ?? [] },
+        corps: { uuid, lignes, commentaire: commentaire ?? '' },
     });
 
 /**
@@ -455,12 +444,6 @@ export const ecarterColis = (commandeId, ecarte) =>
 export const lireCommandePourStock = (numero) =>
     appelerApi(`/api/stock/commande?numero=${encodeURIComponent(numero)}`);
 
-/**
- * L'etat d'export d'une commande, seul — pour le panneau « Modifier la
- * commande » : une commande exportee ne s'y modifie plus.
- */
-export const lireExportCommande = (id) =>
-    appelerApi(`/api/commandes/${encodeURIComponent(id)}/export`);
 
 /** Le carnet des saisies, rapproche du stock. `q` filtre reference / produit. */
 export const lireMouvementsStock = (q = '') =>

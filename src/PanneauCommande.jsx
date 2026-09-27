@@ -1,13 +1,13 @@
-// Le panneau « Notes et historique » d'une commande — lots C5 et D.
-//
-// Sous la ligne, comme le panneau de modification. Il montre :
-//   - l'etat CRM : validee le..., par..., avec « Remettre a valider » ;
-//     le probleme ouvert, s'il y en a un ;
+// Le panneau « Modifier » d'une commande — LE SEUL panneau depuis le
+// 27/09/2026 (« Notes » et « Modifier » faisaient doublon). Il montre :
+//   - l'etat CRM : validee le..., avec « Remettre a valider » ; le
+//     probleme ouvert, s'il y en a un ;
 //   - l'adresse et la note client (dernier webhook) — pour une commande
 //     qui n'est plus a valider, c'est ici qu'on les retrouve ;
-//   - LES NOTES CRM (lot D) : saisie en haut, toujours ouverte — ce qui
-//     ajoute est toujours disponible —, puis la liste de la plus recente
-//     a la plus ancienne, avec le badge du mouvement de stock associe ;
+//   - LA SAISIE (ModificationCommande) : ajouter / enlever des produits,
+//     un commentaire — une note vers WooCommerce et des mouvements Stock
+//     SAV, jamais les lignes ni le total de la commande ;
+//   - LES NOTES deja ecrites, de la plus recente a la plus ancienne ;
 //   - LE JOURNAL des actions de Jay sur cette commande (C5).
 //
 // Tout ce qu'il ecrit passe par des routes qui rendent la commande
@@ -19,10 +19,10 @@ import { lireDetailsCommande, remettreAValider } from './api.js';
 import { Badge, BoutonSecondaire, Vide } from './composants.jsx';
 import { dateHeure } from './format.js';
 import { AdresseLivraison, NoteClient } from './ValidationCommande.jsx';
-import NotesCommande from './NotesCommande.jsx';
+import ModificationCommande from './ModificationCommande.jsx';
 import { libelleAction } from '../statut-commande.js';
 
-export default function PanneauCommande({ commande, surMiseAJour, surOuvrirStock, surFermer, surErreurDonnees }) {
+export default function PanneauCommande({ commande, catalogue, surMiseAJour, surFermer, surErreurDonnees }) {
     const [details, setDetails] = useState(null);
     const [echec, setEchec] = useState(false);
     const [erreurAction, setErreurAction] = useState(null);
@@ -61,7 +61,7 @@ export default function PanneauCommande({ commande, surMiseAJour, surOuvrirStock
     return (
         <div style={styles.panneau}>
             <div style={styles.titreLigne}>
-                <div style={styles.titre}>Notes</div>
+                <div style={styles.titre}>Modifier</div>
                 <BoutonSecondaire onClick={surFermer}>Fermer</BoutonSecondaire>
             </div>
 
@@ -105,15 +105,29 @@ export default function PanneauCommande({ commande, surMiseAJour, surOuvrirStock
                         </div>
                     )}
 
-                    {/* LES NOTES (lot D) : saisie toujours ouverte, puis la liste. */}
-                    <NotesCommande
+                    <ModificationCommande
                         commande={commande}
-                        notes={details.notes ?? []}
-                        surChangement={charger}
-                        surMiseAJour={surMiseAJour}
-                        surOuvrirStock={surOuvrirStock}
+                        catalogue={catalogue}
+                        surEnregistre={(r) => { if (r?.commande) surMiseAJour(r.commande); charger(); }}
                         surErreurDonnees={surErreurDonnees}
                     />
+
+                    {(details.notes ?? []).length > 0 && (
+                        <ul style={styles.notes}>
+                            {details.notes.map((n) => (
+                                <li key={n.id} style={styles.note}>
+                                    <div style={styles.action}>
+                                        <span style={styles.quand}>{dateHeure(n.cree_le)}</span>
+                                        <span style={styles.qui}>{n.auteur}</span>
+                                        {n.woo_ok === false && (
+                                            <Badge ton="amber" title={n.woo_erreur ?? undefined}>pas dans WooCommerce</Badge>
+                                        )}
+                                    </div>
+                                    <div style={styles.noteTexte}>{n.texte}</div>
+                                </li>
+                            ))}
+                        </ul>
+                    )}
 
                     {/* Le journal n'apparait que s'il a quelque chose a dire
                         (partie 2) : pas de titre ni de « aucune action ». */}
@@ -156,6 +170,9 @@ const styles = {
         fontSize: 11.5, textTransform: 'uppercase', letterSpacing: '0.06em',
         color: C.soft, fontWeight: 700, margin: '16px 0 8px',
     },
+    notes: { listStyle: 'none', margin: '0 0 12px', padding: 0, display: 'flex', flexDirection: 'column', gap: 8 },
+    note: { padding: '8px 12px', borderRadius: 8, background: C.card, border: `1px solid ${C.line}` },
+    noteTexte: { font: `14px/1.5 ${font}`, color: C.ink, whiteSpace: 'pre-wrap', marginTop: 4 },
     journal: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 6 },
     action: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', font: `13.5px ${font}` },
     quand: { color: C.soft, whiteSpace: 'nowrap', minWidth: 120 },

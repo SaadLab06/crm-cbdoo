@@ -263,14 +263,6 @@ export default function Accueil({
         empiler({ nom: 'fiche', clientId });
     }, [empiler]);
 
-    // L'onglet Stock, PREREMPLI : c'est ce que fait le panneau « Modifier
-    // la commande » quand la commande est deja exportee (type « Cadeau ou
-    // ajout », commande en place). L'entree porte le preremplissage ; un
-    // onglet Stock ouvert a la main n'en a pas.
-    const ouvrirStock = useCallback((prerempli) => {
-        empiler({ nom: 'stock', prerempli });
-    }, [empiler]);
-
     // L'onglet Commandes, CIBLE sur une commande : depuis la file du jour
     // (expedition en retard, commande a valider) et l'historique. L'entree
     // porte la cible ; un onglet ouvert a la main n'en a pas. Deux clics
@@ -347,7 +339,6 @@ export default function Accueil({
                         key={ecran.cible?.id ?? 'liste'}
                         cible={ecran.cible ?? null}
                         surOuvrirFiche={ouvrirFiche}
-                        surOuvrirStock={ouvrirStock}
                         surErreurDonnees={surErreurDonnees}
                     />
                 )}
