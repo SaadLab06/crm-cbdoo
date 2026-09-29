@@ -30,6 +30,15 @@
 //   - une ligne existante se MODIFIE (le formulaire se rouvre pre-rempli),
 //     la ou un retour se supprime et se recree.
 //
+// RELIE AU STOCK (29/09/2026, partie 3) : quand la commande est connue du
+// CRM, les produits se choisissent AU CATALOGUE (ChoixProduits, le meme
+// composant que le panneau Modifier — produit, palier ou poids libre,
+// quantite ; « reprendre les produits de la commande » pre-remplit), le
+// texte « Produits renvoyés » du Sheet est GENERE, et Enregistrer cree les
+// mouvements « Renvoi colis perdu ». Modifier contre-passe les anciens et
+// en cree de nouveaux ; Supprimer contre-passe. Une commande inconnue du
+// CRM : texte libre, comme avant, sans mouvement. Rien de retroactif.
+//
 // LA SUPPRESSION est la deuxieme exception nommee a la regle « aucun
 // DELETE » (db/grants.sql, section 6 ter) : ligne feuille, appli seule
 // ecrivaine, et un clic seul n'efface JAMAIS — confirmation en deux temps.
@@ -40,13 +49,25 @@ import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { C, font, mono } from './palette.js';
 import {
     lireRenvois, creerRenvoi, modifierRenvoi, supprimerRenvoi,
-    rechercherClients, lireClientDeCommande,
+    rechercherClients, lireClientDeCommande, lireProduits,
 } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire } from './composants.jsx';
 import { dateCourte } from './format.js';
+import ChoixProduits, { blocageLignes, lignesPretes, nouvelleLigne, nouvelUuid } from './ChoixProduits.jsx';
+import { stockAutorise, messageNoteSeule } from '../statut-commande.js';
 
 export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
     const [liste, setListe] = useState(null);
+    // Le catalogue (varietes, paliers) pour le choix des produits. Son
+    // echec ne bloque rien : le texte libre reste possible.
+    const [catalogue, setCatalogue] = useState(null);
+    useEffect(() => {
+        let vivant = true;
+        lireProduits()
+            .then((d) => { if (vivant) setCatalogue(d.produits ?? []); })
+            .catch(() => { if (vivant) setCatalogue([]); });
+        return () => { vivant = false; };
+    }, []);
     const [echec, setEchec] = useState(false);
     const [saisie, setSaisie] = useState(() => filtresMemorises('renvois', { saisie: '' }).saisie);
     // null = ferme ; { renvoi: null } = creation ; { renvoi } = edition.
@@ -67,6 +88,11 @@ export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
         + 'Sheet n’a pas été mis à jour — pensez à l’y reporter à la main.';
     const AVERTISSEMENT_SUPPRESSION = 'Supprimé du CRM, mais la ligne n’a '
         + 'pas pu être retirée du Google Sheet — pensez à l’y supprimer à la main.';
+    const AVERTISSEMENT_STOCK = 'Mouvement(s) de stock non reçus par la base Stock : '
+        + 'voir Stock SAV › Mouvements (bouton Renvoyer).';
+    // Un mouvement de stock qui n'est pas parti (n8n a terre) : la ligne est
+    // en base, en echec, dans Stock SAV. On le dit, on ne cache rien.
+    const stockEnEchec = (resultat) => (resultat?.mouvements ?? []).some((m) => m.envoi_statut !== 'envoye');
 
     const chargerListe = useCallback(async () => {
         try {
@@ -113,6 +139,7 @@ export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
         try {
             const resultat = await supprimerRenvoi(id);
             if (resultat?.sheet_ok === false) setAvertissementSheet(AVERTISSEMENT_SUPPRESSION);
+            else if (stockEnEchec(resultat)) setAvertissementSheet(AVERTISSEMENT_STOCK);
             setAConfirmer(null);
             await chargerListe();
         } catch (err) {
@@ -143,10 +170,12 @@ export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
             {formulaire && (
                 <FormulaireRenvoi
                     renvoi={formulaire.renvoi}
+                    catalogue={catalogue}
                     surTermine={async (resultat) => {
                         setFormulaire(null);
                         setAvertissementSheet(
-                            resultat?.sheet_ok === false ? AVERTISSEMENT_ECRITURE : null
+                            resultat?.sheet_ok === false ? AVERTISSEMENT_ECRITURE
+                                : stockEnEchec(resultat) ? AVERTISSEMENT_STOCK : null
                         );
                         await chargerListe();
                     }}
@@ -252,7 +281,13 @@ function LigneRenvoi({
             </Td>
             <Td style={styles.mono}>{renvoi.commande_numero ?? '—'}</Td>
             <Td style={{ lineHeight: 1.5 }}>{renvoi.transporteur ?? '—'}</Td>
-            <Td style={{ lineHeight: 1.5 }}>{renvoi.produits ?? '—'}</Td>
+            <Td style={{ lineHeight: 1.5 }}>
+                {renvoi.produits ?? '—'}
+                {/* Les mouvements de stock vivants de ce renvoi (partie 3). */}
+                {renvoi.nb_mouvements > 0 && (
+                    <div><Badge ton="ink">stock −{renvoi.nb_mouvements}</Badge></div>
+                )}
+            </Td>
             <Td style={{ lineHeight: 1.5 }}>{renvoi.cause ?? '—'}</Td>
             <Td style={{ whiteSpace: 'nowrap', color: C.soft }}>
                 {renvoi.date_renvoi ? dateCourte(renvoi.date_renvoi) : '—'}
@@ -311,7 +346,7 @@ function aujourdhui() {
  * `traite` ne figure pas ici : une nouvelle ligne nait non traitee, et la
  * bascule vit dans le tableau — comme la case du Sheet.
  */
-function FormulaireRenvoi({ renvoi, surTermine, surErreurDonnees }) {
+function FormulaireRenvoi({ renvoi, catalogue, surTermine, surErreurDonnees }) {
     // --- Rattachement client, par RECHERCHE ou texte libre -----------
     const [clientSaisie, setClientSaisie] = useState(
         renvoi && !renvoi.client_id ? (renvoi.nom_libre ?? '') : ''
@@ -324,6 +359,17 @@ function FormulaireRenvoi({ renvoi, surTermine, surErreurDonnees }) {
     const [commandeNumero, setCommandeNumero] = useState(renvoi?.commande_numero ?? '');
     const [transporteur, setTransporteur] = useState(renvoi?.transporteur ?? '');
     const [produits, setProduits] = useState(renvoi?.produits ?? '');
+    // Les produits AU CATALOGUE (partie 3) : des lignes ChoixProduits. En
+    // edition, celles de la base ; sinon vide. `mode` : 'catalogue' des que
+    // la commande est connue du CRM (ou que la ligne a deja des lignes),
+    // 'texte' sinon — ou sur choix de Jay pour une vieille ligne.
+    const [lignes, setLignes] = useState(() => (renvoi?.lignes ?? []).map((l) => nouvelleLigne(l)));
+    const [mode, setMode] = useState(renvoi?.lignes?.length > 0 ? 'catalogue' : (renvoi ? 'texte' : 'auto'));
+    // La commande telle que le CRM la connait : { commande_id, lignes, crm } ou null.
+    const [commandeTrouvee, setCommandeTrouvee] = useState(null);
+    // L'uuid de la saisie, garde jusqu'au succes : un nouvel essai ne
+    // recree rien (renvoi ni mouvements).
+    const [uuid] = useState(nouvelUuid);
     const [cause, setCause] = useState(renvoi?.cause ?? '');
     // Une ligne historique sans date s'edite : le champ part vide, et la
     // regle « date obligatoire » ne s'applique qu'a ce que Jay ENREGISTRE —
@@ -354,16 +400,24 @@ function FormulaireRenvoi({ renvoi, surTermine, surErreurDonnees }) {
     // qui appartient la commande, et Jay tranche.
     useEffect(() => {
         const numero = commandeNumero.trim();
-        if (numero.length === 0 || numero === numeroInitial.trim()) {
+        const memeNumero = numero === numeroInitial.trim();
+        if (numero.length === 0) {
             setCommandeInfo(null);
+            setCommandeTrouvee(null);
             return undefined;
         }
         let vivant = true;
-        setCommandeInfo({ etat: 'recherche' });
+        if (!memeNumero) setCommandeInfo({ etat: 'recherche' });
         const minuteur = setTimeout(async () => {
             try {
                 const r = await lireClientDeCommande(numero);
                 if (!vivant) return;
+                // Ce que le CRM sait de la commande, pour les produits et la
+                // regle stock / statut — meme en edition, meme numero.
+                setCommandeTrouvee(r.trouvee
+                    ? { commande_id: r.commande_id, numero_affiche: r.numero_affiche, lignes: r.lignes ?? [], crm: r.crm ?? null }
+                    : null);
+                if (memeNumero) return;
                 if (!r.trouvee) { setCommandeInfo({ etat: 'introuvable' }); return; }
                 if (!r.client_id) { setCommandeInfo({ etat: 'sans_fiche' }); return; }
                 // Le client courant se lit dans une ref : l'effet ne depend
@@ -409,8 +463,27 @@ function FormulaireRenvoi({ renvoi, surTermine, surErreurDonnees }) {
         return () => { vivant = false; clearTimeout(minuteur); };
     }, [clientSaisie, client, surErreurDonnees]);
 
-    const incomplet = produits.trim().length === 0 || dateRenvoi.length === 0;
+    // Le mode effectif : au catalogue si la commande est connue du CRM et
+    // que Jay n'a pas choisi le texte ; texte sinon.
+    const catalogueOuvert = commandeTrouvee !== null && (catalogue?.length ?? 0) > 0;
+    const auCatalogue = mode === 'catalogue' || (mode === 'auto' && catalogueOuvert);
+    // Partie 0 : une commande non validee ou en attente ne recoit pas de
+    // mouvement — le formulaire le dit, et retombe sur le texte.
+    const sansStock = commandeTrouvee?.crm && !stockAutorise(commandeTrouvee.crm.code);
+    const modeCatalogue = auCatalogue && catalogueOuvert && !sansStock;
+    const raisonLignes = modeCatalogue ? blocageLignes(lignes) : null;
+    const incomplet = dateRenvoi.length === 0
+        || (modeCatalogue ? (lignesPretes(lignes).length === 0 || raisonLignes !== null) : produits.trim().length === 0);
     const inactif = enCours || incomplet;
+
+    // « Reprendre les produits de la commande » : les lignes de fleur de la
+    // commande, telles quelles — Jay ajuste ensuite.
+    // Un grammage qui n'est plus un palier du site (ancienne commande) passe
+    // en poids libre : la base Stock rattache a la variete, pas au palier.
+    const reprendre = () => setLignes((commandeTrouvee?.lignes ?? []).map((l) => {
+        const paliers = (catalogue ?? []).find((p) => p.variete === l.variete)?.poids ?? [];
+        return nouvelleLigne({ ...l, libre: !paliers.includes(l.grammage) });
+    }));
 
     async function enregistrer(evenement) {
         evenement.preventDefault();
@@ -423,9 +496,15 @@ function FormulaireRenvoi({ renvoi, surTermine, surErreurDonnees }) {
             client_nom: client ? null : (clientSaisie.trim() || null),
             commande_numero: commandeNumero.trim() || null,
             transporteur: transporteur.trim() || null,
-            produits: produits.trim(),
             cause: cause.trim() || null,
             date_renvoi: dateRenvoi,
+            // Au catalogue : les lignes (le texte est genere par le serveur,
+            // les mouvements suivent), et l'uuid de la saisie. En texte : le
+            // texte, et `lignes: []` en edition pour contre-passer d'anciens
+            // mouvements si la ligne en avait.
+            ...(modeCatalogue
+                ? { lignes: lignesPretes(lignes), uuid }
+                : { produits: produits.trim(), ...(renvoi?.lignes?.length > 0 ? { lignes: [] } : {}) }),
         };
         try {
             const resultat = renvoi
@@ -530,10 +609,18 @@ function FormulaireRenvoi({ renvoi, surTermine, surErreurDonnees }) {
                             placeholder="Colissimo, GLS… ou une note" style={styles.champ} />
                     </label>
 
-                    <label style={styles.etiquette}>Produits renvoyés
-                        <input value={produits} onChange={(e) => setProduits(e.target.value)}
-                            placeholder="Ex : Huile CBD 10 % x2" style={styles.champ} />
-                    </label>
+                    {!modeCatalogue && (
+                        <label style={styles.etiquette}>Produits renvoyés
+                            <input value={produits} onChange={(e) => setProduits(e.target.value)}
+                                placeholder="Ex : Huile CBD 10 % x2" style={styles.champ} />
+                            {sansStock && <span style={styles.indiceAlerte}>{messageNoteSeule(commandeTrouvee.crm.code)}</span>}
+                            {!sansStock && catalogueOuvert && mode !== 'auto' && (
+                                <button type="button" onClick={() => setMode('catalogue')} style={styles.lienMode}>
+                                    → au catalogue (stock)
+                                </button>
+                            )}
+                        </label>
+                    )}
 
                     <label style={styles.etiquette}>Cause (facultatif)
                         <input value={cause} onChange={(e) => setCause(e.target.value)}
@@ -545,6 +632,26 @@ function FormulaireRenvoi({ renvoi, surTermine, surErreurDonnees }) {
                             onChange={(e) => setDateRenvoi(e.target.value)} style={styles.champ} />
                     </label>
                 </div>
+
+                {/* Les produits AU CATALOGUE (partie 3) : ChoixProduits, le
+                    meme composant que le panneau Modifier ; le texte du
+                    Sheet et les mouvements « Renvoi colis perdu » suivent. */}
+                {modeCatalogue && (
+                    <div style={styles.produits}>
+                        <ChoixProduits catalogue={catalogue} lignes={lignes} surChanger={setLignes}
+                            desactive={enCours} boutonAjouter="+ Produit" />
+                        <div style={styles.ligneOutils}>
+                            {(commandeTrouvee?.lignes ?? []).length > 0 && (
+                                <button type="button" onClick={reprendre} disabled={enCours} style={styles.lienMode}>
+                                    Reprendre les produits de la commande
+                                </button>
+                            )}
+                            <button type="button" onClick={() => setMode('texte')} disabled={enCours} style={styles.lienMode}>
+                                Texte libre, sans stock
+                            </button>
+                        </div>
+                    </div>
+                )}
 
                 {erreur && <div style={styles.erreur}>{erreur}</div>}
 
@@ -558,7 +665,7 @@ function FormulaireRenvoi({ renvoi, surTermine, surErreurDonnees }) {
                     {/* UN BOUTON DESACTIVE DIT POURQUOI. */}
                     {incomplet && !enCours && (
                         <span style={styles.raison}>
-                            Les produits et la date de renvoi sont obligatoires.
+                            {raisonLignes ?? 'Les produits et la date de renvoi sont obligatoires.'}
                         </span>
                     )}
                 </div>
@@ -642,6 +749,12 @@ const styles = {
     // saisie, c'est une information — rien n'est bloque.
     indiceAlerte: { font: `12px ${font}`, color: C.amber },
     erreur: { color: C.red, fontSize: 13.5, marginTop: 10 },
+    produits: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 12 },
+    ligneOutils: { display: 'flex', gap: 14, alignItems: 'center', flexWrap: 'wrap' },
+    lienMode: {
+        font: `600 12.5px ${font}`, color: C.forest, background: 'transparent', border: 'none',
+        padding: 0, cursor: 'pointer', textDecoration: 'underline', textUnderlineOffset: 3, textAlign: 'left',
+    },
     actions: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 12 },
     boutonEnregistrer: {
         font: `600 14px ${font}`, color: '#FFFFFF', background: C.forest,

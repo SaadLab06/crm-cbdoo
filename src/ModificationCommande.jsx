@@ -23,6 +23,7 @@ import { nomProduitAffiche } from './format.js';
 import { decouperProduit, redigerNoteModification } from '../composition-commande.js';
 import { sansMarqueCadeau } from '../mouvements-stock.js';
 import { stockAutorise, messageNoteSeule } from '../statut-commande.js';
+import ChoixProduits, { blocageLignes, lignesPretes, nouvelUuid } from './ChoixProduits.jsx';
 
 // Les motifs d'un ajout, dans l'ordre des boutons. Les codes sont ceux de
 // mouvements-stock.js ; le serveur refuse tout autre.
@@ -31,16 +32,6 @@ const MOTIFS_AJOUT = [
     { code: 'echantillon', texte: 'Échantillon' },
     { code: 'echange_envoi', texte: 'Échange' },
 ];
-const QUANTITE_MAX = 20;
-const GRAMMES_LIBRES_MAX = 500;   // meme garde-fou que le serveur
-// La valeur du <select> de poids qui ouvre la saisie en grammes (partie 1.1).
-const POIDS_LIBRE = 'libre';
-const nouvelUuid = () => (globalThis.crypto?.randomUUID
-    ? globalThis.crypto.randomUUID()
-    : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-        const r = Math.random() * 16 | 0;
-        return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
-    }));
 
 /**
  * Les produits de la commande tels qu'on peut les ENLEVER : une ligne par
@@ -76,13 +67,6 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
     // Le resultat du dernier enregistrement : { note, mouvements, deja }.
     const [resultat, setResultat] = useState(null);
 
-    const entreeDe = (nom) => (catalogue ?? []).find((p) => p.variete === nom) ?? null;
-    const resultats = (q) => {
-        const t = q.trim().toUpperCase();
-        if (t.length === 0) return [];
-        return (catalogue ?? []).filter((p) => p.variete.toUpperCase().includes(t)).slice(0, 20);
-    };
-
     // --- Ce qui part au serveur, et la note qu'il redigera ----------------
     const lignes = [];
     for (const p of produits) {
@@ -91,11 +75,7 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
         lignes.push({ action: 'enlever', motif: 'annulation_export', variete: p.variete,
                       grammage: p.grammage, quantite: q });
     }
-    for (const a of ajouts) {
-        if (!a.variete || !a.grammage) continue;
-        lignes.push({ action: 'ajouter', motif: a.motif, variete: a.variete,
-                      grammage: a.grammage, quantite: a.quantite, libre: a.libre === true });
-    }
+    for (const a of lignesPretes(ajouts)) lignes.push({ action: 'ajouter', ...a });
     const note = redigerNoteModification(lignes, commentaire);
 
     function blocage() {
@@ -104,14 +84,7 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
             if (q === undefined) continue;
             if (!Number.isInteger(q) || q < 1 || q > p.quantite) return `${p.variete} : 1 à ${p.quantite}`;
         }
-        for (const a of ajouts) {
-            if (!a.variete) return 'Choisissez un produit.';
-            if (!a.grammage) return `${a.variete} : ${a.libre ? 'poids en g' : 'choisissez un poids'}.`;
-            if (a.libre && a.grammage > GRAMMES_LIBRES_MAX) return `${a.variete} : au plus ${GRAMMES_LIBRES_MAX} g`;
-            if (!Number.isInteger(a.quantite) || a.quantite < 1 || a.quantite > QUANTITE_MAX) return `${a.variete} : 1 à ${QUANTITE_MAX}`;
-        }
-        if (note === null) return null;   // rien : le bouton reste gris, sans phrase
-        return null;
+        return blocageLignes(ajouts);   // rien a dire = null : le bouton reste gris, sans phrase
     }
     const raison = blocage();
     const pret = raison === null && note !== null;
@@ -149,8 +122,6 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
         }
     }
 
-    const majAjout = (id, patch) => setAjouts(ajouts.map((a) => (a.id === id ? { ...a, ...patch } : a)));
-
     return (
         <form onSubmit={enregistrer} style={styles.bloc}>
             {noteSeule && <div style={styles.noteSeule}>{messageNoteSeule(commande.crm?.code)}</div>}
@@ -181,82 +152,11 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
                 );
             })}
 
-            {/* Les ajouts, depuis le catalogue. */}
-            {ajouts.map((a) => (
-                <div key={a.id} style={styles.ligne}>
-                    {!a.variete ? (
-                        <div style={styles.recherche}>
-                            <input type="text" value={a.recherche} disabled={enCours} autoFocus
-                                placeholder="Produit"
-                                onChange={(e) => majAjout(a.id, { recherche: e.target.value })}
-                                style={styles.texte} />
-                            {a.recherche.trim() !== '' && (
-                                <div style={styles.resultats}>
-                                    {resultats(a.recherche).length === 0
-                                        ? <div style={styles.aucun}>—</div>
-                                        : resultats(a.recherche).map((p) => (
-                                            <button key={p.variete} type="button" style={styles.resultat}
-                                                onClick={() => majAjout(a.id, {
-                                                    variete: p.variete, recherche: p.variete,
-                                                    grammage: p.poids.length === 1 ? p.poids[0] : null,
-                                                })}>
-                                                {p.variete}
-                                            </button>
-                                        ))}
-                                </div>
-                            )}
-                        </div>
-                    ) : (
-                        <>
-                            <span style={styles.produit}>{a.variete}</span>
-                            {/* Un palier du site, ou « libre » : les grammes
-                                tapes a la main (3 g de GELATO). */}
-                            <select value={a.libre ? POIDS_LIBRE : (a.grammage ?? '')} disabled={enCours}
-                                onChange={(e) => (e.target.value === POIDS_LIBRE
-                                    ? majAjout(a.id, { libre: true, grammage: null })
-                                    : majAjout(a.id, { libre: false, grammage: parseInt(e.target.value, 10) || null }))}
-                                style={styles.liste} aria-label="Poids">
-                                <option value="">g</option>
-                                {(entreeDe(a.variete)?.poids ?? []).map((g) => <option key={g} value={g}>{g} g</option>)}
-                                <option value={POIDS_LIBRE}>libre</option>
-                            </select>
-                            {a.libre && (
-                                <input type="number" min="1" max={GRAMMES_LIBRES_MAX} step="1" value={a.grammage ?? ''}
-                                    disabled={enCours} autoFocus placeholder="g"
-                                    onChange={(e) => majAjout(a.id, { grammage: parseInt(e.target.value, 10) || null })}
-                                    style={styles.nombre} aria-label="Grammes" />
-                            )}
-                            <input type="number" min="1" max={QUANTITE_MAX} step="1" value={a.quantite}
-                                disabled={enCours}
-                                onChange={(e) => majAjout(a.id, { quantite: parseInt(e.target.value, 10) })}
-                                style={styles.nombre} aria-label="Quantité" />
-                            <span style={styles.motifs} role="radiogroup">
-                                {MOTIFS_AJOUT.map((m) => (
-                                    <button key={m.code} type="button" role="radio" disabled={enCours}
-                                        aria-checked={a.motif === m.code}
-                                        onClick={() => majAjout(a.id, { motif: m.code })}
-                                        style={{ ...styles.pastille, ...(a.motif === m.code ? styles.pastilleActive : null) }}
-                                    >{m.texte}</button>
-                                ))}
-                            </span>
-                        </>
-                    )}
-                    <button type="button" disabled={enCours} aria-label="Retirer"
-                        onClick={() => setAjouts(ajouts.filter((x) => x.id !== a.id))}
-                        style={styles.croix}>×</button>
-                </div>
-            ))}
-
+            {/* Les ajouts, depuis le catalogue (ChoixProduits : le meme
+                composant que Renvoi et Retour). */}
             {!noteSeule && (
-                <div style={styles.ligne}>
-                    <button type="button" disabled={enCours || !catalogue || catalogue.length === 0}
-                        onClick={() => setAjouts([...ajouts, {
-                            id: nouvelUuid(), variete: '', recherche: '', grammage: null, quantite: 1, motif: 'cadeau_ajout', libre: false,
-                        }])}
-                        style={styles.pastille}
-                    >+ Ajouter</button>
-                    {catalogue !== null && catalogue.length === 0 && <span style={styles.gris}>catalogue illisible</span>}
-                </div>
+                <ChoixProduits catalogue={catalogue} lignes={ajouts} surChanger={setAjouts}
+                    motifs={MOTIFS_AJOUT} motifDefaut="cadeau_ajout" desactive={enCours} />
             )}
 
             <textarea value={commentaire} rows={1} maxLength={1000} disabled={enCours}
@@ -296,36 +196,11 @@ const styles = {
         font: `600 12.5px ${font}`, color: C.forest, background: C.card,
         border: `1px solid ${C.sageLine}`, borderRadius: 999, padding: '4px 11px', cursor: 'pointer',
     },
-    pastilleActive: { background: C.forest, borderColor: C.forest, color: '#FFFFFF' },
     pastilleRouge: { background: C.red, borderColor: C.red, color: '#FFFFFF' },
-    motifs: { display: 'inline-flex', gap: 6 },
     nombre: {
         width: 56, font: `14px ${mono}`, padding: '5px 8px', textAlign: 'right',
         border: `1px solid ${C.sageLine}`, borderRadius: 8, background: C.card,
     },
-    liste: {
-        font: `13.5px ${font}`, padding: '5px 8px',
-        border: `1px solid ${C.sageLine}`, borderRadius: 8, background: C.card,
-    },
-    recherche: { position: 'relative', flex: '1 1 260px', maxWidth: 360 },
-    texte: {
-        width: '100%', boxSizing: 'border-box', font: `14px ${font}`, padding: '7px 10px',
-        border: `1px solid ${C.sageLine}`, borderRadius: 8, background: C.card,
-    },
-    resultats: {
-        position: 'absolute', zIndex: 5, left: 0, right: 0, marginTop: 4, maxHeight: 240, overflowY: 'auto',
-        background: C.card, border: `1px solid ${C.sageLine}`, borderRadius: 8, boxShadow: '0 6px 18px rgba(0,0,0,0.08)',
-    },
-    resultat: {
-        display: 'block', width: '100%', textAlign: 'left', font: `13.5px ${font}`, color: C.ink,
-        background: 'transparent', border: 'none', padding: '7px 10px', cursor: 'pointer',
-    },
-    aucun: { font: `13px ${font}`, color: C.soft, padding: '7px 10px' },
-    croix: {
-        font: `700 16px ${font}`, color: C.soft, background: 'transparent', border: 'none',
-        cursor: 'pointer', padding: '0 6px',
-    },
-    gris: { font: `13px ${font}`, color: C.soft },
     commentaire: {
         font: `14px ${font}`, padding: '7px 10px', maxWidth: 520, resize: 'vertical',
         border: `1px solid ${C.sageLine}`, borderRadius: 8, background: C.card,

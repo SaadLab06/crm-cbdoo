@@ -82,7 +82,10 @@ SELECT m.numero, m.objet,
                  WHERE table_schema = 'public' AND table_name = 'notes_commande' AND column_name = 'statut_crm')),
     ('027', 'notes_commande.genre / avant (remplacement de la note client)', '027-notes-commande-remplacement.sql',
         EXISTS (SELECT 1 FROM information_schema.columns
-                 WHERE table_schema = 'public' AND table_name = 'notes_commande' AND column_name = 'genre'))
+                 WHERE table_schema = 'public' AND table_name = 'notes_commande' AND column_name = 'genre')),
+    ('028', 'renvois.uuid / lignes, retours.lignes / recu_le, mouvements_sav.renvoi_id / retour_id', '028-renvois-retours-stock.sql',
+        EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'mouvements_sav' AND column_name = 'renvoi_id'))
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 

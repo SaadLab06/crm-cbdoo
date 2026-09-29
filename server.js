@@ -2692,6 +2692,181 @@ function corpsRenvoiSheet(ligne) {
     };
 }
 
+// ---------------------------------------------------------------------
+// RENVOIS ET RETOURS RELIES AU STOCK (lot UX + stock du 29/09/2026,
+// parties 3 et 4 ; migration 028).
+//
+//   Un renvoi enregistre avec des produits STRUCTURES (`lignes`) cree ses
+//   mouvements « Renvoi colis perdu » (−) lui-meme, dans la meme
+//   transaction que la ligne ; modifie, il contre-passe les anciens et en
+//   cree de nouveaux ; supprime, il contre-passe. Un retour ne bouge le
+//   stock qu'a la reception confirmee (« Reçu »), pour la quantite
+//   revendable seulement : « Retour revendable » (+).
+//
+//   IDEMPOTENCE : l'uuid de la saisie vient du navigateur ; chaque
+//   mouvement en derive le sien (uuidDerive, comme le panneau Modifier),
+//   ON CONFLICT DO NOTHING. Un nouvel essai ne recree rien.
+//   L'ORDRE : la base en transaction, COMMIT, puis les webhooks (Sheet,
+//   stock) ligne par ligne, jamais de rollback — meme regle que partout.
+//   LA REGLE STOCK / STATUT (partie 0) s'applique : une commande non
+//   validee ou en attente ne recoit pas de mouvement de renvoi.
+//   RIEN DE RETROACTIF : les renvois et retours existants ont `lignes`
+//   NULL, ils ne bougent pas.
+// ---------------------------------------------------------------------
+
+/** Les lignes de produits d'un corps de requete : [{ variete, grammage,
+ *  quantite, libre }]. Rend { ok, lignes } ou { ok: false, erreur }. */
+function normaliserLignesProduits(brutes) {
+    if (!Array.isArray(brutes)) return { ok: false, erreur: 'lignes invalides' };
+    if (brutes.length > LIMITE_LIGNES_MODIFICATION) return { ok: false, erreur: 'trop de lignes' };
+    const lignes = [];
+    for (const l of brutes) {
+        const variete = typeof l?.variete === 'string' ? l.variete.trim() : '';
+        if (variete.length === 0) return { ok: false, erreur: 'variété manquante' };
+        const grammage = l?.grammage;
+        if (!Number.isInteger(grammage) || grammage <= 0) return { ok: false, erreur: `grammage invalide pour ${variete}` };
+        const quantite = l?.quantite ?? 1;
+        if (!Number.isInteger(quantite) || quantite < 1 || quantite > QUANTITE_MAX_LIGNE) {
+            return { ok: false, erreur: `quantité invalide pour ${variete}` };
+        }
+        const libre = l?.libre === true;
+        if (libre && grammage > GRAMMES_LIBRES_MAX) return { ok: false, erreur: `${variete} : poids libre au plus ${GRAMMES_LIBRES_MAX} g` };
+        lignes.push({ variete, grammage, quantite, libre });
+    }
+    return { ok: true, lignes };
+}
+
+/** Les lignes passees au catalogue (variete connue, palier ou poids libre),
+ *  pretes pour mouvements_sav. Rend { ok, lignes } ou { ok: false, erreur }. */
+async function preparerLignesStock(lignes) {
+    if (lignes.length === 0) return { ok: true, lignes: [] };
+    const catalogue = await lireCatalogue();
+    const pretes = [];
+    for (const l of lignes) {
+        const p = preparerLigneCatalogue(catalogue, {
+            variete: l.variete, grammage: l.grammage, quantite: l.quantite, libre: l.libre,
+        });
+        if (!p.ok) return { ok: false, erreur: p.erreur };
+        pretes.push({ ...p.ligne, libre: l.libre });
+    }
+    return { ok: true, lignes: pretes };
+}
+
+/** Le texte « Produits renvoyés » du Google Sheet, genere des lignes :
+ *  « 2 × 10 g WHITE WIDOW V3 ; 3 g GELATO ». Meme forme que la note du
+ *  panneau Modifier. */
+function texteProduits(lignes) {
+    return lignes.map((l) => `${l.quantite > 1 ? `${l.quantite} × ` : ''}${l.grammage} g ${l.variete}`).join(' ; ');
+}
+
+/** Les lignes structurees rendues a l'ecran : ce qui est en base, tel quel. */
+function lignesDeBase(json) {
+    return Array.isArray(json) ? json : null;
+}
+
+/**
+ * La commande d'un renvoi / retour, par son numero (texte libre) : la ligne
+ * CRM si elle existe, avec son statut CRM. null si le CRM ne la connait pas.
+ */
+async function commandePourStock(numero) {
+    const n = numeroSansEspaces(String(numero ?? '').trim());
+    if (n.length === 0 || n.length > 40) return null;
+    const commande = await lireCommandePourStock(n);
+    if (!commande) return null;
+    const enrichie = await lireCommandeEnrichie(commande.id);
+    return { ...commande, crm: enrichie?.crm ?? null };
+}
+
+/**
+ * Ecrit les mouvements d'une saisie (renvoi ou retour), dans la transaction
+ * `client`. `uuidBase` : l'uuid de la saisie ; chaque ligne en derive le
+ * sien. Rend les lignes INSEREES (une ligne deja la — nouvel essai — n'est
+ * pas rendue : elle a deja son etat d'envoi).
+ */
+async function ecrireMouvementsSaisie(client, { type, lignes, uuidBase, commande, renvoiId = null, retourId = null, commentaire = null }) {
+    const ecrites = [];
+    const reference = commande.numero_affiche ?? commande.id;
+    for (let rang = 0; rang < lignes.length; rang += 1) {
+        const l = lignes[rang];
+        const { rows: [{ nextval }] } = await client.query(`SELECT nextval('mouvements_sav_id_seq') AS nextval`);
+        const { rows } = await client.query(
+            `INSERT INTO mouvements_sav
+                    (id, uuid, type, variete, produit, product_id, variation_id,
+                     grammage, quantite, grammes, reference, commande_id,
+                     saisi_par, commentaire, renvoi_id, retour_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+             ON CONFLICT (uuid) DO NOTHING
+             RETURNING *`,
+            [Number(nextval), uuidDerive(uuidBase, rang), type, l.variete, l.produit, l.product_id,
+             l.variation_id, l.grammage, l.quantite, l.grammes, reference, commande.id,
+             UTILISATEUR_SAV, commentaire, renvoiId, retourId]
+        );
+        if (rows[0]) ecrites.push(rows[0]);
+    }
+    if (ecrites.length > 0) {
+        const grammes = ecrites.reduce((s, l) => s + (l.grammes ?? 0), 0);
+        const sens = typeMouvement(type)?.sens ?? -1;
+        await journaliser(client, {
+            commandeId: commande.id, commandeNumero: commande.numero_affiche,
+            action: 'mouvement_stock', motif: type,
+            detail: `${libelleType(type)} : ${ecrites.length} ligne${ecrites.length > 1 ? 's' : ''}, `
+                + `${sens === 1 ? '+' : '−'}${grammes} g`
+                + (commentaire ? ` — ${commentaire}` : ''),
+        });
+    }
+    return ecrites;
+}
+
+/**
+ * Contre-passe les mouvements VIVANTS d'une saisie (ni contre-passation,
+ * ni deja contre-passes), dans la transaction `client`. Rend les
+ * contre-passations inserees. Un mouvement jamais recu par le stock est
+ * contre-passe quand meme : les deux lignes restent visibles dans Stock
+ * SAV avec leur etat d'envoi, rien n'est cache.
+ */
+async function contrePasserSaisie(client, { renvoiId = null, retourId = null, commentaire }) {
+    const { rows: vivants } = await client.query(
+        `SELECT m.* FROM mouvements_sav m
+           LEFT JOIN mouvements_sav cp ON cp.annule_uuid = m.uuid
+          WHERE m.type <> $3 AND cp.id IS NULL
+            AND (($1::int IS NOT NULL AND m.renvoi_id = $1) OR ($2::int IS NOT NULL AND m.retour_id = $2))
+          ORDER BY m.id`,
+        [renvoiId, retourId, TYPE_CONTRE_PASSATION]
+    );
+    const ecrites = [];
+    for (const orig of vivants) {
+        const { rows } = await client.query(
+            `INSERT INTO mouvements_sav
+                    (type, variete, produit, product_id, variation_id, grammage, quantite,
+                     grammes, reference, commande_id, saisi_par, annule_uuid, commentaire,
+                     renvoi_id, retour_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+             ON CONFLICT DO NOTHING
+             RETURNING *`,
+            [TYPE_CONTRE_PASSATION, orig.variete, orig.produit, orig.product_id, orig.variation_id,
+             orig.grammage, orig.quantite, orig.grammes, orig.reference, orig.commande_id,
+             UTILISATEUR_SAV, orig.uuid, commentaire, renvoiId, retourId]
+        );
+        if (rows[0]) ecrites.push({ ...rows[0], type_annule: orig.type });
+    }
+    if (ecrites.length > 0 && ecrites[0].commande_id) {
+        const grammes = ecrites.reduce((s, l) => s + (l.grammes ?? 0), 0);
+        await journaliser(client, {
+            commandeId: ecrites[0].commande_id, commandeNumero: ecrites[0].reference,
+            action: 'mouvement_stock', motif: TYPE_CONTRE_PASSATION,
+            detail: `Contre-passation : ${ecrites.length} ligne${ecrites.length > 1 ? 's' : ''}, ${grammes} g — ${commentaire}`,
+        });
+    }
+    return ecrites;
+}
+
+/** Les lignes qui ne sont pas encore parties vers le stock, envoyees. */
+async function envoyerLignesStock(lignes) {
+    const resultats = [];
+    for (const l of lignes) resultats.push(l.envoi_statut === 'envoye' ? l : await envoyerEtNoter(l));
+    return resultats.map((m) => presenterMouvement(m));
+}
+
 /**
  * GET /api/renvois?q=… — le tableau, trie par date de renvoi decroissante.
  *
@@ -2715,7 +2890,11 @@ app.get('/api/renvois', exigerSession, async (req, res) => {
             `SELECT r.id, r.client_id, cl.nom AS client_nom,
                     r.client_nom AS nom_libre,
                     r.commande_numero, r.transporteur, r.produits, r.cause,
-                    r.date_renvoi, r.traite
+                    r.date_renvoi, r.traite, r.lignes,
+                    (SELECT count(*)::int FROM mouvements_sav m
+                      WHERE m.renvoi_id = r.id AND m.type <> '${TYPE_CONTRE_PASSATION}'
+                        AND NOT EXISTS (SELECT 1 FROM mouvements_sav cp WHERE cp.annule_uuid = m.uuid))
+                        AS nb_mouvements
                FROM renvois r
                LEFT JOIN clients cl ON cl.id = r.client_id
               WHERE $2::boolean
@@ -2817,38 +2996,109 @@ async function verifierFiche(clientId) {
  * libre), transporteur, cause. `traite` n'est PAS accepte a la creation :
  * une nouvelle ligne nait non traitee, c'est le DEFAULT de la base.
  */
-app.post('/api/renvois', exigerSession, express.json({ limit: '16kb' }), async (req, res) => {
-    const { erreur, champs } = normaliserRenvoi(req.body ?? {});
+app.post('/api/renvois', exigerSession, express.json({ limit: '32kb' }), async (req, res) => {
+    const corps = req.body ?? {};
+    const { erreur, champs } = normaliserRenvoi(corps);
     if (erreur) return res.status(400).json({ erreur });
-    if (!('produits' in champs)) {
+    // Les produits STRUCTURES (partie 3) : avec eux, `produits` est genere
+    // et les mouvements suivent. Sans eux (commande inconnue du CRM), le
+    // texte libre reste possible, sans mouvement — comme avant.
+    const structure = Array.isArray(corps.lignes) && corps.lignes.length > 0;
+    let lignes = [];
+    if (structure) {
+        const n = normaliserLignesProduits(corps.lignes);
+        if (!n.ok) return res.status(400).json({ erreur: n.erreur });
+        lignes = n.lignes;
+    } else if (!('produits' in champs)) {
         return res.status(400).json({ erreur: 'les produits renvoyés sont obligatoires' });
     }
     if (!('date_renvoi' in champs)) {
         return res.status(400).json({ erreur: 'la date de renvoi est obligatoire' });
     }
+    const uuid = typeof corps.uuid === 'string' && FORME_UUID.test(corps.uuid) ? corps.uuid.toLowerCase() : null;
+    if (structure && !uuid) return res.status(400).json({ erreur: 'identifiant de saisie manquant' });
 
     try {
         if (!(await verifierFiche(champs.client_id ?? null))) {
             return res.status(400).json({ erreur: 'fiche client introuvable' });
         }
+        // Des produits structures exigent une commande connue du CRM (le
+        // mouvement « Renvoi colis perdu » porte la commande), payee.
+        let commande = null;
+        let pretes = [];
+        if (structure) {
+            commande = await commandePourStock(champs.commande_numero);
+            if (!commande) {
+                return res.status(400).json({ erreur: 'Commande introuvable dans le CRM : saisissez les produits en texte, sans mouvement de stock.' });
+            }
+            if (commande.crm && !stockAutorise(commande.crm.code)) {
+                return res.status(409).json({ erreur: messageNoteSeule(commande.crm.code), crm: commande.crm });
+            }
+            const p = await preparerLignesStock(lignes);
+            if (!p.ok) return res.status(400).json({ erreur: p.erreur });
+            pretes = p.lignes;
+            champs.produits = texteProduits(lignes);
+        }
 
-        const { rows } = await pool.query(
-            `INSERT INTO renvois
-                    (client_id, client_nom, commande_numero, transporteur,
-                     produits, cause, date_renvoi)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             RETURNING id`,
-            [champs.client_id ?? null, champs.client_nom ?? null,
-             champs.commande_numero ?? null, champs.transporteur ?? null,
-             champs.produits, champs.cause ?? null, champs.date_renvoi]
-        );
+        const client = await pool.connect();
+        let id;
+        let deja = false;
+        let mouvements = [];
+        try {
+            await client.query('BEGIN');
+            const { rows } = await client.query(
+                `INSERT INTO renvois
+                        (client_id, client_nom, commande_numero, transporteur,
+                         produits, cause, date_renvoi, uuid, lignes)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 ON CONFLICT (uuid) WHERE uuid IS NOT NULL DO NOTHING
+                 RETURNING id`,
+                [champs.client_id ?? null, champs.client_nom ?? null,
+                 champs.commande_numero ?? null, champs.transporteur ?? null,
+                 champs.produits, champs.cause ?? null, champs.date_renvoi,
+                 uuid, structure ? JSON.stringify(lignes) : null]
+            );
+            if (rows[0]) {
+                id = rows[0].id;
+            } else {
+                // Nouvel essai : la ligne est deja la, on la retrouve.
+                deja = true;
+                const { rows: existante } = await client.query(`SELECT id FROM renvois WHERE uuid = $1`, [uuid]);
+                id = existante[0]?.id;
+            }
+            if (structure && id) {
+                mouvements = await ecrireMouvementsSaisie(client, {
+                    type: 'renvoi_colis_perdu', lignes: pretes, uuidBase: uuid, commande,
+                    renvoiId: id, commentaire: `Renvoi n° ${id}${champs.cause ? ` — ${champs.cause}` : ''}`,
+                });
+                if (deja) {
+                    // Les lignes deja en base, pour renvoyer celles en echec.
+                    const { rows: toutes } = await client.query(
+                        `SELECT * FROM mouvements_sav WHERE renvoi_id = $1 AND type <> $2 ORDER BY id`,
+                        [id, TYPE_CONTRE_PASSATION]);
+                    mouvements = toutes;
+                }
+            }
+            await client.query('COMMIT');
+        } catch (err) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw err;
+        } finally {
+            client.release();
+        }
 
-        // La base d'abord, le Sheet ensuite : l'INSERT est acquis, le
-        // relais peut echouer sans rien defaire.
-        const ligne = await lireRenvoiPourSheet(rows[0].id);
-        const sheetOk = ligne !== null && await relayerRenvoiSheet(
-            URL_WEBHOOK_RENVOI_CREER, corpsRenvoiSheet(ligne), 'création');
-        res.status(201).json({ ok: true, id: rows[0].id, sheet_ok: sheetOk });
+        // La base d'abord, le Sheet et le stock ensuite : l'INSERT est
+        // acquis, un relais peut echouer sans rien defaire.
+        // Sur un nouvel essai, le Sheet a deja eu sa ligne (ou son echec a
+        // ete signale la premiere fois) : null = rien a dire.
+        let sheetOk = null;
+        if (!deja) {
+            const ligne = await lireRenvoiPourSheet(id);
+            sheetOk = ligne !== null && await relayerRenvoiSheet(
+                URL_WEBHOOK_RENVOI_CREER, corpsRenvoiSheet(ligne), 'création');
+        }
+        const envoyes = await envoyerLignesStock(mouvements);
+        res.status(deja ? 200 : 201).json({ ok: true, id, deja, sheet_ok: sheetOk, mouvements: envoyes });
     } catch (err) {
         console.error('[renvois] creation impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
@@ -2865,16 +3115,31 @@ app.post('/api/renvois', exigerSession, express.json({ limit: '16kb' }), async (
  * normaliserRenvoi() : rien d'autre ne peut passer, et les valeurs
  * voyagent toutes en parametres.
  */
-app.patch('/api/renvois/:id', exigerSession, express.json({ limit: '16kb' }), async (req, res) => {
+app.patch('/api/renvois/:id', exigerSession, express.json({ limit: '32kb' }), async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
         return res.status(400).json({ erreur: 'identifiant invalide' });
     }
-
-    const { erreur, champs } = normaliserRenvoi(req.body ?? {});
+    const corps = req.body ?? {};
+    const { erreur, champs } = normaliserRenvoi(corps);
     if (erreur) return res.status(400).json({ erreur });
+    // Des produits structures (partie 3) : les anciens mouvements du renvoi
+    // sont contre-passes, les nouveaux crees. `lignes: []` (retour au texte
+    // libre) contre-passe seulement.
+    const avecLignes = Array.isArray(corps.lignes);
+    let lignes = [];
+    if (avecLignes) {
+        const n = normaliserLignesProduits(corps.lignes);
+        if (!n.ok) return res.status(400).json({ erreur: n.erreur });
+        lignes = n.lignes;
+    }
+    const uuid = typeof corps.uuid === 'string' && FORME_UUID.test(corps.uuid) ? corps.uuid.toLowerCase() : null;
+    if (avecLignes && lignes.length > 0 && !uuid) return res.status(400).json({ erreur: 'identifiant de saisie manquant' });
+    if (avecLignes && lignes.length === 0 && !('produits' in champs)) {
+        return res.status(400).json({ erreur: 'les produits renvoyés sont obligatoires' });
+    }
     const noms = Object.keys(champs);
-    if (noms.length === 0) {
+    if (noms.length === 0 && !avecLignes) {
         return res.status(400).json({ erreur: 'aucun champ a modifier' });
     }
     // client_id et client_nom se modifient ENSEMBLE — l'exclusivite de
@@ -2896,7 +3161,8 @@ app.patch('/api/renvois/:id', exigerSession, express.json({ limit: '16kb' }), as
         // cle et la nouvelle en valeurs.
         const avant = await pool.query(
             `SELECT commande_numero AS cle_commande,
-                    to_char(date_renvoi, 'YYYY-MM-DD') AS cle_date
+                    to_char(date_renvoi, 'YYYY-MM-DD') AS cle_date,
+                    commande_numero, cause
                FROM renvois WHERE id = $1`,
             [id]
         );
@@ -2904,11 +3170,48 @@ app.patch('/api/renvois/:id', exigerSession, express.json({ limit: '16kb' }), as
             return res.status(404).json({ erreur: 'renvoi introuvable' });
         }
 
-        const affectations = noms.map((nom, i) => `${nom} = $${i + 2}`).join(', ');
-        await pool.query(
-            `UPDATE renvois SET ${affectations} WHERE id = $1`,
-            [id, ...noms.map((nom) => champs[nom])]
-        );
+        let commande = null;
+        let pretes = [];
+        if (avecLignes && lignes.length > 0) {
+            commande = await commandePourStock(champs.commande_numero ?? avant.rows[0].commande_numero);
+            if (!commande) {
+                return res.status(400).json({ erreur: 'Commande introuvable dans le CRM : saisissez les produits en texte, sans mouvement de stock.' });
+            }
+            if (commande.crm && !stockAutorise(commande.crm.code)) {
+                return res.status(409).json({ erreur: messageNoteSeule(commande.crm.code), crm: commande.crm });
+            }
+            const p = await preparerLignesStock(lignes);
+            if (!p.ok) return res.status(400).json({ erreur: p.erreur });
+            pretes = p.lignes;
+            champs.produits = texteProduits(lignes);
+        }
+        if (avecLignes) champs.lignes = lignes.length > 0 ? JSON.stringify(lignes) : null;
+
+        const client = await pool.connect();
+        let nouveaux = [];
+        try {
+            await client.query('BEGIN');
+            const cles = Object.keys(champs);
+            const affectations = cles.map((nom, i) => `${nom} = $${i + 2}`).join(', ');
+            await client.query(`UPDATE renvois SET ${affectations} WHERE id = $1`, [id, ...cles.map((nom) => champs[nom])]);
+            if (avecLignes) {
+                const cp = await contrePasserSaisie(client, { renvoiId: id, commentaire: `Renvoi n° ${id} modifié` });
+                nouveaux.push(...cp);
+                if (lignes.length > 0) {
+                    const cause = champs.cause ?? avant.rows[0].cause;
+                    nouveaux.push(...await ecrireMouvementsSaisie(client, {
+                        type: 'renvoi_colis_perdu', lignes: pretes, uuidBase: uuid, commande,
+                        renvoiId: id, commentaire: `Renvoi n° ${id}${cause ? ` — ${cause}` : ''}`,
+                    }));
+                }
+            }
+            await client.query('COMMIT');
+        } catch (err) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw err;
+        } finally {
+            client.release();
+        }
 
         // La ligne COMPLETE apres coup : le PATCH est partiel — la case
         // « traite » n'envoie qu'un champ — mais le Sheet recoit toujours
@@ -2916,9 +3219,10 @@ app.patch('/api/renvois/:id', exigerSession, express.json({ limit: '16kb' }), as
         const ligne = await lireRenvoiPourSheet(id);
         const sheetOk = ligne !== null && await relayerRenvoiSheet(
             URL_WEBHOOK_RENVOI_MODIFIER,
-            { ...avant.rows[0], ...corpsRenvoiSheet(ligne) },
+            { cle_commande: avant.rows[0].cle_commande, cle_date: avant.rows[0].cle_date, ...corpsRenvoiSheet(ligne) },
             'modification');
-        res.json({ ok: true, id, sheet_ok: sheetOk });
+        const envoyes = await envoyerLignesStock(nouveaux);
+        res.json({ ok: true, id, sheet_ok: sheetOk, mouvements: envoyes });
     } catch (err) {
         console.error('[renvois] modification impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
@@ -2938,17 +3242,36 @@ app.delete('/api/renvois/:id', exigerSession, async (req, res) => {
     }
 
     try {
-        const { rows } = await pool.query(
-            `DELETE FROM renvois WHERE id = $1
-          RETURNING commande_numero AS cle_commande,
-                    to_char(date_renvoi, 'YYYY-MM-DD') AS cle_date`, [id]
-        );
-        if (rows.length === 0) {
-            return res.status(404).json({ erreur: 'renvoi introuvable' });
+        // Les mouvements du renvoi sont contre-passes dans la meme
+        // transaction que la suppression (partie 3) : rien n'est efface
+        // cote stock, une ligne de sens oppose est ajoutee.
+        const client = await pool.connect();
+        let cles;
+        let cp = [];
+        try {
+            await client.query('BEGIN');
+            cp = await contrePasserSaisie(client, { renvoiId: id, commentaire: `Renvoi n° ${id} supprimé` });
+            const { rows } = await client.query(
+                `DELETE FROM renvois WHERE id = $1
+              RETURNING commande_numero AS cle_commande,
+                        to_char(date_renvoi, 'YYYY-MM-DD') AS cle_date`, [id]
+            );
+            if (rows.length === 0) {
+                await client.query('ROLLBACK');
+                return res.status(404).json({ erreur: 'renvoi introuvable' });
+            }
+            cles = rows[0];
+            await client.query('COMMIT');
+        } catch (err) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw err;
+        } finally {
+            client.release();
         }
         const sheetOk = await relayerRenvoiSheet(
-            URL_WEBHOOK_RENVOI_SUPPRIMER, rows[0], 'suppression');
-        res.json({ ok: true, sheet_ok: sheetOk });
+            URL_WEBHOOK_RENVOI_SUPPRIMER, cles, 'suppression');
+        const envoyes = await envoyerLignesStock(cp);
+        res.json({ ok: true, sheet_ok: sheetOk, mouvements: envoyes });
     } catch (err) {
         console.error('[renvois] suppression impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
@@ -5406,6 +5729,11 @@ app.get('/api/commandes/client', exigerSession, async (req, res) => {
         );
         if (rows.length === 0) return res.json({ trouvee: false, numero });
         const o = rows[0];
+        // Les produits de fleur de la commande et son statut CRM (partie 3 :
+        // « reprendre les produits de la commande », et la regle stock /
+        // statut). Une lecture locale de plus, toujours sans webhook.
+        const pourStock = await lireCommandePourStock(o.id);
+        const enrichie = await lireCommandeEnrichie(o.id);
         res.json({
             trouvee: true,
             numero,
@@ -5414,6 +5742,9 @@ app.get('/api/commandes/client', exigerSession, async (req, res) => {
             date_commande: o.date_commande,
             client_id: o.client_id,
             client_nom: o.client_nom,
+            lignes: (pourStock?.lignes ?? []).filter((l) => l.grammage !== null)
+                .map((l) => ({ variete: l.variete, grammage: l.grammage, quantite: l.quantite })),
+            crm: enrichie ? { code: enrichie.crm.code, texte: enrichie.crm.texte, ton: enrichie.crm.ton } : null,
         });
     } catch (err) {
         console.error('[commandes] client par numero impossible :', err.message);
