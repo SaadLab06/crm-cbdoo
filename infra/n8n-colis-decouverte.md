@@ -897,3 +897,81 @@ plus `maj_le` qui l'accompagne) : il ne touche ni au statut, ni au
 client, ni a la date. Un colis Chronopost ou GLS decouvert reste
 `en_cours` pour toujours tant que le workflow de polling n'est pas en
 place.
+
+---
+
+## Correctif du 29/09/2026 — plusieurs numeros de suivi par commande
+
+**Le cas.** 457103 : deux numeros dans les notes Woo, XS485343628FR
+(etiquette jamais scannee) puis XS485344668FR (etiquette reimprimee,
+livree). Le workflow decouvrait le premier, jamais le second : le noeud
+« Commandes sans colis » ecartait toute commande qui avait DEJA une ligne
+`colis`. Le CRM ne suivait donc que le fantome — « Pas expedie », fausse
+alerte de retard, jamais Terminee.
+
+**Ce que fait deja le workflow, sans changement :** « Extraire les
+numeros » rend UN item par numero trouve (deduplique par
+transporteur|numero) et « Inserer les colis » insere chacun avec
+`ON CONFLICT (commande_id, transporteur, numero_suivi) DO NOTHING`. Plusieurs
+numeros presents DES LA PREMIERE lecture font donc deja plusieurs lignes
+colis. Le polling (`n8n-colis-polling`) interroge chaque ligne colis
+separement. La tache de livraison (`n8n-tache-livraison`) fait
+`DISTINCT ON (v.commande_id)` : une seule tache par commande, quel que soit
+le nombre de colis. Rien a changer la.
+
+**UN SEUL noeud change : Postgres « Commandes sans colis » (2.2).**
+Remplacer le bloc
+
+```sql
+   AND NOT EXISTS (
+       SELECT 1 FROM colis c WHERE c.commande_id = cmd.id
+   )
+```
+
+par
+
+```sql
+   -- PLUSIEURS NUMEROS DE SUIVI (correctif du 29/09/2026, cas 457103 :
+   -- etiquette reimprimee, XS485343628FR jamais scanne, XS485344668FR
+   -- livre). Le premier numero etait decouvert, le second jamais : une
+   -- commande qui a deja un colis ne ressortait plus. DESORMAIS : une
+   -- commande dont AUCUN colis n'a ete scanne (tous en_cours, sans code
+   -- ou avec un code « pas encore parti » DC / PREADVICE) est relue
+   -- chaque heure tant qu'elle a moins de 35 jours ; un nouveau numero
+   -- dans les notes fait une ligne colis de plus, les anciens sont
+   -- proteges par le ON CONFLICT DO NOTHING de l'insertion. Des qu'un
+   -- colis est scanne, la commande ne ressort plus.
+   AND NOT EXISTS (
+       SELECT 1 FROM colis c
+        WHERE c.commande_id = cmd.id
+          AND (c.statut <> 'en_cours'
+               OR (c.dernier_code IS NOT NULL
+                   AND upper(c.dernier_code) NOT IN ('DC', 'PREADVICE')))
+   )
+   AND (NOT EXISTS (SELECT 1 FROM colis c WHERE c.commande_id = cmd.id)
+        OR cmd.date_commande > now() - interval '35 days')
+```
+
+Le reste du noeud (statut completed, borne de mise en service, regle
+d'ordre LPC, `tracking IS NULL`, ORDER BY, LIMIT 50) ne bouge pas. Le JSON
+du depot est a jour.
+
+**Ce que ca coute.** Une commande completed dont aucun colis n'est scanne
+ressort chaque heure jusqu'a ce qu'un colis soit scanne, ou 35 jours : un
+appel `orders/{id}/notes` par heure et par commande dans ce cas — une
+dizaine de commandes au plus (les PREADVICE du releve du 24/09), dans le
+plafond de 50. Une commande dont le premier colis est scanne ne ressort
+jamais.
+
+**Cote CRM (code, meme commit) :** le statut CRM, le retard d'expedition et
+l'onglet Transporteur prennent le MEILLEUR colis de la commande —
+livre > relais > acheminement > incident > pas scanne
+(`statut-commande.js`, `meilleurColis`) ; les autres numeros restent
+lisibles, barres, sous le numero suivi. Un numero jamais scanne a cote
+d'un colis scanne n'est plus un retard.
+
+**Verifier.** Apres import : sur 457103, l'execution suivante insere
+XS485344668FR (Executions → « Inserer les colis » rend une ligne) ; au
+polling suivant la ligne passe livre ; dans le CRM la commande est
+Terminee et n'est plus dans Transporteur. Requete DBeaver :
+`SELECT * FROM colis WHERE commande_id = '457103';` → deux lignes.

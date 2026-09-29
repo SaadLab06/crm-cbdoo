@@ -361,6 +361,45 @@ export function codeDitNonScanne(transporteur, code) {
 }
 
 /**
+ * PLUSIEURS NUMEROS DE SUIVI (partie 5, 29/09/2026). Une commande peut
+ * avoir plusieurs lignes `colis` — etiquette reimprimee (457103 :
+ * XS485343628FR jamais scanne, XS485344668FR livre). Le statut CRM et
+ * l'onglet Transporteur prennent le MEILLEUR etat de tous ses colis :
+ *   livre > relais > acheminement > incident > pas scanne
+ * — un numero jamais scanne alors qu'un autre l'est n'est pas un retard.
+ * L'incident passe apres l'acheminement : quand une etiquette a ete
+ * reimprimee, c'est le colis qui bouge qui compte, pas le fantome.
+ *
+ * `k` : une ligne colis { transporteur, statut (etat), dernier_code }.
+ * Rend le rang (0 = le meilleur).
+ */
+export function rangColis(k) {
+    if (!k) return 99;
+    const t = k.transporteur;
+    const code = codeNormalise(k.dernier_code);
+    const etat = k.statut ?? k.etat ?? null;
+    if (etat === 'livre' || codeDitLivre(t, code)) return 0;
+    if (code !== null && codesDe(t).relais.includes(code)) return 1;
+    if (etat === 'anomalie' || etat === 'clos' || (code !== null && codesDe(t).incident.includes(code))) return 3;
+    if (code === null || codeDitNonScanne(t, code)) return 4;
+    return 2;   // acheminement, notification, code inconnu : ca bouge
+}
+
+/** Le meilleur colis d'une liste (rangColis), null si la liste est vide.
+ *  A rang egal, le plus recemment mis a jour. */
+export function meilleurColis(liste) {
+    let meilleur = null;
+    for (const k of liste ?? []) {
+        if (meilleur === null) { meilleur = k; continue; }
+        const r = rangColis(k) - rangColis(meilleur);
+        if (r < 0 || (r === 0 && new Date(k.maj_le ?? k.dernier_evenement_le ?? 0) > new Date(meilleur.maj_le ?? meilleur.dernier_evenement_le ?? 0))) {
+            meilleur = k;
+        }
+    }
+    return meilleur;
+}
+
+/**
  * Le statut d'un colis de vue_colis, enrichi par le serveur (ligne
  * /api/colis + les colonnes de la commande : statut, date_paiement,
  * date_commande, pays, mode_livraison, transporteur).

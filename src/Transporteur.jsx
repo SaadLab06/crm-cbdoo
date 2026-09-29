@@ -263,6 +263,11 @@ function Ligne({ colis, surOuvrirFiche, surOuvrirCommande, surBasculerEcarte }) 
 
             <Td style={styles.mono}>
                 {colis.numero_suivi ?? <span style={styles.absent}>—</span>}
+                {/* Plusieurs numeros (etiquette reimprimee, partie 5) : la
+                    ligne suit le meilleur, les autres restent lisibles. */}
+                {(colis.numeros_suivi ?? []).filter((n) => n !== colis.numero_suivi).map((n) => (
+                    <div key={n} style={styles.autreNumero}>{n}</div>
+                ))}
             </Td>
 
             <Td>
@@ -324,6 +329,7 @@ const styles = {
     // que le reste, sans etre une alerte.
     age: { font: `600 14px ${font}`, whiteSpace: 'nowrap' },
     absent: { font: `400 13px ${font}`, color: C.soft, fontStyle: 'italic' },
+    autreNumero: { font: `11.5px ${mono}`, color: C.soft, textDecoration: 'line-through' },
     lien: {
         background: 'none', border: 0, padding: 0, cursor: 'pointer',
         font: `600 14px ${font}`, color: C.forest, textAlign: 'left',

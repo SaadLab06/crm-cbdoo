@@ -50,6 +50,7 @@ import {
     enrichirCommande, calculerStatutColis, libelleMotifProbleme,
     statutColisParCode as statutColisParCodeServeur,
     STATUTS_CRM_SANS_STOCK, stockAutorise, messageNoteSeule,
+    meilleurColis, rangColis,
 } from './statut-commande.js';
 
 const RACINE = path.dirname(fileURLToPath(import.meta.url));
@@ -680,13 +681,18 @@ app.get('/api/colis', exigerSession, async (req, res) => {
                -- de ligne : LEFT JOIN, colonnes a NULL.
                LEFT JOIN colis ci ON ci.commande_id = v.commande_id
                                  AND ci.numero_suivi = v.numero_suivi
-              WHERE v.etat <> 'livre'
+              -- TOUS les etats, livre compris : c'est APRES, une fois les
+              -- colis d'une meme commande regroupes (partie 5), qu'on ecarte
+              -- les commandes dont le meilleur colis est livre — sinon un
+              -- numero jamais scanne a cote d'un colis livre (etiquette
+              -- reimprimee, 457103) ferait une fausse alerte.
+              WHERE
                 -- LE FILTRE J+15. L'AGE SE CALCULE SUR
                 -- COALESCE(expedie_le, date_commande), jamais sur expedie_le
                 -- seul : il est RECALCULE depuis evenements_woo, purge a 30
                 -- jours, donc NULL sur les plus vieux colis, et « NULL > x »
                 -- vaut UNKNOWN. date_commande est NOT NULL et immuable.
-                AND ($2::boolean
+                ($2::boolean
                      OR COALESCE(v.expedie_le, cmd.date_commande)
                         > now() - interval '15 days')
               ORDER BY COALESCE(v.expedie_le, cmd.date_commande) ASC, v.commande_id
@@ -694,9 +700,28 @@ app.get('/api/colis', exigerSession, async (req, res) => {
             [LIMITE_COLIS, avecAnciens]
         );
 
+        // UN SEUL COLIS PAR COMMANDE : LE MEILLEUR (partie 5, 29/09/2026).
+        // Une etiquette reimprimee fait deux lignes colis ; l'onglet montre
+        // celle qui bouge, et liste les autres numeros a cote.
+        const parCommande = new Map();
+        for (const k of rows) {
+            const groupe = parCommande.get(k.commande_id) ?? [];
+            groupe.push(k);
+            parCommande.set(k.commande_id, groupe);
+        }
+        const meilleurs = [];
+        for (const groupe of parCommande.values()) {
+            const k = meilleurColis(groupe.map((x) => ({ ...x, statut: x.etat })));
+            const choisi = groupe.find((x) => x === k || (x.numero_suivi === k.numero_suivi && x.transporteur === k.transporteur)) ?? groupe[0];
+            meilleurs.push({
+                ...choisi,
+                numeros_suivi: groupe.map((x) => x.numero_suivi).filter(Boolean),
+            });
+        }
+
         // LE STATUT DE CHAQUE COLIS (lot E1/E2), calcule ici et non a
         // l'ecran : la meme regle sert au tri et aux compteurs.
-        const colis = rows.map((k) => {
+        const colis = meilleurs.map((k) => {
             const st = calculerStatutColis({
                 ...k,
                 mode_livraison: k.mode_livraison,
@@ -712,10 +737,10 @@ app.get('/api/colis', exigerSession, async (req, res) => {
                 source: 'colis',
             };
         })
-            // Livre selon le CODE du transporteur (RI, D) alors que la
-            // ligne colis est encore en_cours : l'onglet ne montre que les
-            // colis en cours, il n'attend pas que n8n rattrape la base.
-            .filter((k) => k.statut_colis.code !== 'livre');
+            // Livre — ligne colis 'livre', ou le CODE du transporteur (RI, D)
+            // alors que la ligne est encore en_cours : l'onglet ne montre
+            // que les colis en cours, il n'attend pas que n8n rattrape.
+            .filter((k) => k.etat !== 'livre' && k.statut_colis.code !== 'livre');
 
         // LES EXPEDITIONS EN RETARD SANS COLIS (E1, « Retard expedition ») :
         // une commande payee qui aurait du partir et que le transporteur
@@ -4165,11 +4190,16 @@ const CODES_STATUT_CRM = new Set(STATUTS_CRM.map((s) => s.code));
 const SQL_COLONNES_STATUT_CRM = `
                     crm.validee_le, crm.validee_par,
                     crm.probleme_motif, crm.probleme_detail, crm.probleme_le,
-                    col.transporteur AS colis_transporteur, col.statut AS colis_etat,
-                    col.dernier_code AS colis_dernier_code,
-                    col.dernier_label AS colis_dernier_label,
-                    col.dernier_evenement_le AS colis_dernier_evenement_le,
-                    col.numero_suivi AS colis_numero_suivi,
+                    -- TOUS les colis de la commande (partie 5, 29/09/2026) :
+                    -- poserCrm en retient le MEILLEUR (statut-commande.js,
+                    -- meilleurColis) et pose colis_transporteur, colis_etat...
+                    (SELECT json_agg(json_build_object(
+                                'transporteur', k.transporteur, 'statut', k.statut,
+                                'dernier_code', k.dernier_code, 'dernier_label', k.dernier_label,
+                                'dernier_evenement_le', k.dernier_evenement_le,
+                                'numero_suivi', k.numero_suivi, 'maj_le', k.maj_le)
+                            ORDER BY k.maj_le DESC)
+                       FROM colis k WHERE k.commande_id = o.id) AS colis_tous,
                     o.livre_confirme_le,
                     (SELECT min(e.recu_le) FROM evenements_woo e
                       WHERE e.commande_woo = o.id
@@ -4183,12 +4213,7 @@ const SQL_COLONNES_STATUT_CRM = `
                       WHERE e.commande_woo = o.id
                         AND e.payload->>'status' IN ('completed', 'lpc_transit')) AS expedie_le`;
 const SQL_JOINTURES_STATUT_CRM = `
-               LEFT JOIN commandes_crm crm ON crm.commande_id = o.id
-               LEFT JOIN LATERAL (
-                   SELECT k.transporteur, k.statut, k.dernier_code, k.dernier_label,
-                          k.dernier_evenement_le, k.numero_suivi
-                     FROM colis k WHERE k.commande_id = o.id
-                    ORDER BY k.maj_le DESC LIMIT 1) col ON true`;
+               LEFT JOIN commandes_crm crm ON crm.commande_id = o.id`;
 
 /**
  * L'adresse de livraison, le telephone et la note client d'un lot de
@@ -4261,6 +4286,22 @@ async function detailsLivraison(ids) {
 
 /** Une ligne de commande + son enrichissement CRM, prete pour l'ecran. */
 function poserCrm(o, maintenant) {
+    // Le MEILLEUR colis de la commande (partie 5) : c'est lui que le
+    // statut CRM, le retard d'expedition et la ligne regardent. Les autres
+    // numeros restent listes (colis_numeros) pour l'ecran.
+    const tous = Array.isArray(o.colis_tous) ? o.colis_tous : [];
+    const k = meilleurColis(tous);
+    const { colis_tous: _tous, ...reste } = o;
+    Object.assign(reste, {
+        colis_transporteur: k?.transporteur ?? null,
+        colis_etat: k?.statut ?? null,
+        colis_dernier_code: k?.dernier_code ?? null,
+        colis_dernier_label: k?.dernier_label ?? null,
+        colis_dernier_evenement_le: k?.dernier_evenement_le ?? null,
+        colis_numero_suivi: k?.numero_suivi ?? null,
+        colis_numeros: tous.map((x) => x.numero_suivi).filter(Boolean),
+    });
+    o = reste;
     return {
         ...o,
         paiement_court: libellePaiement(o.paiement).court,
