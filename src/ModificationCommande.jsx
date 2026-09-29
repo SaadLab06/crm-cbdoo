@@ -32,6 +32,9 @@ const MOTIFS_AJOUT = [
     { code: 'echange_envoi', texte: 'Échange' },
 ];
 const QUANTITE_MAX = 20;
+const GRAMMES_LIBRES_MAX = 500;   // meme garde-fou que le serveur
+// La valeur du <select> de poids qui ouvre la saisie en grammes (partie 1.1).
+const POIDS_LIBRE = 'libre';
 const nouvelUuid = () => (globalThis.crypto?.randomUUID
     ? globalThis.crypto.randomUUID()
     : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
@@ -91,7 +94,7 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
     for (const a of ajouts) {
         if (!a.variete || !a.grammage) continue;
         lignes.push({ action: 'ajouter', motif: a.motif, variete: a.variete,
-                      grammage: a.grammage, quantite: a.quantite });
+                      grammage: a.grammage, quantite: a.quantite, libre: a.libre === true });
     }
     const note = redigerNoteModification(lignes, commentaire);
 
@@ -103,7 +106,8 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
         }
         for (const a of ajouts) {
             if (!a.variete) return 'Choisissez un produit.';
-            if (!a.grammage) return `${a.variete} : choisissez un poids.`;
+            if (!a.grammage) return `${a.variete} : ${a.libre ? 'poids en g' : 'choisissez un poids'}.`;
+            if (a.libre && a.grammage > GRAMMES_LIBRES_MAX) return `${a.variete} : au plus ${GRAMMES_LIBRES_MAX} g`;
             if (!Number.isInteger(a.quantite) || a.quantite < 1 || a.quantite > QUANTITE_MAX) return `${a.variete} : 1 à ${QUANTITE_MAX}`;
         }
         if (note === null) return null;   // rien : le bouton reste gris, sans phrase
@@ -205,12 +209,23 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
                     ) : (
                         <>
                             <span style={styles.produit}>{a.variete}</span>
-                            <select value={a.grammage ?? ''} disabled={enCours}
-                                onChange={(e) => majAjout(a.id, { grammage: parseInt(e.target.value, 10) || null })}
+                            {/* Un palier du site, ou « libre » : les grammes
+                                tapes a la main (3 g de GELATO). */}
+                            <select value={a.libre ? POIDS_LIBRE : (a.grammage ?? '')} disabled={enCours}
+                                onChange={(e) => (e.target.value === POIDS_LIBRE
+                                    ? majAjout(a.id, { libre: true, grammage: null })
+                                    : majAjout(a.id, { libre: false, grammage: parseInt(e.target.value, 10) || null }))}
                                 style={styles.liste} aria-label="Poids">
                                 <option value="">g</option>
                                 {(entreeDe(a.variete)?.poids ?? []).map((g) => <option key={g} value={g}>{g} g</option>)}
+                                <option value={POIDS_LIBRE}>libre</option>
                             </select>
+                            {a.libre && (
+                                <input type="number" min="1" max={GRAMMES_LIBRES_MAX} step="1" value={a.grammage ?? ''}
+                                    disabled={enCours} autoFocus placeholder="g"
+                                    onChange={(e) => majAjout(a.id, { grammage: parseInt(e.target.value, 10) || null })}
+                                    style={styles.nombre} aria-label="Grammes" />
+                            )}
                             <input type="number" min="1" max={QUANTITE_MAX} step="1" value={a.quantite}
                                 disabled={enCours}
                                 onChange={(e) => majAjout(a.id, { quantite: parseInt(e.target.value, 10) })}
@@ -236,7 +251,7 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
                 <div style={styles.ligne}>
                     <button type="button" disabled={enCours || !catalogue || catalogue.length === 0}
                         onClick={() => setAjouts([...ajouts, {
-                            id: nouvelUuid(), variete: '', recherche: '', grammage: null, quantite: 1, motif: 'cadeau_ajout',
+                            id: nouvelUuid(), variete: '', recherche: '', grammage: null, quantite: 1, motif: 'cadeau_ajout', libre: false,
                         }])}
                         style={styles.pastille}
                     >+ Ajouter</button>

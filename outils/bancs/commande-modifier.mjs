@@ -85,6 +85,18 @@ dit('une note vide LEVE une erreur (rien a ecrire)',
 dit('une note absente LEVE une erreur',
     leve(() => construire('', { commande_id: '1', retirer: ['1'] })));
 
+// Le mode 'remplacer' (29/09/2026, crayon « Note client ») : la note
+// DEVIENT customer_note, l'ancienne disparait, une note vide efface.
+dit('mode remplacer : la note remplace l ancienne',
+    construire('Livrer avant vendredi.', { commande_id: '1', note: 'Sonner deux fois.', mode: 'remplacer' }).customer_note
+        === 'Sonner deux fois.');
+dit('mode remplacer : une note vide EFFACE customer_note, sans erreur',
+    construire('Livrer avant vendredi.', { commande_id: '1', note: '', mode: 'remplacer' }).customer_note === '');
+dit('mode inconnu = ajouter (la note s ajoute)',
+    construire('A.', { commande_id: '1', note: 'B.', mode: 'ecraser' }).customer_note === 'A.\nB.');
+dit('mode ajouter explicite = comme sans mode',
+    construire('A.', { commande_id: '1', note: 'B.', mode: 'ajouter' }).customer_note === 'A.\nB.');
+
 // Le corps JSON du PUT, tel que le noeud « Appliquer » le construit : il
 // ne doit contenir que customer_note.
 const appliquer = W.nodes.find((n) => n.name === 'Appliquer').parameters.jsonBody;

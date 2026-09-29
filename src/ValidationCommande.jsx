@@ -20,7 +20,7 @@
 
 import { useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
-import { validerCommande, remettreAValider, signalerProbleme } from './api.js';
+import { validerCommande, remettreAValider, signalerProbleme, remplacerNoteClient } from './api.js';
 import { Badge, BoutonSecondaire } from './composants.jsx';
 import { telephoneBrutLisible, libellePays, dateHeure, lignesProduitsAffichees } from './format.js';
 import { MOTIFS_PROBLEME } from '../statut-commande.js';
@@ -78,14 +78,63 @@ export function AdresseLivraison({ livraison, telephoneFiche }) {
     );
 }
 
-/** La note client WooCommerce, MISE EN AVANT si non vide — et RIEN si
- *  vide : pas de bloc « Aucune note client » (partie 2). */
-export function NoteClient({ texte }) {
-    if (!texte) return null;
+/**
+ * La note client WooCommerce, MISE EN AVANT si non vide — et RIEN si
+ * vide : pas de bloc « Aucune note client » (partie 2).
+ *
+ * LE CRAYON (29/09/2026, partie 1.2) : avec `commandeId`, la note se
+ * modifie sur place. Enregistrer REMPLACE customer_note dans WooCommerce
+ * (la seule ecriture Woo autorisee), le serveur trace avant / apres ;
+ * aucun effet stock. `surMiseAJour(commande)` recoit la commande rendue,
+ * livraison comprise — c'est elle qui porte le nouveau texte.
+ */
+export function NoteClient({ texte, commandeId, surMiseAJour, surErreurDonnees }) {
+    const [edition, setEdition] = useState(false);
+    const [brouillon, setBrouillon] = useState('');
+    const [enCours, setEnCours] = useState(false);
+    const [erreur, setErreur] = useState(null);
+    if (!texte && !edition) return null;
+
+    async function enregistrer(ev) {
+        ev.preventDefault();
+        if (enCours) return;
+        setEnCours(true);
+        setErreur(null);
+        try {
+            const r = await remplacerNoteClient(commandeId, brouillon);
+            setEdition(false);
+            if (r?.commande) surMiseAJour?.(r.commande);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees?.(err); return; }
+            setErreur(err.message || 'Note client inchangée — réessayez.');
+        } finally {
+            setEnCours(false);
+        }
+    }
+
     return (
-        <div style={styles.noteClient}>
-            <div style={styles.noteTitre}>Note client</div>
-            <div style={styles.noteTexte}>{texte}</div>
+        <div style={styles.noteClient} onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+            <div style={styles.noteEnTete}>
+                <span style={styles.noteTitre}>Note client</span>
+                {commandeId && !edition && (
+                    <button type="button" aria-label="Modifier la note client" title="Modifier"
+                        onClick={() => { setBrouillon(texte ?? ''); setErreur(null); setEdition(true); }}
+                        style={styles.crayon}>✎</button>
+                )}
+            </div>
+            {!edition
+                ? <div style={styles.noteTexte}>{texte}</div>
+                : <form onSubmit={enregistrer} style={styles.noteForme}>
+                    <textarea value={brouillon} rows={3} maxLength={1000} autoFocus disabled={enCours}
+                        onChange={(e) => setBrouillon(e.target.value)} style={styles.noteZone} />
+                    <div style={styles.noteActions}>
+                        <button type="submit" disabled={enCours} style={styles.noteBouton}>
+                            {enCours ? 'Enregistrement…' : 'Enregistrer'}
+                        </button>
+                        <BoutonSecondaire onClick={() => setEdition(false)} disabled={enCours}>Annuler</BoutonSecondaire>
+                        {erreur && <span style={styles.erreur}>{erreur}</span>}
+                    </div>
+                  </form>}
         </div>
     );
 }
@@ -212,7 +261,8 @@ export default function ValidationCommande({ commande, surMiseAJour, surTermine,
             <div style={styles.colonnes}>
                 <AdresseLivraison livraison={commande.livraison} telephoneFiche={commande.client_telephone} />
                 <div style={styles.colonneDroite}>
-                    <NoteClient texte={commande.livraison?.note_client ?? null} />
+                    <NoteClient texte={commande.livraison?.note_client ?? null} commandeId={commande.id}
+                        surMiseAJour={surMiseAJour} surErreurDonnees={surErreurDonnees} />
                     {/* `sansProduits` : la ligne du tableau les montre deja
                         (onglet Commandes) — pas de seconde liste. */}
                     {!sansProduits && <ProduitsCommande lignes={commande.lignes} />}
@@ -296,8 +346,23 @@ const styles = {
         padding: '10px 12px', borderRadius: 8, background: C.amberBg,
         border: '1px solid #E8D3AE', color: C.ink,
     },
-    noteTitre: { font: `700 12px ${font}`, color: C.amber, textTransform: 'uppercase', letterSpacing: '0.05em', marginBottom: 4 },
+    noteEnTete: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 },
+    noteTitre: { font: `700 12px ${font}`, color: C.amber, textTransform: 'uppercase', letterSpacing: '0.05em' },
     noteTexte: { font: `14px/1.5 ${font}`, whiteSpace: 'pre-wrap' },
+    crayon: {
+        font: `15px ${font}`, color: C.amber, background: 'transparent', border: 'none',
+        cursor: 'pointer', padding: '0 4px', lineHeight: 1,
+    },
+    noteForme: { display: 'flex', flexDirection: 'column', gap: 6 },
+    noteZone: {
+        font: `14px/1.5 ${font}`, padding: '6px 8px', resize: 'vertical', width: '100%', boxSizing: 'border-box',
+        border: '1px solid #E8D3AE', borderRadius: 6, background: C.card,
+    },
+    noteActions: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' },
+    noteBouton: {
+        font: `700 13px ${font}`, color: '#FFFFFF', background: C.forest,
+        border: 'none', borderRadius: 8, padding: '6px 14px', cursor: 'pointer',
+    },
     produits: { margin: 0, paddingLeft: 18 },
     produit: { font: `13.5px/1.5 ${font}` },
     actions: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 12 },

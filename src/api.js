@@ -191,8 +191,9 @@ export const lireProduits = () => appelerApi('/api/produits');
  *   uuid        l'identifiant de la saisie, garde jusqu'au succes complet :
  *               un nouvel essai ne recree rien, il refait ce qui a echoue.
  *   lignes      [{ action: 'ajouter' | 'enlever', motif, variete, grammage,
- *                  quantite }] — motif : cadeau_ajout | echantillon |
- *               echange_envoi pour un ajout ; un retrait est une annulation.
+ *                  quantite, libre? }] — motif : cadeau_ajout | echantillon |
+ *               echange_envoi pour un ajout ; un retrait est une annulation ;
+ *               libre: true = poids tape a la main, hors des paliers du site.
  *   commentaire texte libre, facultatif.
  *
  * Rend 200 meme si Woo ou le stock a echoue : la base est ecrite, `note.woo_ok`
@@ -202,6 +203,18 @@ export const modifierCommande = (id, { uuid, lignes, commentaire }) =>
     appelerApi(`/api/commandes/${encodeURIComponent(id)}/modifier`, {
         methode: 'POST',
         corps: { uuid, lignes, commentaire: commentaire ?? '' },
+    });
+
+/**
+ * Le crayon « Note client » (29/09/2026) : customer_note WooCommerce est
+ * REMPLACEE par `texte` — Woo d'abord, trace ensuite (note genre
+ * 'remplacement' + journal). Aucun effet stock. Rend { ok, deja, note,
+ * commande } avec la commande enrichie ET sa livraison a jour.
+ */
+export const remplacerNoteClient = (id, texte) =>
+    appelerApi(`/api/commandes/${encodeURIComponent(id)}/note-client`, {
+        methode: 'PUT',
+        corps: { texte },
     });
 
 /**

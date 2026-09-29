@@ -100,7 +100,9 @@ export default function PanneauCommande({ commande, catalogue, surMiseAJour, sur
                         <div style={styles.colonnes}>
                             <AdresseLivraison livraison={details.livraison} telephoneFiche={commande.client_telephone} />
                             <div style={{ flex: '1 1 280px' }}>
-                                <NoteClient texte={details.livraison?.note_client ?? null} />
+                                <NoteClient texte={details.livraison?.note_client ?? null} commandeId={commande.id}
+                                    surMiseAJour={(c) => { surMiseAJour(c); charger(); }}
+                                    surErreurDonnees={surErreurDonnees} />
                             </div>
                         </div>
                     )}
@@ -122,7 +124,12 @@ export default function PanneauCommande({ commande, catalogue, surMiseAJour, sur
                                         {n.woo_ok === false && (
                                             <Badge ton="amber" title={n.woo_erreur ?? undefined}>pas dans WooCommerce</Badge>
                                         )}
+                                        {n.genre === 'remplacement' && <Badge ton="blue">note client remplacée</Badge>}
                                     </div>
+                                    {/* Un remplacement (crayon) : l'ancien texte barre, puis le nouveau. */}
+                                    {n.genre === 'remplacement' && n.avant && (
+                                        <div style={styles.noteAvant}>{n.avant}</div>
+                                    )}
                                     <div style={styles.noteTexte}>{n.texte}</div>
                                 </li>
                             ))}
@@ -173,6 +180,7 @@ const styles = {
     notes: { listStyle: 'none', margin: '0 0 12px', padding: 0, display: 'flex', flexDirection: 'column', gap: 8 },
     note: { padding: '8px 12px', borderRadius: 8, background: C.card, border: `1px solid ${C.line}` },
     noteTexte: { font: `14px/1.5 ${font}`, color: C.ink, whiteSpace: 'pre-wrap', marginTop: 4 },
+    noteAvant: { font: `13px/1.4 ${font}`, color: C.soft, whiteSpace: 'pre-wrap', marginTop: 4, textDecoration: 'line-through' },
     journal: { listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 6 },
     action: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', font: `13.5px ${font}` },
     quand: { color: C.soft, whiteSpace: 'nowrap', minWidth: 120 },

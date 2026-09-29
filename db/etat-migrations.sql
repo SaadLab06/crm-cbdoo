@@ -79,7 +79,10 @@ SELECT m.numero, m.objet,
                      WHERE table_schema = 'public' AND table_name = 'commandes' AND column_name = 'primo_verifie_le')),
     ('026', 'notes_commande.statut_crm (regle stock / statut)', '026-notes-commande-statut-crm.sql',
         EXISTS (SELECT 1 FROM information_schema.columns
-                 WHERE table_schema = 'public' AND table_name = 'notes_commande' AND column_name = 'statut_crm'))
+                 WHERE table_schema = 'public' AND table_name = 'notes_commande' AND column_name = 'statut_crm')),
+    ('027', 'notes_commande.genre / avant (remplacement de la note client)', '027-notes-commande-remplacement.sql',
+        EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'notes_commande' AND column_name = 'genre'))
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 

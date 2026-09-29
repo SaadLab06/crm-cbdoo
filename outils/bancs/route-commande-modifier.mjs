@@ -80,6 +80,8 @@ const CATALOGUE = [
 const sql = [];                      // tout ce que le serveur a demande
 const mouvementsBase = new Map();    // uuid -> ligne mouvements_sav
 const notesBase = [];                // notes_commande
+const journalBase = [];              // journal_actions
+let noteClientWoo = 'Livrer avant vendredi.';   // customer_note du dernier webhook
 let prochainId = 100;
 
 // Le statut Woo de la commande du banc : processing (A valider), ou
@@ -106,12 +108,33 @@ function repondre(texte, params = []) {
     if (/FROM notes_commande WHERE commande_id = \$1 AND texte = \$2/.test(t)) {
         return { rows: notesBase.filter((n) => n.commande_id === params[0] && n.texte === params[1]).slice(-1) };
     }
-    if (/INSERT INTO notes_commande/.test(t)) {
+    if (/INSERT INTO notes_commande/.test(t) && /genre, avant, woo_ok/.test(t)) {
+        // Le remplacement de la note client (crayon, partie 1.2).
         const n = { id: prochainId++, commande_id: params[0], commande_numero: params[1], texte: params[2],
-                    auteur: params[3], mouvement: params[4], statut_crm: params[5] ?? null,
-                    woo_ok: null, woo_erreur: null, cree_le: new Date() };
+                    auteur: params[3], mouvement: null, statut_crm: params[4], genre: 'remplacement',
+                    avant: params[5], woo_ok: true, woo_erreur: null, cree_le: new Date() };
         notesBase.push(n);
         return { rows: [n] };
+    }
+    if (/INSERT INTO notes_commande/.test(t)) {
+        const n = { id: prochainId++, commande_id: params[0], commande_numero: params[1], texte: params[2],
+                    auteur: params[3], mouvement: params[4], statut_crm: params[5] ?? null, genre: 'ajout',
+                    avant: null, woo_ok: null, woo_erreur: null, cree_le: new Date() };
+        notesBase.push(n);
+        return { rows: [n] };
+    }
+    if (/FROM notes_commande n/.test(t) && /genre = 'remplacement'/.test(t)) {
+        const r = notesBase.filter((n) => n.genre === 'remplacement' && n.woo_ok === true).slice(-1);
+        return { rows: r.map((n) => ({ commande_id: n.commande_id, texte: n.texte, cree_le: n.cree_le })) };
+    }
+    if (/FROM evenements_woo e/.test(t) && /customer_note/.test(t)) {
+        return { rows: [{ commande_id: '457118', recu_le: new Date(Date.now() - 60_000),
+                          shipping: { address_1: '1 rue du Banc', city: 'Lille', postcode: '59000' },
+                          billing: {}, note_client: noteClientWoo }] };
+    }
+    if (/INSERT INTO journal_actions/.test(t)) {
+        journalBase.push({ action: params[3], motif: params[4], detail: params[5] });
+        return { rows: [] };
     }
     if (/UPDATE notes_commande SET woo_ok/.test(t)) {
         const n = notesBase.find((x) => x.id === params[0]);
@@ -203,12 +226,12 @@ await new Promise((r) => setTimeout(r, 300));   // le temps que listen() prenne
 const BASE = `http://127.0.0.1:${PORT}`;
 let cookie = '';
 
-async function appeler(chemin, corps) {
+async function appeler(chemin, corps, methode = 'POST') {
     const r = await new Promise((resolve, reject) => {
         import('node:http').then(({ request }) => {
             const donnees = JSON.stringify(corps);
             const req = request(`${BASE}${chemin}`, {
-                method: 'POST',
+                method: methode,
                 headers: {
                     'content-type': 'application/json',
                     'content-length': Buffer.byteLength(donnees),
@@ -261,8 +284,9 @@ dit('deja: false au premier passage', nominal.corps?.deja === false);
 const woo = envoisWoo[0] ?? {};
 dit('n8n commande-modifier est appele UNE fois', envoisWoo.length === 1, envoisWoo.length);
 dit('le secret voyage dans l en-tete', woo.secret === process.env.CRM_SECRET_WEBHOOK_MAIL);
-dit('le corps ne porte QUE commande_id, numero_affiche et note',
-    Object.keys(woo.corps ?? {}).sort().join(',') === 'commande_id,note,numero_affiche',
+dit('le corps ne porte QUE commande_id, numero_affiche, note et mode (ajouter)',
+    Object.keys(woo.corps ?? {}).sort().join(',') === 'commande_id,mode,note,numero_affiche'
+    && woo.corps?.mode === 'ajouter',
     Object.keys(woo.corps ?? {}));
 dit('AUCUNE ligne vers WooCommerce : ni retirer, ni ajouter, ni line_items',
     woo.corps && woo.corps.retirer === undefined && woo.corps.ajouter === undefined
@@ -371,6 +395,55 @@ const hors = await appeler('/api/commandes/457118/modifier', {
 dit('un retrait hors catalogue passe, sans identifiant boutique',
     hors.statut === 200 && [...mouvementsBase.values()][0]?.product_id === null
     && [...mouvementsBase.values()][0]?.grammes === 20, hors.corps?.erreur);
+
+// --- 5 a. Le poids libre (partie 1.1, 29/09/2026) --------------------
+mouvementsBase.clear(); notesBase.length = 0; envoisStock.length = 0; envoisWoo.length = 0;
+const libre = await appeler('/api/commandes/457118/modifier', {
+    uuid: '77777777-2222-4333-8444-555555555555',
+    lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'WHITE WIDOW V3', grammage: 3, quantite: 1, libre: true }],
+});
+const ligneLibre = [...mouvementsBase.values()][0];
+dit('poids libre 3 g : 200, note « Ajouter 3 g WHITE WIDOW V3. »',
+    libre.statut === 200 && envoisWoo[0]?.corps?.note === 'Ajouter 3 g WHITE WIDOW V3.', envoisWoo[0]?.corps?.note);
+dit('poids libre : product_id de la variete, variation_id NULL, grammage 3, grammes 3',
+    ligneLibre?.product_id === 45380 && ligneLibre?.variation_id === null
+    && ligneLibre?.grammage === 3 && ligneLibre?.grammes === 3, ligneLibre);
+dit('poids libre : le mode part au webhook (« ajouter »)', envoisWoo[0]?.corps?.mode === 'ajouter');
+const tropLibre = await appeler('/api/commandes/457118/modifier', {
+    uuid: '77777777-2222-4333-8444-555555555556',
+    lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'WHITE WIDOW V3', grammage: 5000, quantite: 1, libre: true }],
+});
+dit('poids libre 5000 g : refuse', tropLibre.statut === 400, tropLibre.corps);
+const libreInconnue = await appeler('/api/commandes/457118/modifier', {
+    uuid: '77777777-2222-4333-8444-555555555557',
+    lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'PAS AU CATALOGUE', grammage: 3, quantite: 1, libre: true }],
+});
+dit('poids libre sur une variete inconnue : refuse', libreInconnue.statut === 400, libreInconnue.corps);
+
+// --- 5 b. Le crayon « Note client » (partie 1.2) -----------------------
+notesBase.length = 0; envoisWoo.length = 0; journalBase.length = 0; modeWoo = 'ok';
+const envoisStockAvantCrayon = envoisStock.length;
+const rempl = await appeler('/api/commandes/457118/note-client', { texte: 'Sonner deux fois.' }, 'PUT');
+dit('note client remplacee : 200, webhook mode remplacer, note = le nouveau texte',
+    rempl.statut === 200 && envoisWoo.length === 1 && envoisWoo[0].corps.mode === 'remplacer'
+    && envoisWoo[0].corps.note === 'Sonner deux fois.', envoisWoo[0]?.corps);
+dit('trace : note genre remplacement, avant = l ancienne, woo_ok true',
+    notesBase[0]?.genre === 'remplacement' && notesBase[0]?.avant === 'Livrer avant vendredi.'
+    && notesBase[0]?.texte === 'Sonner deux fois.' && notesBase[0]?.woo_ok === true, notesBase[0]);
+dit('journal : action note, motif note_client, avant → apres',
+    journalBase[0]?.action === 'note' && journalBase[0]?.motif === 'note_client'
+    && /« Livrer avant vendredi\. » → « Sonner deux fois\. »/.test(journalBase[0]?.detail ?? ''), journalBase[0]);
+dit('la commande rendue porte la note a jour (sans attendre le webhook)',
+    rempl.corps?.commande?.livraison?.note_client === 'Sonner deux fois.', rempl.corps?.commande?.livraison);
+dit('aucun mouvement de stock, aucune ligne (le crayon n ecrit que la note)',
+    envoisStock.length === envoisStockAvantCrayon && mouvementsBase.size === 1);
+modeWoo = 'panne';
+const remplPanne = await appeler('/api/commandes/457118/note-client', { texte: 'Autre chose.' }, 'PUT');
+dit('Woo en panne : 502, rien de trace (Woo d abord)',
+    remplPanne.statut === 502 && notesBase.length === 1 && journalBase.length === 1, remplPanne.corps);
+modeWoo = 'ok';
+const remplMeme = await appeler('/api/commandes/457118/note-client', { texte: 'Sonner deux fois.' }, 'PUT');
+dit('meme texte : deja: true, rien ne part', remplMeme.corps?.deja === true && envoisWoo.length === 2);
 
 // --- 5 bis. La regle stock / statut (partie 0, 29/09/2026) ------------
 // Commande en attente (on-hold du jour) : une ligne de produit est

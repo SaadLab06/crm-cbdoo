@@ -3782,6 +3782,7 @@ async function detailsLivraison(ids) {
     const { rows } = await pool.query(
         `SELECT DISTINCT ON (e.commande_woo)
                 e.commande_woo AS commande_id,
+                e.recu_le,
                 e.payload->'shipping' AS shipping,
                 e.payload->'billing'  AS billing,
                 e.payload->>'customer_note' AS note_client
@@ -3790,8 +3791,23 @@ async function detailsLivraison(ids) {
           ORDER BY e.commande_woo, e.recu_le DESC`,
         [ids]
     );
+    // Le dernier REMPLACEMENT de la note client reussi (crayon, partie
+    // 1.2), s'il est plus recent que le webhook : c'est lui qui a raison,
+    // le webhook order.updated de WooCommerce n'est pas encore arrive.
+    const { rows: remplacements } = await pool.query(
+        `SELECT DISTINCT ON (n.commande_id) n.commande_id, n.texte, n.cree_le
+           FROM notes_commande n
+          WHERE n.commande_id = ANY($1::text[]) AND n.genre = 'remplacement' AND n.woo_ok = true
+          ORDER BY n.commande_id, n.cree_le DESC`,
+        [ids]
+    );
+    const remplacementDe = new Map(remplacements.map((r) => [r.commande_id, r]));
     const resultat = new Map();
     for (const r of rows) {
+        const rempl = remplacementDe.get(r.commande_id);
+        if (rempl && (!r.recu_le || new Date(rempl.cree_le) > new Date(r.recu_le))) {
+            r.note_client = rempl.texte === NOTE_CLIENT_VIDE ? null : rempl.texte;
+        }
         const s = r.shipping ?? {};
         const b = r.billing ?? {};
         const champ = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
@@ -4286,7 +4302,7 @@ app.get('/api/commandes/:id/details', exigerSession, async (req, res) => {
 
 async function lireNotesCommande(commandeId) {
     const { rows } = await pool.query(
-        `SELECT id, texte, auteur, mouvement, woo_ok, woo_erreur, cree_le
+        `SELECT id, texte, auteur, mouvement, woo_ok, woo_erreur, cree_le, genre, avant
            FROM notes_commande WHERE commande_id = $1
           ORDER BY cree_le DESC, id DESC LIMIT 200`,
         [commandeId]
@@ -4303,7 +4319,7 @@ async function lireNotesCommande(commandeId) {
  * ignore de toute facon tout ce qui ressemblerait a une ligne
  * (infra/n8n-commande-modifier.md, correctif du 27/09/2026).
  */
-async function envoyerNoteWoo(commande, texte) {
+async function envoyerNoteWoo(commande, texte, { mode = 'ajouter' } = {}) {
     try {
         const r = await fetch(URL_WEBHOOK_COMMANDE, {
             method: 'POST',
@@ -4312,6 +4328,11 @@ async function envoyerNoteWoo(commande, texte) {
                 commande_id: commande.id,
                 numero_affiche: commande.numero_affiche,
                 note: texte,
+                // 'ajouter' (defaut, la note s'ajoute a la suite) ou
+                // 'remplacer' (le crayon « Note client », partie 1.2 du
+                // 29/09/2026 : customer_note = note). n8n sans ce champ
+                // ajoute, comme avant.
+                mode,
             }),
             signal: AbortSignal.timeout(DELAI_WEBHOOK_COMMANDE_MS),
         });
@@ -4482,7 +4503,11 @@ app.get('/api/produits', exigerSession, async (req, res) => {
 const MOTIFS_AJOUT = new Set(['cadeau_ajout', 'echantillon', 'echange_envoi']);
 const MOTIF_RETRAIT = 'annulation_export';
 const QUANTITE_MAX_LIGNE = 20;
+const GRAMMES_LIBRES_MAX = 500;   // un poids libre tape a la main (partie 1.1)
 const LIMITE_COMMENTAIRE_NOTE = 1_000;
+// Une note client EFFACEE par le crayon : notes_commande.texte ne peut pas
+// etre vide (CHECK, migration 020), ce marqueur tient la place.
+const NOTE_CLIENT_VIDE = '(vide)';
 const FORME_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
@@ -4510,7 +4535,7 @@ function uuidDerive(base, rang) {
  * l'annuler. Le grammage vient alors du nom du produit, sans
  * identifiant boutique, comme pour une ligne de commande (D17).
  */
-function preparerLigneCatalogue(catalogue, { variete, grammage, quantite = 1, hors_catalogue = false }) {
+function preparerLigneCatalogue(catalogue, { variete, grammage, quantite = 1, hors_catalogue = false, libre = false }) {
     const nom = typeof variete === 'string' ? variete.trim() : '';
     if (nom.length === 0) return { ok: false, erreur: 'variété manquante' };
     const entree = catalogue?.get(normaliserNom(nom)) ?? null;
@@ -4520,6 +4545,17 @@ function preparerLigneCatalogue(catalogue, { variete, grammage, quantite = 1, ho
         if (grammes === null) return { ok: false, erreur: `quantité ou grammage invalide pour ${nom}` };
         return { ok: true, ligne: { variete: nom, produit: nommerProduit(nom, grammage),
                                     product_id: null, variation_id: null, grammage, quantite, grammes } };
+    }
+    // POIDS LIBRE (partie 1.1, 29/09/2026) : « 3 g de GELATO », hors des
+    // paliers du site. La base Stock rattache une ligne a sa VARIETE
+    // (vue_stock somme par `variete`), pas a une variation : product_id
+    // de la variete, variation_id NULL, grammage = les grammes tapes.
+    if (libre === true) {
+        const grammes = grammesLigne(grammage, quantite);
+        if (grammes === null) return { ok: false, erreur: `poids invalide pour ${entree.nom}` };
+        return { ok: true, ligne: { variete: entree.nom, produit: nommerProduit(entree.nom, grammage),
+                                    product_id: entree.product_id, variation_id: null,
+                                    grammage, quantite, grammes } };
     }
     if (!entree.poids.has(grammage)) {
         return { ok: false, erreur: `${grammage} g n'existe pas pour ${entree.nom}, cette variété existe `
@@ -4590,7 +4626,12 @@ app.post('/api/commandes/:id/modifier', exigerSession, express.json({ limit: '32
         if (grammage === null && action === 'ajouter') {
             return res.status(400).json({ erreur: `${variete} : un ajout se fait au catalogue, avec un poids` });
         }
-        lignes.push({ action, motif, variete, grammage, quantite });
+        // Poids libre (partie 1.1) : un ajout hors des paliers du site.
+        const libre = action === 'ajouter' && l?.libre === true;
+        if (libre && grammage > GRAMMES_LIBRES_MAX) {
+            return res.status(400).json({ erreur: `${variete} : poids libre au plus ${GRAMMES_LIBRES_MAX} g` });
+        }
+        lignes.push({ action, motif, variete, grammage, quantite, libre });
     }
 
     try {
@@ -4612,7 +4653,7 @@ app.post('/api/commandes/:id/modifier', exigerSession, express.json({ limit: '32
             if (l.grammage === null) { pourNote.push(l); continue; }
             const p = preparerLigneCatalogue(catalogue, {
                 variete: l.variete, grammage: l.grammage, quantite: l.quantite,
-                hors_catalogue: l.action === 'enlever',
+                hors_catalogue: l.action === 'enlever', libre: l.libre,
             });
             if (!p.ok) return res.status(400).json({ erreur: p.erreur });
             aEcrire.push({ type: l.motif, uuid: uuidDerive(uuid, aEcrire.length), ...p.ligne });
@@ -4744,6 +4785,69 @@ app.post('/api/commandes/:id/modifier', exigerSession, express.json({ limit: '32
         });
     } catch (err) {
         console.error('[commandes] modification impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * PUT /api/commandes/:id/note-client { texte } — le crayon du rectangle
+ * « Note client » (partie 1.2, 29/09/2026) : customer_note WooCommerce
+ * est REMPLACEE par `texte`. La seule ecriture Woo autorisee ; aucun
+ * effet stock ; aucune ligne, aucun total.
+ *
+ * WOO D'ABORD, la trace ensuite : sans reflet Woo, rien n'a change, on ne
+ * trace rien et on le dit (502). Avec : une note genre 'remplacement'
+ * (texte = apres, avant = avant) + une ligne de journal, motif
+ * note_client. Rend { ok, note, commande } — la commande enrichie AVEC sa
+ * livraison, pour que la carte se mette a jour sans attendre le webhook.
+ */
+app.put('/api/commandes/:id/note-client', exigerSession, express.json({ limit: '16kb' }), async (req, res) => {
+    const commandeId = idCommandeDe(req);
+    if (!commandeId) return res.status(400).json({ erreur: 'commande invalide' });
+    const texte = typeof req.body?.texte === 'string' ? req.body.texte.trim().slice(0, LIMITE_COMMENTAIRE_NOTE) : null;
+    if (texte === null) return res.status(400).json({ erreur: 'texte manquant' });
+    try {
+        const cmd = await lireCommandeEnrichie(commandeId);
+        if (!cmd) return res.status(404).json({ erreur: 'commande introuvable' });
+        const avant = (await detailsLivraison([commandeId])).get(commandeId)?.note_client ?? '';
+        if (texte === avant) return res.json({ ok: true, deja: true, note: null, commande: cmd });
+
+        const woo = await envoyerNoteWoo(cmd, texte, { mode: 'remplacer' });
+        if (!woo.ok) {
+            console.error('[commandes] note client non remplacée dans WooCommerce :', woo.erreur);
+            return res.status(502).json({ erreur: `Note client inchangée (WooCommerce : ${woo.erreur}).` });
+        }
+
+        const client = await pool.connect();
+        let noteRow;
+        try {
+            await client.query('BEGIN');
+            const { rows } = await client.query(
+                `INSERT INTO notes_commande
+                        (commande_id, commande_numero, texte, auteur, statut_crm, genre, avant, woo_ok)
+                 VALUES ($1, $2, $3, $4, $5, 'remplacement', $6, true) RETURNING *`,
+                [commandeId, cmd.numero_affiche ?? commandeId, texte || NOTE_CLIENT_VIDE, UTILISATEUR_SAV, cmd.crm.code, avant]
+            );
+            noteRow = rows[0];
+            const court = (s) => (s.length > 120 ? `${s.slice(0, 120)}…` : s);
+            await journaliser(client, {
+                commandeId, commandeNumero: cmd.numero_affiche, action: 'note', motif: 'note_client',
+                detail: `Note client remplacée : « ${court(avant)} » → « ${court(texte)} »`,
+            });
+            await client.query('COMMIT');
+        } catch (err) {
+            await client.query('ROLLBACK').catch(() => {});
+            // Woo est a jour, la trace manque : on le dit, on ne cache rien.
+            console.error('[commandes] trace du remplacement de note non ecrite :', err.message);
+            return res.status(503).json({ erreur: 'Note client remplacée dans WooCommerce, mais la trace n’a pas pu être écrite.' });
+        } finally {
+            client.release();
+        }
+        const commande = await lireCommandeEnrichie(commandeId);
+        commande.livraison = (await detailsLivraison([commandeId])).get(commandeId) ?? null;
+        res.json({ ok: true, deja: false, note: { id: noteRow.id, texte, avant }, commande });
+    } catch (err) {
+        console.error('[commandes] remplacement de la note client impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });
@@ -5250,7 +5354,7 @@ app.post('/api/stock/mouvements', exigerSession, express.json({ limit: '32kb' })
                 // hors catalogue seulement avec le drapeau (D17).
                 const p = preparerLigneCatalogue(catalogue, {
                     variete: l?.variete, grammage: l?.grammage, quantite: l?.quantite ?? 1,
-                    hors_catalogue: l?.hors_catalogue === true,
+                    hors_catalogue: l?.hors_catalogue === true, libre: l?.libre === true,
                 });
                 if (!p.ok) return res.status(400).json({ erreur: p.erreur });
                 aEcrire.push(p.ligne);

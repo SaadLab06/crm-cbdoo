@@ -445,3 +445,68 @@ return [{ json: { ok: true, customer_note: o.customer_note ?? null } }];
 4. Dans le CRM : la note dans le panneau, sans badge « pas dans
    WooCommerce » ; l'onglet Stock SAV › Mouvements montre les lignes de la
    saisie, envoyees.
+
+---
+
+## Correctif du 29/09/2026 — mode `remplacer` (crayon « Note client »)
+
+UN SEUL noeud change : **Construire la modification** (3.4). Webhook, Lire
+la commande, Appliquer, Mettre en forme la reponse, Repondre au CRM ne
+bougent pas. Ordre : n8n D'ABORD (sans `mode`, il ajoute comme avant),
+CRM ensuite. Tant que n8n n'est pas modifie, le crayon du CRM AJOUTE la
+note au lieu de la remplacer — pas de perte, mais pas le comportement
+voulu.
+
+### Contrat, depuis le 29/09
+
+Le CRM envoie `{ commande_id, numero_affiche, note, mode }` :
+- `mode: 'ajouter'` (le panneau Modifier, et tout corps sans `mode`) : la
+  note s'ajoute a la suite de customer_note, comme depuis le 27/09 ;
+- `mode: 'remplacer'` (le crayon du rectangle « Note client », route
+  `PUT /api/commandes/:id/note-client`) : customer_note DEVIENT la note,
+  vide comprise (Jay l'efface).
+
+La reponse ne change pas : `{ ok: true, customer_note }`.
+
+### 3.4 — Code « Construire la modification » : REMPLACER TOUT le code par
+
+```javascript
+const corps = $('Webhook').first().json.body;
+const commande = $input.first().json;
+
+// REGLE DEFINITIVE DU 27/09/2026 : ce workflow n'ecrit QUE customer_note.
+// Tout ce qui ressemble a une ligne dans le corps recu (retirer, ajouter,
+// line_items, varietes...) est IGNORE, quel que soit l'emetteur. Le CRM
+// n'en envoie plus ; s'il en envoyait encore, WooCommerce ne les verrait
+// pas. Le total d'une commande ne bouge jamais par ici.
+const note = typeof corps.note === 'string' ? corps.note.trim() : '';
+
+// DEUX MODES (29/09/2026, partie 1.2) :
+//   'ajouter'   (defaut, corps sans `mode`) : LA NOTE S'AJOUTE A LA SUITE,
+//               elle n'ecrase pas. Une note vide est une erreur.
+//   'remplacer' (le crayon « Note client » du CRM) : customer_note DEVIENT
+//               la note, telle quelle — vide compris (Jay l'efface).
+const mode = corps.mode === 'remplacer' ? 'remplacer' : 'ajouter';
+if (mode === 'ajouter' && !note) throw new Error('note vide : rien a ecrire dans customer_note');
+
+const ancienne = (commande.customer_note ?? '').trim();
+const customer_note = mode === 'remplacer'
+    ? note
+    : (ancienne ? `${ancienne}\n${note}` : note);
+
+return [{ json: { commande_id: corps.commande_id, customer_note } }];
+```
+
+### Verifier, sur une commande de TEST
+
+1. CRM, ligne d'une commande de test, panneau Modifier (ou carte « a
+   valider ») : crayon du rectangle « Note client », changer le texte,
+   Enregistrer.
+2. WooCommerce : `customer_note` = exactement le nouveau texte, meme liste
+   de produits, meme total.
+3. CRM : le rectangle montre le nouveau texte ; le panneau liste la note
+   avec le badge « note client remplacée » et l'ancien texte ; le journal
+   de la commande a une ligne « Note » « Note client remplacée : « avant »
+   → « après » ».
+4. Le panneau Modifier (commentaire) AJOUTE toujours a la suite : l'ordre
+   des deux gestes ne change rien.
