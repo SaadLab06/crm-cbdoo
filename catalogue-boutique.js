@@ -89,10 +89,10 @@ const MARQUE_CADEAU = '\u{1F381}';
  * d'un achat (« 2 grammes achetés = 1 gramme offert ; 15 g max » est
  * ecrit dans le nom d'un produit reel), pas une ligne que Jay negocie.
  *
- * C'EST AUSSI CE QUI TIENT LA REGLE DE TRI. `classerLignes` ne rend
- * modifiable au gramme que ce qui figure au catalogue : en ecartant les
- * cadeaux ICI, ils retombent automatiquement du cote « retirable
- * entierement », avec les box sans poids et les accessoires.
+ * C'EST AUSSI CE QUI TIENT LA REGLE D'AJOUT. Le panneau « Modifier » et
+ * l'onglet Stock SAV ne proposent a l'ajout que ce qui figure au
+ * catalogue : en ecartant les cadeaux ICI, aucun ecran ne propose
+ * d'ajouter un paquet-cadeau comme s'il etait une variete.
  *
  * La premiere version du catalogue deduisait tout de l'historique des
  * ventes, ou les cadeaux etaient ecartes parce qu'ils valent zero centime.

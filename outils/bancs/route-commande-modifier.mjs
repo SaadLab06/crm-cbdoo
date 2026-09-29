@@ -1,31 +1,31 @@
 // =====================================================================
-// Banc d'essai — la ROUTE « Modifier la commande » du serveur
+// Banc d'essai — la ROUTE « Modifier » du serveur (contrat du 27/09/2026)
 // =====================================================================
 //
 // POURQUOI CE FICHIER EXISTE.
-// Le 21/09/2026, le workflow n8n avait ete essaye en reel sur la commande
-// 457118 et passait, mais la MOITIE CRM de la chaine n'avait jamais
-// tourne : le panneau appelle server.js, qui compose les grammages,
-// construit le diff, appelle n8n, puis reecrit `lignes_commande` avec ce
-// que WooCommerce a repondu. Rien de tout ca n'etait verifie.
+// Regle definitive de Karol (27/09/2026) : LE CRM NE MODIFIE JAMAIS LES
+// PRODUITS NI LE TOTAL D'UNE COMMANDE WOOCOMMERCE. Sur 457668, l'ancien
+// panneau reecrivait les line_items et le total avait change. La route
+// ecrit desormais UNE NOTE (customer_note, par n8n) et LES MOUVEMENTS
+// Stock SAV, et ne touche jamais a lignes_commande.
 //
 // Ce qu'il attrape, et qui ne se verrait sinon qu'en production :
-//   - un diff qui partirait avec le mauvais woo_line_id, donc un retrait
-//     sur la mauvaise ligne de la vraie commande ;
-//   - une variete recomposee a moitie, qui laisserait des lignes
-//     orphelines dans WooCommerce ;
-//   - une ecriture en base qui partirait AVANT la reponse de n8n, ou qui
-//     ecrirait notre estimation de prix au lieu de la sienne ;
-//   - un plafond de 50 g ou un retrait superieur au commande qui
-//     passerait cote serveur parce que seul le navigateur le verifiait ;
-//   - un echec du webhook qui laisserait quand meme des traces en base.
+//   - une ligne (retirer, ajouter, line_items) qui partirait encore vers
+//     n8n, donc vers WooCommerce ;
+//   - un DELETE ou un INSERT sur lignes_commande ;
+//   - un mouvement de stock qui ne partirait pas, ou partirait deux fois
+//     quand Jay reessaie apres un echec (idempotence par uuid) ;
+//   - un echec Woo ou stock qui passerait en silence au lieu d'etre dans
+//     la reponse ;
+//   - un garde-fou qui ne tiendrait que cote navigateur (motif inconnu,
+//     palier inexistant, variete inconnue, saisie vide).
 //
 // COMMENT, SANS BASE NI RESEAU.
 // `pg.Pool.prototype` est remplace AVANT l'import de server.js : les deux
 // voient le meme module, donc le serveur parle a un faux pool qui
-// enregistre ses requetes. `fetch` est remplace pareil, pour la boutique
-// et pour le webhook n8n. Le serveur lui-meme n'est pas modifie d'un
-// caractere, c'est bien lui qu'on execute.
+// enregistre ses requetes et tient un petit etat (notes, mouvements).
+// `fetch` est remplace pareil, pour la boutique et pour les deux webhooks
+// n8n. Le serveur lui-meme n'est pas modifie d'un caractere.
 //
 // Les valeurs viennent de la commande d'essai 457118, relevee le
 // 21/09/2026.
@@ -42,11 +42,10 @@ const PORT = 3987;
 const MOT_DE_PASSE = 'banc-essai-mot-de-passe';
 const URL_BOUTIQUE = 'https://boutique.invalid';
 const URL_WEBHOOK = 'https://n8n.invalid/webhook/crm-commande-modifier';
-// Le webhook de LECTURE d'une commande (chantier Stock SAV, 23/09/2026) :
-// la route le consulte avant toute modification pour refuser une commande
-// deja exportee. `etatExport` est fixe par chaque essai.
+// Le webhook de LECTURE d'une commande : la route « Modifier » ne le
+// consulte plus (exportee ou non, elle ecrit les mouvements). Il reste
+// dans l'environnement parce que le serveur exige la variable.
 const URL_WEBHOOK_LIRE = 'https://n8n.invalid/webhook/crm-commande-lire';
-let etatExport = { ok: true, statut: 'processing', meta: {} };
 
 // --- Les lignes de la commande d'essai, telles qu'en base ------------
 // `id` est lignes_commande.id, `woo_line_id` est la ligne chez
@@ -79,18 +78,50 @@ const CATALOGUE = [
 
 // --- Le faux pool ----------------------------------------------------
 const sql = [];                      // tout ce que le serveur a demande
-let echecTransaction = false;
+const mouvementsBase = new Map();    // uuid -> ligne mouvements_sav
+const notesBase = [];                // notes_commande
+let prochainId = 100;
 
-function repondre(texte, params) {
-    sql.push({ texte: texte.replace(/\s+/g, ' ').trim().slice(0, 90), params });
-    if (/FROM commandes WHERE id/.test(texte)) {
-        return { rows: [{ id: '457118', numero_affiche: '457118' }] };
+function repondre(texte, params = []) {
+    const t = texte.replace(/\s+/g, ' ').trim();
+    sql.push({ texte: t.slice(0, 90), params });
+    if (/FROM commandes WHERE id = \$1 FOR UPDATE/.test(t)) {
+        return { rows: [{ id: '457118', numero_affiche: '457118', statut: 'processing', date_commande: new Date() }] };
     }
-    if (/FROM lignes_commande WHERE commande_id/.test(texte)) {
-        return { rows: LIGNES.map((l) => ({ ...l })) };
+    if (/FROM mouvements_sav m/.test(t) && /m\.uuid = ANY/.test(t)) {
+        return { rows: (params[0] ?? []).map((u) => mouvementsBase.get(u)).filter(Boolean) };
     }
-    if (echecTransaction && /INSERT INTO lignes_commande/.test(texte)) {
-        throw new Error('ecriture refusee (simulee)');
+    if (/FROM notes_commande WHERE commande_id = \$1 AND texte = \$2/.test(t)) {
+        return { rows: notesBase.filter((n) => n.commande_id === params[0] && n.texte === params[1]).slice(-1) };
+    }
+    if (/INSERT INTO notes_commande/.test(t)) {
+        const n = { id: prochainId++, commande_id: params[0], commande_numero: params[1], texte: params[2],
+                    auteur: params[3], mouvement: params[4], woo_ok: null, woo_erreur: null, cree_le: new Date() };
+        notesBase.push(n);
+        return { rows: [n] };
+    }
+    if (/UPDATE notes_commande SET woo_ok/.test(t)) {
+        const n = notesBase.find((x) => x.id === params[0]);
+        if (n) { n.woo_ok = params[1]; n.woo_erreur = params[2]; }
+        return { rows: [] };
+    }
+    if (/nextval\('mouvements_sav_id_seq'\)/.test(t)) return { rows: [{ nextval: String(prochainId++) }] };
+    if (/INSERT INTO mouvements_sav/.test(t)) {
+        const [id, uuid, type, variete, produit, product_id, variation_id, grammage, quantite, grammes,
+               reference, commande_id, saisi_par, commentaire] = params;
+        if (mouvementsBase.has(uuid)) return { rows: [] };           // ON CONFLICT DO NOTHING
+        const l = { id, uuid, type, variete, produit, product_id, variation_id, grammage, quantite, grammes,
+                    reference, commande_id, saisi_par, commentaire, cree_le: new Date(), annule_uuid: null,
+                    envoi_statut: 'en_attente', envoi_tentatives: 0, envoye_le: null, envoi_erreur: null };
+        mouvementsBase.set(uuid, l);
+        return { rows: [l] };
+    }
+    if (/UPDATE mouvements_sav SET envoi_statut/.test(t)) {
+        const l = [...mouvementsBase.values()].find((x) => x.id === params[0]);
+        if (!l) return { rows: [] };
+        l.envoi_statut = params[1]; l.envoi_tentatives += 1; l.envoi_erreur = params[2];
+        if (params[1] === 'envoye') l.envoye_le = new Date();
+        return { rows: [l] };
     }
     return { rows: [] };
 }
@@ -105,8 +136,11 @@ pg.Pool.prototype.connect = async function () {
 pg.Pool.prototype.end = async function () {};
 
 // --- Le faux reseau --------------------------------------------------
-let dernierEnvoiWebhook = null;
-let reponseWebhook = null;           // fixee par chaque essai
+const URL_WEBHOOK_STOCK = 'https://banc.invalid/w6';
+const envoisWoo = [];                // ce que n8n crm-commande-modifier a recu
+const envoisStock = [];              // ce que n8n crm-stock-mouvement a recu
+let modeWoo = 'ok';                  // 'ok' | 'panne' | 'refus'
+let modeStock = 'ok';                // 'ok' | 'panne'
 
 globalThis.fetch = async (url, options = {}) => {
     const u = String(url);
@@ -114,17 +148,16 @@ globalThis.fetch = async (url, options = {}) => {
         const page = Number(new URL(u).searchParams.get('page'));
         return { ok: true, status: 200, json: async () => (page === 1 ? CATALOGUE : []) };
     }
-    if (u === URL_WEBHOOK_LIRE) {
-        if (etatExport === 'panne') throw new Error('injoignable (simule)');
-        return { ok: true, status: 200, json: async () => etatExport };
-    }
     if (u === URL_WEBHOOK) {
-        dernierEnvoiWebhook = {
-            secret: options.headers?.['x-crm-secret'],
-            corps: JSON.parse(options.body),
-        };
-        if (reponseWebhook === 'panne') throw new Error('injoignable (simule)');
-        return { ok: true, status: 200, json: async () => reponseWebhook };
+        envoisWoo.push({ secret: options.headers?.['x-crm-secret'], corps: JSON.parse(options.body) });
+        if (modeWoo === 'panne') throw new Error('injoignable (simule)');
+        if (modeWoo === 'refus') return { ok: false, status: 500, json: async () => ({ ok: false, erreur: 'panne cm' }) };
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    if (u === URL_WEBHOOK_STOCK) {
+        envoisStock.push({ secret: options.headers?.['x-crm-secret'], corps: JSON.parse(options.body) });
+        if (modeStock === 'panne') return { ok: false, status: 503, json: async () => ({ ok: false }) };
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
     }
     throw new Error(`appel reseau imprevu : ${u}`);
 };
@@ -141,7 +174,7 @@ process.env.CRM_WEBHOOK_RENVOI_MODIFIER = 'https://banc.invalid/w4';
 process.env.CRM_WEBHOOK_RENVOI_SUPPRIMER = 'https://banc.invalid/w5';
 process.env.CRM_WEBHOOK_COMMANDE_MODIFIER = URL_WEBHOOK;
 process.env.CRM_WEBHOOK_COMMANDE_LIRE = URL_WEBHOOK_LIRE;
-process.env.CRM_WEBHOOK_STOCK_MOUVEMENT = 'https://banc.invalid/w6';
+process.env.CRM_WEBHOOK_STOCK_MOUVEMENT = URL_WEBHOOK_STOCK;
 process.env.CRM_STOCK_DATABASE_URL = 'postgres://banc@127.0.0.1:1/stock';
 process.env.CRM_BOUTIQUE_URL = URL_BOUTIQUE;
 process.env.CRM_AVIS_GARANTIS_CLE = 'cle-factice-de-banc';
@@ -195,161 +228,141 @@ const login = await appeler('/api/login', { motDePasse: MOT_DE_PASSE });
 cookie = (login.entetes['set-cookie'] ?? []).map((c) => c.split(';')[0]).join('; ');
 dit('la session s ouvre', login.statut === 200 && cookie.length > 0);
 
-// --- 1. Le cas nominal : 15 g de WHITE WIDOW + retrait du cadeau -----
-sql.length = 0;
-dernierEnvoiWebhook = null;
-reponseWebhook = {
-    ok: true,
-    total_cts: 26857,
+// --- 1. Le cas nominal : un ajout, un echantillon, deux retraits ----
+sql.length = 0; envoisWoo.length = 0; envoisStock.length = 0;
+const UUID = '11111111-2222-4333-8444-555555555555';
+const saisie = {
+    uuid: UUID,
     lignes: [
-        { woo_line_id: '428257', produit: 'LA CRÈME - 20 grammes', quantite: 1, prix_unitaire_cts: 5998 },
-        { woo_line_id: '428259', produit: 'SMALL BUD OG - 10 grammes', quantite: 1, prix_unitaire_cts: 1576 },
-        { woo_line_id: '428260', produit: 'AK-47 CBD - 100 grammes', quantite: 1, prix_unitaire_cts: 12776 },
-        { woo_line_id: '428261', produit: 'BOX SIGNATURE - 5 grammes', quantite: 1, prix_unitaire_cts: 1890 },
-        { woo_line_id: '428345', produit: 'WHITE WIDOW V3 - 10 grammes', quantite: 1, prix_unitaire_cts: 2963 },
-        { woo_line_id: '428346', produit: 'WHITE WIDOW V3 - 4 grammes', quantite: 1, prix_unitaire_cts: 1307 },
-        { woo_line_id: '428347', produit: 'WHITE WIDOW V3 - 1 gramme', quantite: 1, prix_unitaire_cts: 347 },
+        { action: 'ajouter', motif: 'cadeau_ajout', variete: 'WHITE WIDOW V3', grammage: 10, quantite: 1 },
+        { action: 'ajouter', motif: 'echantillon', variete: 'LA CRÈME', grammage: 10, quantite: 2 },
+        { action: 'enlever', variete: 'AK-47 CBD', grammage: 100, quantite: 1 },
+        { action: 'enlever', variete: 'BOX SIGNATURE', grammage: null, quantite: 1 },
     ],
+    commentaire: 'pour l anniversaire',
 };
+const nominal = await appeler('/api/commandes/457118/modifier', saisie);
+dit('la route repond 200', nominal.statut === 200, nominal.corps?.erreur);
+dit('deja: false au premier passage', nominal.corps?.deja === false);
 
-const nominal = await appeler('/api/commandes/457118/modifier', {
-    varietes: [{ nom: 'WHITE WIDOW V3', grammes: 15 }],
-    retirer_lignes: [11],                       // le cadeau, par lignes_commande.id
-});
+const woo = envoisWoo[0] ?? {};
+dit('n8n commande-modifier est appele UNE fois', envoisWoo.length === 1, envoisWoo.length);
+dit('le secret voyage dans l en-tete', woo.secret === process.env.CRM_SECRET_WEBHOOK_MAIL);
+dit('le corps ne porte QUE commande_id, numero_affiche et note',
+    Object.keys(woo.corps ?? {}).sort().join(',') === 'commande_id,note,numero_affiche',
+    Object.keys(woo.corps ?? {}));
+dit('AUCUNE ligne vers WooCommerce : ni retirer, ni ajouter, ni line_items',
+    woo.corps && woo.corps.retirer === undefined && woo.corps.ajouter === undefined
+    && woo.corps.line_items === undefined);
+dit('la note : ajouts puis retraits, quantite, commentaire',
+    woo.corps?.note === 'Ajouter 10 g WHITE WIDOW V3 ; échantillon 2 × 10 g LA CRÈME ; retirer 100 g AK-47 CBD ; retirer BOX SIGNATURE — pour l anniversaire.',
+    woo.corps?.note);
 
-dit('la route repond 200', nominal.statut === 200, nominal.corps);
+const ecritures = sql.map((x) => x.texte);
+dit('lignes_commande n est JAMAIS touchee',
+    !ecritures.some((t) => /(DELETE FROM|INSERT INTO|UPDATE) lignes_commande/.test(t)));
+dit('commandes n est pas reecrite (ni total, ni statut)',
+    !ecritures.some((t) => /UPDATE commandes/.test(t)));
+dit('la note est en base', notesBase.length === 1 && notesBase[0].texte === woo.corps?.note);
+dit('trois mouvements en base (la box sans poids n en fait pas)',
+    mouvementsBase.size === 3, mouvementsBase.size);
+const mv = [...mouvementsBase.values()];
+dit('les types suivent les motifs : ajout, echantillon, annulation',
+    mv.map((l) => l.type).sort().join(',') === 'annulation_export,cadeau_ajout,echantillon', mv.map((l) => l.type));
+dit('les grammes = palier x quantite', mv.find((l) => l.type === 'echantillon')?.grammes === 20);
+dit('l ajout porte product_id et variation_id du catalogue',
+    mv.find((l) => l.type === 'cadeau_ajout')?.variation_id === 45385);
+dit('les uuid des lignes ont la forme v5 et sont tous differents',
+    mv.every((l) => /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(l.uuid))
+    && new Set(mv.map((l) => l.uuid)).size === 3, mv.map((l) => l.uuid));
+dit('la base est ecrite AVANT tout webhook (BEGIN...COMMIT puis fetch)',
+    ecritures.some((t) => /COMMIT/.test(t))
+    && ecritures.indexOf(ecritures.find((t) => /COMMIT/.test(t))) < ecritures.findIndex((t) => /UPDATE notes_commande SET woo_ok/.test(t)));
+dit('le journal porte la note et un mouvement par type',
+    sql.filter((x) => /INSERT INTO journal_actions/.test(x.texte)).length === 4,
+    sql.filter((x) => /INSERT INTO journal_actions/.test(x.texte)).map((x) => x.params[3]));
+dit('trois lignes sont parties vers crm-stock-mouvement, avec leur uuid et source sav',
+    envoisStock.length === 3 && envoisStock.every((e) => e.corps.source === 'sav' && mv.some((l) => l.uuid === e.corps.uuid)),
+    envoisStock.length);
+dit('tout est envoye dans la reponse',
+    nominal.corps?.note?.woo_ok === true && nominal.corps?.mouvements?.every((m) => m.envoi_statut === 'envoye'));
 
-const envoi = dernierEnvoiWebhook?.corps ?? {};
-dit('le secret voyage dans l en-tete',
-    dernierEnvoiWebhook?.secret === process.env.CRM_SECRET_WEBHOOK_MAIL);
-dit('le retrait porte le woo_line_id, PAS le lignes_commande.id',
-    JSON.stringify((envoi.retirer ?? []).slice().sort()) === JSON.stringify(['428256', '428258']),
-    envoi.retirer);
-dit('15 g sont composes en 10 + 4 + 1',
-    JSON.stringify((envoi.ajouter ?? []).map((a) => a.variation_id)) === JSON.stringify([45385, 45386, 48427]),
-    (envoi.ajouter ?? []).map((a) => a.produit));
-dit('les ajouts portent le bon product_id, jamais celui du cadeau',
-    (envoi.ajouter ?? []).every((a) => a.product_id === 45380));
-dit('aucun prix n est envoye a n8n',
-    (envoi.ajouter ?? []).every((a) => !('prix_unitaire_cts' in a) && !('prix' in a)));
-dit('la note est en GRAMMES, pas en paliers',
-    envoi.note === 'Retirer 🎁 - GORILLA GLUE - 10 grammes. Ajouter 14 g WHITE WIDOW V3.',
-    envoi.note);
+// --- 2. Meme uuid, tout a deja reussi : rien ne repart ---------------
+sql.length = 0; envoisWoo.length = 0; envoisStock.length = 0;
+const bis = await appeler('/api/commandes/457118/modifier', saisie);
+dit('nouvel essai : deja: true', bis.corps?.deja === true, bis.corps);
+dit('nouvel essai : aucune insertion', !sql.some((x) => /INSERT INTO/.test(x.texte)));
+dit('nouvel essai : rien ne repart, ni Woo ni stock', envoisWoo.length === 0 && envoisStock.length === 0);
+dit('toujours trois mouvements, pas six', mouvementsBase.size === 3);
 
-const ecritures = sql.map((s) => s.texte);
-dit('WooCommerce est appele AVANT la moindre ecriture',
-    ecritures.findIndex((t) => /BEGIN/.test(t)) > -1
-    && dernierEnvoiWebhook !== null
-    && !ecritures.slice(0, ecritures.findIndex((t) => /BEGIN/.test(t))).some((t) => /INSERT|DELETE|UPDATE/.test(t)));
-dit('les lignes sont effacees puis reecrites',
-    ecritures.some((t) => /DELETE FROM lignes_commande/.test(t))
-    && ecritures.filter((t) => /INSERT INTO lignes_commande/.test(t)).length === 7);
-dit('ce sont les lignes de WooCommerce qui sont ecrites, pas les notres',
-    sql.filter((s) => /INSERT INTO lignes_commande/.test(s.texte))
-       .every((s) => reponseWebhook.lignes.some((l) => l.woo_line_id === s.params[1])));
-dit('le total vient de WooCommerce',
-    sql.some((s) => /UPDATE commandes SET total_cts/.test(s.texte) && s.params[1] === 26857));
-dit('la transaction est validee', ecritures.some((t) => /COMMIT/.test(t)));
+// --- 3. Woo et stock en panne, puis nouvel essai : on ne refait que ce qui a echoue
+mouvementsBase.clear(); notesBase.length = 0;
+sql.length = 0; envoisWoo.length = 0; envoisStock.length = 0;
+modeWoo = 'refus'; modeStock = 'panne';
+const UUID2 = '22222222-2222-4333-8444-555555555555';
+const saisie2 = { ...saisie, uuid: UUID2 };
+const panne = await appeler('/api/commandes/457118/modifier', saisie2);
+dit('pannes : la route repond quand meme 200 (la base est ecrite)', panne.statut === 200, panne.corps?.erreur);
+dit('pannes : la note dit woo_ok false avec la raison',
+    panne.corps?.note?.woo_ok === false && /500/.test(panne.corps?.note?.woo_erreur ?? ''), panne.corps?.note);
+dit('pannes : chaque mouvement est en echec, avec la raison',
+    panne.corps?.mouvements?.every((m) => m.envoi_statut === 'echec' && /503/.test(m.envoi_erreur ?? '')));
+dit('pannes : rien n est silencieux — 1 appel Woo, 3 appels stock', envoisWoo.length === 1 && envoisStock.length === 3);
 
-// --- 2. Les garde-fous, cote SERVEUR ---------------------------------
-const plafond = await appeler('/api/commandes/457118/modifier', {
-    varietes: [{ nom: 'SMALL BUD OG', grammes: 70 }], retirer_lignes: [],
-});
-dit('plus de 50 g ajoutes : refuse par le serveur',
-    plafond.statut === 400 && /50 g/.test(plafond.corps?.erreur ?? ''), plafond.corps);
+sql.length = 0; envoisWoo.length = 0; envoisStock.length = 0;
+modeWoo = 'ok'; modeStock = 'ok';
+const reprise = await appeler('/api/commandes/457118/modifier', saisie2);
+dit('reprise : deja: true, aucune insertion', reprise.corps?.deja === true && !sql.some((x) => /INSERT INTO/.test(x.texte)));
+dit('reprise : la note Woo repart UNE fois et passe', envoisWoo.length === 1 && reprise.corps?.note?.woo_ok === true);
+dit('reprise : les trois lignes stock repartent avec les MEMES uuid',
+    envoisStock.length === 3 && envoisStock.every((e) => mouvementsBase.has(e.corps.uuid)));
+dit('reprise : tentatives = 2, statut envoye',
+    reprise.corps?.mouvements?.every((m) => m.envoi_statut === 'envoye' && m.envoi_tentatives === 2));
+dit('reprise : toujours trois mouvements', mouvementsBase.size === 3);
 
-const inconnue = await appeler('/api/commandes/457118/modifier', {
-    varietes: [{ nom: 'VARIETE QUI N EXISTE PAS', grammes: 10 }], retirer_lignes: [],
-});
-dit('variete inconnue : refusee', inconnue.statut === 400, inconnue.corps);
+// --- 4. Une note seule, deux fois : une seule note ------------------
+notesBase.length = 0; envoisWoo.length = 0;
+const seule = { uuid: '33333333-2222-4333-8444-555555555555', lignes: [], commentaire: 'mettre un mot' };
+const n1 = await appeler('/api/commandes/457118/modifier', seule);
+const n2 = await appeler('/api/commandes/457118/modifier', seule);
+dit('note seule : 200, texte ponctue', n1.statut === 200 && n1.corps?.note?.texte === 'mettre un mot.', n1.corps?.note);
+dit('note seule rejouee : deja: true, une seule note en base', n2.corps?.deja === true && notesBase.length === 1);
 
-const cadeau = await appeler('/api/commandes/457118/modifier', {
-    varietes: [{ nom: '🎁 - GORILLA GLUE', grammes: 4 }], retirer_lignes: [],
-});
-dit('un cadeau n est pas modifiable au gramme', cadeau.statut === 400, cadeau.corps);
-
-const impossible = await appeler('/api/commandes/457118/modifier', {
-    varietes: [{ nom: 'LA CRÈME', grammes: 15 }], retirer_lignes: [],
-});
-dit('un grammage incomposable est refuse, jamais arrondi',
-    impossible.statut === 400 && /impossible/.test(impossible.corps?.erreur ?? ''), impossible.corps);
-
-const etrangere = await appeler('/api/commandes/457118/modifier', {
-    varietes: [], retirer_lignes: [999],
-});
-dit('une ligne d une autre commande est refusee', etrangere.statut === 400, etrangere.corps);
-
-const rien = await appeler('/api/commandes/457118/modifier', { varietes: [], retirer_lignes: [] });
-dit('aucun changement : refuse', rien.statut === 400, rien.corps);
-
-// --- 3. Le webhook tombe : RIEN ne doit etre ecrit -------------------
-sql.length = 0;
-reponseWebhook = 'panne';
-const panne = await appeler('/api/commandes/457118/modifier', {
-    varietes: [{ nom: 'WHITE WIDOW V3', grammes: 4 }], retirer_lignes: [],
-});
-dit('webhook injoignable : 502', panne.statut === 502, panne.corps?.erreur);
-dit('webhook injoignable : AUCUNE ecriture en base',
-    !sql.some((s) => /INSERT|DELETE|UPDATE|BEGIN/.test(s.texte)),
-    sql.map((s) => s.texte));
-
-// --- 4. n8n repond sans les lignes : on refuse d ecrire --------------
-sql.length = 0;
-reponseWebhook = { ok: true, total_cts: 1000 };          // `lignes` manquant
-const creuse = await appeler('/api/commandes/457118/modifier', {
-    varietes: [{ nom: 'WHITE WIDOW V3', grammes: 4 }], retirer_lignes: [],
-});
-dit('reponse sans lignes : 502 et rien en base',
-    creuse.statut === 502 && !sql.some((s) => /INSERT|DELETE|BEGIN/.test(s.texte)),
-    creuse.corps?.erreur);
-
-// --- 5. La base tombe APRES WooCommerce : l ecart doit se voir -------
-sql.length = 0;
-echecTransaction = true;
-reponseWebhook = {
-    ok: true, total_cts: 500,
-    lignes: [{ woo_line_id: '1', produit: 'X - 1 gramme', quantite: 1, prix_unitaire_cts: 500 }],
+// --- 5. Les garde-fous, cote SERVEUR ---------------------------------
+const refus = async (corps, attendu) => {
+    const r = await appeler('/api/commandes/457118/modifier', corps);
+    dit(attendu, r.statut === 400, r.corps);
 };
-const ecart = await appeler('/api/commandes/457118/modifier', {
-    varietes: [{ nom: 'WHITE WIDOW V3', grammes: 4 }], retirer_lignes: [],
+await refus({ lignes: [] }, 'sans uuid : refuse');
+await refus({ uuid: UUID, lignes: [], commentaire: '' }, 'rien a enregistrer : refuse');
+await refus({ uuid: UUID, lignes: [{ action: 'ajouter', motif: 'renvoi_colis_perdu', variete: 'WHITE WIDOW V3', grammage: 10, quantite: 1 }] },
+    'motif hors du panneau (renvoi colis perdu) : refuse');
+await refus({ uuid: UUID, lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'WHITE WIDOW V3', grammage: 7, quantite: 1 }] },
+    'palier inexistant (7 g) : refuse, jamais arrondi');
+await refus({ uuid: UUID, lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'VARIETE QUI N EXISTE PAS', grammage: 10, quantite: 1 }] },
+    'variete inconnue a l ajout : refusee');
+await refus({ uuid: UUID, lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: '🎁 - GORILLA GLUE', grammage: 10, quantite: 1 }] },
+    'un cadeau ne s ajoute pas comme une variete');
+await refus({ uuid: UUID, lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'GRINDER', grammage: null, quantite: 1 }] },
+    'un ajout sans poids : refuse');
+await refus({ uuid: UUID, lignes: [{ action: 'enlever', variete: 'WHITE WIDOW V3', grammage: 10, quantite: 0 }] },
+    'quantite 0 : refusee');
+await refus({ uuid: UUID, lignes: [{ action: 'vendre', variete: 'WHITE WIDOW V3', grammage: 10, quantite: 1 }] },
+    'action inconnue : refusee');
+// Un retrait hors catalogue PASSE (produit retire de la vente, D17) :
+mouvementsBase.clear(); notesBase.length = 0; envoisStock.length = 0;
+const hors = await appeler('/api/commandes/457118/modifier', {
+    uuid: '44444444-2222-4333-8444-555555555555',
+    lignes: [{ action: 'enlever', variete: 'VIEILLE VARIETE RETIREE', grammage: 20, quantite: 1 }],
 });
-dit('base en panne apres WooCommerce : 500 explicite',
-    ecart.statut === 500 && /WooCommerce/.test(ecart.corps?.erreur ?? ''), ecart.corps?.erreur);
-dit('et la transaction est annulee', sql.some((s) => /ROLLBACK/.test(s.texte)));
-echecTransaction = false;
+dit('un retrait hors catalogue passe, sans identifiant boutique',
+    hors.statut === 200 && [...mouvementsBase.values()][0]?.product_id === null
+    && [...mouvementsBase.values()][0]?.grammes === 20, hors.corps?.erreur);
 
-// --- 5 bis. Commande EXPORTEE : la modification PASSE, rien ne bloque ----
-// Chantier Stock SAV, decision de Karol du 23/09/2026 (DECISIONS-stock.md,
-// D3) : l'avertissement et la saisie SAV preremplie sont cote panneau ;
-// le serveur ne refuse rien. Une garde 409 avait existe le temps d'une
-// matinee, ce cas garantit qu'elle ne revient pas.
-sql.length = 0;
-dernierEnvoiWebhook = null;
-etatExport = { ok: true, statut: 'completed',
-               meta: { woe_order_exported: '1' } };
-reponseWebhook = {
-    ok: true, total_cts: 500,
-    lignes: [{ woo_line_id: '1', produit: 'X - 1 gramme', quantite: 1, prix_unitaire_cts: 500 }],
-};
-const exportee = await appeler('/api/commandes/457118/modifier', {
-    varietes: [{ nom: 'WHITE WIDOW V3', grammes: 4 }], retirer_lignes: [],
-});
-dit('commande exportee : la modification passe (200), pas de blocage serveur',
-    exportee.statut === 200 && exportee.corps?.ok === true, exportee.corps);
-dit('et WooCommerce est bien appele', dernierEnvoiWebhook !== null);
-// Etat d'export INCONNU (webhook en panne) : pareil, la route ne le lit plus.
-etatExport = 'panne';
-const inconnu = await appeler('/api/commandes/457118/modifier', {
-    varietes: [{ nom: 'WHITE WIDOW V3', grammes: 4 }], retirer_lignes: [],
-});
-dit('export inconnu : la modification passe aussi', inconnu.statut === 200, inconnu.corps);
-etatExport = { ok: true, statut: 'processing', meta: {} };
 // --- 6. Sans session, rien ne passe ----------------------------------
 const memoire = cookie;
 cookie = '';
-const anonyme = await appeler('/api/commandes/457118/modifier', {
-    varietes: [{ nom: 'WHITE WIDOW V3', grammes: 4 }], retirer_lignes: [],
-});
+const anonyme = await appeler('/api/commandes/457118/modifier', saisie);
 dit('sans session : refuse', anonyme.statut === 401 || anonyme.statut === 403, anonyme.statut);
 cookie = memoire;
 
