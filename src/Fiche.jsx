@@ -33,7 +33,7 @@ import { useEffect, useState } from 'react';
 import { C, font } from './palette.js';
 import { lireFiche, enregistrerNote, modifierClient, modifierTache } from './api.js';
 import { lireBrouillon, ecrireBrouillon, effacerBrouillon } from './brouillon.js';
-import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
+import { Badge, Carte, TitreSection, Vide, BoutonSecondaire, Numero } from './composants.jsx';
 import FormulaireTache from './FormulaireTache.jsx';
 import ChampSms from './ChampSms.jsx';
 import {
@@ -722,7 +722,7 @@ export function CarteCommande({ commande, complete }) {
     return (
         <Carte style={styles.commande}>
             <div style={styles.commandeHaut}>
-                <span style={styles.numero}>{commande.numero_affiche ?? commande.id}</span>
+                <Numero valeur={commande.numero_affiche ?? commande.id} style={styles.numero} />
                 {/* Un statut inconnu s'affiche brut, en ton neutre, sans
                     casser l'ecran : commandes.statut n'a pas de CHECK. */}
                 <Badge ton={statut.ton}>{statut.texte}</Badge>

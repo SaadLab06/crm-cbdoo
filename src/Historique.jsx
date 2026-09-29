@@ -1,21 +1,33 @@
-// Onglet Historique — le journal de TOUTES les actions de Jay sur les
-// commandes (lot C5) : validation, remise a valider, signalement, note,
-// mouvement de stock. Filtrable par jour, par action et par numero de
-// commande. Lecture seule : un journal s'allonge, il ne se corrige pas.
+// Onglet Historique — TOUT ce qui s'est passe au SAV (partie 2.7 du
+// 29/09/2026) : le journal des actions de Jay sur les commandes (lot C5 :
+// validation, remise a valider, signalement, note, mouvement de stock,
+// alerte stock), ET les appels (recus, passes, manques, avec l'issue), les
+// SMS, les mails traites, les taches faites. Filtrable par jour, par type
+// et par numero de commande. Lecture seule : un journal s'allonge, il ne
+// se corrige pas.
 //
 // Le journal d'UNE commande vit aussi dans son panneau « Notes et
 // historique » (onglet Commandes) ; ici, c'est la vue globale.
 
 import { useCallback, useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
-import { lireJournal, lireTachesArchivees, modifierTache } from './api.js';
-import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire } from './composants.jsx';
-import { dateHeure, dateCourte, numeroCommandeLisible, telephoneLisible, typeTache } from './format.js';
+import { lireHistorique, lireTachesArchivees, modifierTache } from './api.js';
+import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire, Numero } from './composants.jsx';
+import { dateHeure, dateCourte, telephoneLisible, typeTache } from './format.js';
 import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { tonAction } from './PanneauCommande.jsx';
 import { ACTIONS_JOURNAL, libelleAction, libelleMotifProbleme } from '../statut-commande.js';
 
-const FILTRES_VIDES = { date: '', action: '', numero: '', vue: 'actions' };
+const FILTRES_VIDES = { date: '', type: '', numero: '', vue: 'actions' };
+
+// Les types au-dela du journal des actions (memes codes que le serveur).
+const AUTRES_TYPES = [
+    { valeur: 'appel', texte: 'Appels' },
+    { valeur: 'appel_manque', texte: 'Appels manqués' },
+    { valeur: 'sms', texte: 'SMS' },
+    { valeur: 'mail', texte: 'Mails' },
+    { valeur: 'tache', texte: 'Tâches faites' },
+];
 
 export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
@@ -25,7 +37,7 @@ export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreu
 
     const charger = useCallback(async () => {
         try {
-            setDonnees(await lireJournal({ ...filtres, numero: filtres.numero.trim() }));
+            setDonnees(await lireHistorique({ date: filtres.date, type: filtres.type, numero: filtres.numero.trim() }));
             setEchec(false);
         } catch (err) {
             if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
@@ -40,8 +52,8 @@ export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreu
         return () => { vivant = false; clearTimeout(minuteur); };
     }, [charger, filtres.numero]);
 
-    const filtreActif = filtres.date !== '' || filtres.action !== '' || filtres.numero.trim() !== '';
-    const actions = donnees?.actions ?? [];
+    const filtreActif = filtres.date !== '' || filtres.type !== '' || filtres.numero.trim() !== '';
+    const evenements = donnees?.evenements ?? [];
     const aujourdhui = new Date().toLocaleDateString('fr-CA');
 
     // DEUX VUES : le journal des actions, et les taches archivees
@@ -60,7 +72,7 @@ export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreu
     return (
         <div style={styles.page}>
             <TitreSection
-                titre="Historique des actions"
+                titre="Historique"
                 droite={filtreActif && (
                     <BoutonSecondaire onClick={() => setFiltres({ ...FILTRES_VIDES })}>Effacer</BoutonSecondaire>
                 )}
@@ -74,11 +86,12 @@ export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreu
                     style={styles.champ} aria-label="Jour"
                 />
                 <select
-                    value={filtres.action}
-                    onChange={(e) => setFiltres((f) => ({ ...f, action: e.target.value }))}
-                    style={styles.champ} aria-label="Action"
+                    value={filtres.type}
+                    onChange={(e) => setFiltres((f) => ({ ...f, type: e.target.value }))}
+                    style={styles.champ} aria-label="Type"
                 >
-                    <option value="">Toutes</option>
+                    <option value="">Tout</option>
+                    {AUTRES_TYPES.map((a) => <option key={a.valeur} value={a.valeur}>{a.texte}</option>)}
                     {ACTIONS_JOURNAL.map((a) => <option key={a.valeur} value={a.valeur}>{a.texte}</option>)}
                 </select>
                 <input
@@ -97,15 +110,15 @@ export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreu
             )}
             {!echec && donnees === null && <div style={styles.attente}>Chargement…</div>}
             {!echec && donnees !== null && (
-                actions.length === 0
-                    ? <Carte><Vide>{filtreActif ? 'Aucune action.' : 'Aucune action.'}</Vide></Carte>
+                evenements.length === 0
+                    ? <Carte><Vide>Rien.</Vide></Carte>
                     : <Carte style={{ overflow: 'hidden' }}>
                         <div style={styles.defilement}>
                             <table style={styles.tableau}>
                                 <thead>
                                     <tr>
                                         <Th>Quand</Th>
-                                        <Th>Action</Th>
+                                        <Th>Type</Th>
                                         <Th>Commande</Th>
                                         <Th>Client</Th>
                                         <Th>Détail</Th>
@@ -113,28 +126,39 @@ export default function Historique({ surOuvrirCommande, surOuvrirFiche, surErreu
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {actions.map((a) => (
-                                        <tr key={a.id}>
+                                    {evenements.map((a) => (
+                                        <tr key={a.cle}>
                                             <Td style={{ whiteSpace: 'nowrap', color: C.soft }}>{dateHeure(a.cree_le)}</Td>
-                                            <Td><Badge ton={tonAction(a.action)}>{libelleAction(a.action)}</Badge></Td>
+                                            <Td>
+                                                {a.source === 'action'
+                                                    ? <Badge ton={tonAction(a.action)}>{libelleAction(a.action)}</Badge>
+                                                    : <Badge ton={a.ton ?? 'ink'}>{a.libelle}</Badge>}
+                                                {a.source === 'tache' && a.motif && (
+                                                    <div style={styles.sousBadge}><Badge ton={typeTache(a.motif).ton}>{typeTache(a.motif).texte}</Badge></div>
+                                                )}
+                                            </Td>
                                             <Td>
                                                 {a.commande_id
                                                     ? <button type="button" style={styles.numero}
                                                         onClick={() => surOuvrirCommande({ id: a.commande_id, numero: a.commande_numero })}>
-                                                        {numeroCommandeLisible(a.commande_numero ?? a.commande_id)}
+                                                        <Numero valeur={a.commande_numero ?? a.commande_id} />
                                                       </button>
-                                                    : <span style={styles.numeroTexte}>{numeroCommandeLisible(a.commande_numero)}</span>}
+                                                    : a.commande_numero
+                                                        ? <Numero valeur={a.commande_numero} style={styles.numeroTexte} />
+                                                        : <span style={styles.absent}>—</span>}
                                             </Td>
                                             <Td>
                                                 {a.client_id
                                                     ? <button type="button" style={styles.lienClient} onClick={() => surOuvrirFiche(a.client_id)}>{a.client_nom}</button>
-                                                    : <span style={styles.absent}>—</span>}
+                                                    : a.numero
+                                                        ? <span style={styles.numeroTel}>{telephoneLisible(a.numero) ?? a.numero}</span>
+                                                        : <span style={styles.absent}>—</span>}
                                             </Td>
                                             <Td style={{ lineHeight: 1.5 }}>
                                                 {a.action === 'signalement' && a.motif && <strong>{libelleMotifProbleme(a.motif)}{a.detail ? ' — ' : ''}</strong>}
-                                                {a.detail ?? (a.action !== 'signalement' && a.motif ? a.motif : '')}
+                                                {a.detail ?? (a.action && a.action !== 'signalement' && a.motif ? a.motif : '')}
                                             </Td>
-                                            <Td style={{ color: C.soft }}>{a.utilisateur}</Td>
+                                            <Td style={{ color: C.soft }}>{a.utilisateur ?? ''}</Td>
                                         </tr>
                                     ))}
                                 </tbody>
@@ -236,7 +260,7 @@ function TachesArchivees({ surOuvrirFiche, surOuvrirCommande, surErreurDonnees }
                                                     {t.commande_id
                                                         ? <button type="button" style={styles.numero}
                                                             onClick={() => surOuvrirCommande({ id: t.commande_id, numero: t.commande_numero })}>
-                                                            {numeroCommandeLisible(t.commande_numero ?? t.commande_id)}
+                                                            <Numero valeur={t.commande_numero ?? t.commande_id} />
                                                           </button>
                                                         : <span style={styles.absent}>—</span>}
                                                 </Td>
@@ -288,6 +312,8 @@ const styles = {
         padding: 0, cursor: 'pointer', textDecoration: 'underline', textUnderlineOffset: 3,
     },
     numeroTexte: { font: `700 15px ${mono}`, color: C.ink },
+    numeroTel: { font: `13px ${mono}`, color: C.soft },
+    sousBadge: { marginTop: 4 },
     lienClient: {
         font: `700 13.5px ${font}`, color: C.forest, background: 'transparent',
         border: 'none', padding: 0, cursor: 'pointer', textDecoration: 'underline', textUnderlineOffset: 3,

@@ -27,10 +27,9 @@ import { useCallback, useEffect, useState } from 'react';
 import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { C, font, mono } from './palette.js';
 import { lireColis, ecarterColis } from './api.js';
-import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire } from './composants.jsx';
+import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire, Numero } from './composants.jsx';
 import {
-    dateHeure, ageDepuis, libelleTransporteur, libellePays, numeroCommandeLisible,
-} from './format.js';
+    dateHeure, ageDepuis, libelleTransporteur, libellePays, } from './format.js';
 import { STATUTS_COLIS } from '../statut-commande.js';
 
 /** Les pastilles de filtre, dans l'ordre du tri : « Livre » n'y est pas,
@@ -239,7 +238,7 @@ function Ligne({ colis, surOuvrirFiche, surOuvrirCommande, surBasculerEcarte }) 
                     title="Ouvrir dans l’onglet Commandes"
                     onClick={() => surOuvrirCommande({ id: colis.commande_id, numero: colis.numero_affiche })}
                 >
-                    {numeroCommandeLisible(colis.numero_affiche ?? colis.commande_id)}
+                    <Numero valeur={colis.numero_affiche ?? colis.commande_id} />
                 </button>
             </Td>
 

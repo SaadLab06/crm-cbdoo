@@ -134,11 +134,18 @@ export function numeroCommandeLisible(numero) {
     if (numero === null || numero === undefined) return null;
     const brut = String(numero).trim();
     if (!/^\d+$/.test(brut)) return brut;
+    return groupesNumero(brut).join(' ');
+}
+
+/** Les groupes de deux chiffres, de la droite : '457308' -> ['45','73','08'].
+ *  Pour <Numero> (composants.jsx), qui les espace en CSS : la copie donne
+ *  457308, sans espace (partie 2.4 du 29/09/2026). */
+export function groupesNumero(brut) {
     const groupes = [];
     for (let fin = brut.length; fin > 0; fin -= 2) {
         groupes.unshift(brut.slice(Math.max(0, fin - 2), fin));
     }
-    return groupes.join(' ');
+    return groupes;
 }
 
 /**

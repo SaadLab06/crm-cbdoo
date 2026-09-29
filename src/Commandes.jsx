@@ -13,10 +13,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
 import { lireCommandes, lireProduits } from './api.js';
-import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire } from './composants.jsx';
+import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire, Numero } from './composants.jsx';
 import {
-    cleJour, jourLong, heureCourte, euros, statutCommande, numeroCommandeLisible,
-    lignesProduitsAffichees,
+    cleJour, jourLong, heureCourte, euros, statutCommande, lignesProduitsAffichees,
 } from './format.js';
 import ValidationCommande, { recemmentValidee } from './ValidationCommande.jsx';
 import PanneauCommande from './PanneauCommande.jsx';
@@ -394,9 +393,9 @@ function LigneCommande({ commande, surOuvrirFiche, rang, catalogue, ouvert,
                 {/* LE NUMERO EST L'ELEMENT DOMINANT DE LA LIGNE : gras, nettement
                     plus gros, groupe par deux chiffres (45 73 08) — c'est ce que
                     Jay lit au client ou tape dans WooCommerce. Affichage
-                    seulement, voir numeroCommandeLisible. */}
+                    seulement, sans espace reel : <Numero> (composants.jsx). */}
                 <Td style={styles.numero}>
-                    {numeroCommandeLisible(commande.numero_affiche ?? commande.id)}
+                    <Numero valeur={commande.numero_affiche ?? commande.id} />
                     {commande.primo && <div style={styles.primo}>1<sup>re</sup> commande</div>}
                 </Td>
 
@@ -426,6 +425,11 @@ function LigneCommande({ commande, surOuvrirFiche, rang, catalogue, ouvert,
                                 <li key={x.cle} style={styles.produit}>{x.libelle}</li>
                             ))}
                           </ul>}
+                    {/* La note client, si elle existe (partie 2.3) : sous les
+                        produits, en ambre, sans titre. */}
+                    {commande.note_client && (
+                        <div style={styles.noteClient} title={commande.note_client}>{commande.note_client}</div>
+                    )}
                 </Td>
 
                 {/* Entre Produits et Total : UN SEUL bouton, « Modifier »
@@ -552,6 +556,10 @@ const styles = {
         background: C.paper, borderBottom: `1px solid ${C.line}`,
     },
     produits: { margin: 0, paddingLeft: 16 },
+    noteClient: {
+        font: `12.5px/1.4 ${font}`, color: C.amber, marginTop: 4, maxWidth: 320,
+        whiteSpace: 'pre-wrap', overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical',
+    },
     produit: { fontSize: 13, lineHeight: 1.5 },
     primo: { fontSize: 11, color: C.blue, fontWeight: 600, marginTop: 3 },
     tracking: { fontFamily: mono, fontSize: 11.5, color: C.soft, marginTop: 3 },

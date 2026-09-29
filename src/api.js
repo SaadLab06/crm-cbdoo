@@ -74,8 +74,13 @@ export const lirePouls = () => appelerApi('/api/pouls');
  * Jay serait interprete comme un separateur d'URL. Un `+` est frequent, les
  * numeros etant parfois copies au format international.
  */
-export const rechercherClients = (q) =>
-    appelerApi(`/api/clients?q=${encodeURIComponent(q)}`);
+export const rechercherClients = (q, { page = 1, champ = '', fidelite = '' } = {}) => {
+    const p = new URLSearchParams({ q });
+    if (page > 1) p.set('page', String(page));
+    if (champ) p.set('champ', champ);
+    if (fidelite) p.set('fidelite', fidelite);
+    return appelerApi(`/api/clients?${p.toString()}`);
+};
 
 export const lireFiche = (id) => appelerApi(`/api/clients/${id}`);
 
@@ -174,6 +179,20 @@ export const lireJournal = ({ date, action, numero } = {}) => {
     if (numero) p.set('numero', numero);
     const chaine = p.toString();
     return appelerApi(`/api/journal${chaine ? `?${chaine}` : ''}`);
+};
+
+/**
+ * L'historique COMPLET (partie 2.7, 29/09/2026) : le journal des actions
+ * + appels, SMS, mails traites, taches faites, dans une forme commune.
+ * `type` : '' | code d'action | appel | appel_manque | sms | mail | tache.
+ */
+export const lireHistorique = ({ date, type, numero } = {}) => {
+    const p = new URLSearchParams();
+    if (date) p.set('date', date);
+    if (type) p.set('type', type);
+    if (numero) p.set('numero', numero);
+    const chaine = p.toString();
+    return appelerApi(`/api/historique${chaine ? `?${chaine}` : ''}`);
 };
 
 /**

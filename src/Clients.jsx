@@ -10,6 +10,11 @@
 //
 // Quatre facons de trouver quelqu'un : nom, e-mail, telephone, numero de
 // commande. Le serveur decide, l'ecran n'affiche que ce qu'il rend.
+//
+// PAGINATION SERVEUR (partie 2.6, 29/09/2026) : 50 fiches par page, le
+// total reel dans le titre ; un filtre sur le champ cherche et un sur la
+// fidelite (Premier achat / Deja client). Tout est memorise pour le retour
+// d'une fiche.
 
 import { useEffect, useRef, useState } from 'react';
 import { C, font, mono } from './palette.js';
@@ -23,12 +28,30 @@ import {
     badgeFidelite, lignesProduitsAffichees,
 } from './format.js';
 
+// Le champ cherche : le serveur accepte ces quatre valeurs, et '' pour tout.
+const CHAMPS = [
+    { valeur: '', texte: 'Tout', indice: 'Nom, e-mail, téléphone ou n° de commande' },
+    { valeur: 'nom', texte: 'Nom', indice: 'Nom' },
+    { valeur: 'telephone', texte: 'Téléphone', indice: 'Téléphone' },
+    { valeur: 'email', texte: 'E-mail', indice: 'E-mail' },
+    { valeur: 'commande', texte: 'N° commande', indice: 'N° de commande' },
+];
+// Les deux cas de badgeFidelite (format.js) qu'on peut isoler.
+const FIDELITES = [
+    { valeur: 'premier', texte: 'Premier achat' },
+    { valeur: 'deja', texte: 'Déjà client' },
+];
+
 export default function Clients({ surOuvrirFiche, surErreurDonnees }) {
     // La recherche est retrouvee au retour d'une fiche. L'ecran est demonte
     // en partant — c'est voulu, il doit se recharger —, la saisie vivrait
     // donc le temps d'un aller. Jay cherche « Dupont », ouvre la fiche,
     // revient : il retrouvait un champ vide et tout le fichier.
-    const [saisie, setSaisie] = useState(() => filtresMemorises('clients', { saisie: '' }).saisie);
+    const memo = filtresMemorises('clients', { saisie: '', champ: '', fidelite: '', page: 1 });
+    const [saisie, setSaisie] = useState(memo.saisie);
+    const [champChoisi, setChampChoisi] = useState(memo.champ ?? '');
+    const [fidelite, setFidelite] = useState(memo.fidelite ?? '');
+    const [page, setPage] = useState(memo.page ?? 1);
     const [reponse, setReponse] = useState(null);
     const [enCours, setEnCours] = useState(false);
     const [echec, setEchec] = useState(false);
@@ -36,7 +59,8 @@ export default function Clients({ surOuvrirFiche, surErreurDonnees }) {
 
     useEffect(() => { champ.current?.focus(); }, []);
 
-    useEffect(() => { memoriserFiltres('clients', { saisie }); }, [saisie]);
+    useEffect(() => { memoriserFiltres('clients', { saisie, champ: champChoisi, fidelite, page }); },
+        [saisie, champChoisi, fidelite, page]);
 
     useRetourEnPlace('clients', reponse ? (reponse.resultats ?? []).map((c) => c.id) : null);
 
@@ -48,8 +72,13 @@ export default function Clients({ surOuvrirFiche, surErreurDonnees }) {
         const minuteur = setTimeout(async () => {
             setEnCours(true);
             try {
-                const r = await rechercherClients(saisie.trim());
-                if (vivant) { setReponse(r); setEchec(false); }
+                const r = await rechercherClients(saisie.trim(), { page, champ: champChoisi, fidelite });
+                if (vivant) {
+                    setReponse(r); setEchec(false);
+                    // Une page au-dela de la derniere (filtre resserre) :
+                    // le serveur a rendu la derniere, on s'y cale.
+                    if (r.page && r.page !== page) setPage(r.page);
+                }
             } catch (err) {
                 if (!vivant) return;
                 if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
@@ -64,30 +93,59 @@ export default function Clients({ surOuvrirFiche, surErreurDonnees }) {
         }, saisie.trim().length === 0 ? 0 : 250);
 
         return () => { vivant = false; clearTimeout(minuteur); };
-    }, [saisie, surErreurDonnees]);
+    }, [saisie, page, champChoisi, fidelite, surErreurDonnees]);
 
     const clients = reponse?.resultats ?? [];
     const orphelines = reponse?.commandes_orphelines ?? [];
-    const filtre = saisie.trim().length > 0;
+    const filtre = saisie.trim().length > 0 || fidelite !== '';
+    const total = reponse?.total ?? clients.length;
+    const pages = reponse?.pages ?? 1;
+    // Changer la recherche ou un filtre ramene en page 1.
+    const chercher = (v) => { setSaisie(v); setPage(1); };
+    const choisirChamp = (v) => { setChampChoisi(v); setPage(1); };
+    const choisirFidelite = (v) => { setFidelite(v === fidelite ? '' : v); setPage(1); };
 
     return (
         <div style={styles.page}>
             <TitreSection
                 titre={reponse && !echec
-                    ? `Clients — ${clients.length}${filtre ? ' trouvé' + (clients.length > 1 ? 's' : '') : ''}`
+                    ? `Clients — ${total}${filtre ? ' trouvé' + (total > 1 ? 's' : '') : ''}`
                     : 'Clients'}
                 droite={
-                    <input
-                        ref={champ}
-                        type="search"
-                        value={saisie}
-                        onChange={(e) => setSaisie(e.target.value)}
-                        placeholder="Nom, e-mail, téléphone ou n° de commande"
-                        style={styles.champ}
-                        autoComplete="off"
-                    />
+                    <div style={styles.outils}>
+                        <select value={champChoisi} onChange={(e) => choisirChamp(e.target.value)}
+                            style={styles.liste} aria-label="Chercher dans">
+                            {CHAMPS.map((c) => <option key={c.valeur} value={c.valeur}>{c.texte}</option>)}
+                        </select>
+                        <input
+                            ref={champ}
+                            type="search"
+                            value={saisie}
+                            onChange={(e) => chercher(e.target.value)}
+                            placeholder={CHAMPS.find((c) => c.valeur === champChoisi)?.indice ?? ''}
+                            style={styles.champ}
+                            autoComplete="off"
+                        />
+                    </div>
                 }
             />
+
+            <div style={styles.filtres} role="radiogroup">
+                {FIDELITES.map((f) => (
+                    <button key={f.valeur} type="button" role="radio" aria-checked={fidelite === f.valeur}
+                        onClick={() => choisirFidelite(f.valeur)}
+                        style={{ ...styles.pastille, ...(fidelite === f.valeur ? styles.pastilleActive : null) }}>
+                        {f.texte}
+                    </button>
+                ))}
+                {pages > 1 && (
+                    <span style={styles.pagination}>
+                        <button type="button" disabled={page <= 1} onClick={() => setPage(page - 1)} style={styles.boutonPage}>‹</button>
+                        <span style={styles.pageTexte}>page {page} / {pages}</span>
+                        <button type="button" disabled={page >= pages} onClick={() => setPage(page + 1)} style={styles.boutonPage}>›</button>
+                    </span>
+                )}
+            </div>
 
             {echec && (
                 <Carte style={styles.echec}>
@@ -103,7 +161,7 @@ export default function Clients({ surOuvrirFiche, surErreurDonnees }) {
                 clients.length === 0
                     ? <Carte><Vide>
                         {filtre
-                            ? `Aucune fiche ne correspond à « ${saisie.trim()} ».`
+                            ? (saisie.trim() ? `Aucune fiche ne correspond à « ${saisie.trim()} ».` : 'Aucune fiche.')
                             : 'Aucune fiche client dans la base.'}
                       </Vide></Carte>
                     : <Carte style={styles.carteTableau}>
@@ -137,7 +195,13 @@ export default function Clients({ surOuvrirFiche, surErreurDonnees }) {
             )}
 
             {enCours && reponse !== null && <div style={styles.etat}>Recherche…</div>}
-            {reponse?.tronque && <div style={styles.etat}>Liste tronquée.</div>}
+            {pages > 1 && (
+                <div style={styles.paginationBas}>
+                    <button type="button" disabled={page <= 1} onClick={() => setPage(page - 1)} style={styles.boutonPage}>‹</button>
+                    <span style={styles.pageTexte}>page {page} / {pages}</span>
+                    <button type="button" disabled={page >= pages} onClick={() => setPage(page + 1)} style={styles.boutonPage}>›</button>
+                </div>
+            )}
 
             {orphelines.length > 0 && (
                 <div style={styles.sectionOrphelines}>
@@ -272,6 +336,24 @@ const styles = {
         font: `14px ${font}`, color: C.ink, padding: '9px 13px',
         border: `1px solid ${C.sageLine}`, borderRadius: 9,
         background: C.card, outlineColor: C.forest, minWidth: 300,
+    },
+    outils: { display: 'flex', gap: 8, alignItems: 'center' },
+    liste: {
+        font: `13.5px ${font}`, color: C.ink, padding: '9px 10px',
+        border: `1px solid ${C.sageLine}`, borderRadius: 9, background: C.card,
+    },
+    filtres: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', margin: '0 0 12px' },
+    pastille: {
+        font: `600 12.5px ${font}`, color: C.forest, background: C.card,
+        border: `1px solid ${C.sageLine}`, borderRadius: 999, padding: '4px 11px', cursor: 'pointer',
+    },
+    pastilleActive: { background: C.forest, borderColor: C.forest, color: '#FFFFFF' },
+    pagination: { display: 'inline-flex', gap: 6, alignItems: 'center', marginLeft: 'auto' },
+    paginationBas: { display: 'flex', gap: 6, alignItems: 'center', justifyContent: 'flex-end', marginTop: 10 },
+    pageTexte: { font: `600 13px ${font}`, color: C.soft },
+    boutonPage: {
+        font: `700 14px ${font}`, color: C.forest, background: C.card,
+        border: `1px solid ${C.sageLine}`, borderRadius: 7, padding: '2px 10px', cursor: 'pointer',
     },
     attente: { color: C.soft, padding: 40, textAlign: 'center' },
     etat: { fontSize: 13, color: C.soft, margin: '10px 2px' },

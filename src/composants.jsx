@@ -34,7 +34,7 @@
 // =====================================================================
 
 import { C, font } from './palette.js';
-import { tons } from './format.js';
+import { tons, groupesNumero } from './format.js';
 
 export const Badge = ({ children, ton = 'sage', style, ...reste }) => {
     const t = tons[ton] ?? tons.ink;
@@ -175,3 +175,23 @@ export const BoutonSecondaire = ({ children, ...reste }) => (
         {...reste}
     >{children}</button>
 );
+
+/**
+ * UN NUMERO DE COMMANDE : groupe par deux chiffres a l'ecran (45 73 08),
+ * mais SANS espace reel — l'ecart est en CSS. Copier-coller donne 457308,
+ * ce qu'on colle dans WooCommerce ou dans la recherche (partie 2.4 du
+ * 29/09/2026). Un numero qui n'est pas fait que de chiffres est rendu
+ * tel quel.
+ */
+export const Numero = ({ valeur, style, ...reste }) => {
+    const brut = valeur === null || valeur === undefined ? '' : String(valeur).trim();
+    if (!/^\d+$/.test(brut)) return <span style={style} {...reste}>{brut}</span>;
+    const groupes = groupesNumero(brut);
+    return (
+        <span style={style} {...reste}>
+            {groupes.map((g, i) => (
+                <span key={i} style={i < groupes.length - 1 ? { marginRight: '0.32em' } : undefined}>{g}</span>
+            ))}
+        </span>
+    );
+};

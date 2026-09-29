@@ -51,7 +51,7 @@ import {
     lireFileDuJour, lireTachesFaites, modifierTache, qualifierTache, lireCommandesATraiter,
 } from './api.js';
 import ValidationCommande, { recemmentValidee } from './ValidationCommande.jsx';
-import { Badge, Carte, TitreSection, Vide, BoutonSecondaire } from './composants.jsx';
+import { Badge, Carte, TitreSection, Vide, BoutonSecondaire, Numero } from './composants.jsx';
 import FormulaireTache from './FormulaireTache.jsx';
 import { plusRecent } from './pouls.js';
 import {
@@ -59,8 +59,7 @@ import {
 } from './navigation.js';
 import {
     telephoneLisible, dateCourte, dateHeure, detailTache, typeTache,
-    sourceAvis, etoilesAvis, couleurNoteAvis, numeroCommandeLisible,
-    badgesQualification, PROBLEMES_APPEL, ISSUES_APPEL, RESSENTIS_APPEL,
+    sourceAvis, etoilesAvis, couleurNoteAvis, badgesQualification, PROBLEMES_APPEL, ISSUES_APPEL, RESSENTIS_APPEL,
 } from './format.js';
 
 /**
@@ -732,7 +731,7 @@ function CarteCommandeAValider({ commande, surOuvrirFiche, surOuvrirCommande, su
                 <div style={styles.groupeClient}>
                     <button type="button" onClick={() => surOuvrirCommande(commande)} style={styles.numeroCommande}
                         title="Ouvrir dans l’onglet Commandes">
-                        {numeroCommandeLisible(commande.numero_affiche ?? commande.id)}
+                        <Numero valeur={commande.numero_affiche ?? commande.id} />
                     </button>
                     {commande.client_id
                         ? <button type="button" onClick={() => surOuvrirFiche(commande.client_id)} style={styles.lienClient}>
@@ -773,7 +772,7 @@ function CarteRetard({ commande, surOuvrirCommande }) {
             <div style={styles.ligneHaut}>
                 <div style={styles.groupeClient}>
                     <span style={styles.numeroCommandeTexte}>
-                        {numeroCommandeLisible(commande.numero_affiche ?? commande.id)}
+                        <Numero valeur={commande.numero_affiche ?? commande.id} />
                     </span>
                     <span style={styles.nom}>{commande.client_nom ?? 'Sans fiche'}</span>
                     {commande.livraison_court && <Badge ton="ink">{commande.livraison_court}</Badge>}

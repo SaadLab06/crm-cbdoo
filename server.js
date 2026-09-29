@@ -1080,7 +1080,8 @@ app.get('/api/pouls', exigerSession, async (req, res) => {
 // ne s'en sert pas. La note apres appel et les taches sont l'etape 2.
 // ---------------------------------------------------------------------
 
-const LIMITE_RECHERCHE = 50;
+const LIMITE_RECHERCHE = 50;           // clients par page (partie 2.6)
+const CHAMPS_RECHERCHE_CLIENTS = new Set(['nom', 'telephone', 'email', 'commande']);
 const LIMITE_TIMELINE = 200;
 const LIMITE_FILE = 200;
 const LIMITE_COMMANDES = 200;
@@ -1190,13 +1191,15 @@ function suffixeTelephone(saisie) {
 }
 
 /**
- * GET /api/clients?q=
+ * GET /api/clients?q=&page=&champ=&fidelite=
  *
- * DEUX REQUETES, PAS UNE. La premiere cherche des clients, la seconde des
- * commandes par leur numero. Les fusionner en une seule imposerait un OR sur
- * une jointure et rendrait illisible le cas de la commande orpheline.
- * Assemblage en JS, comme pour la timeline : a 15 clients et 16 commandes,
- * le cout est nul et chaque requete se rejoue seule dans DBeaver.
+ * Depuis le 29/09/2026 (partie 2.6) : UNE requete pour les fiches, comptee
+ * (count(*) OVER ()) et paginee (50 par page, `total` reel), qui cherche
+ * sur le nom, l'e-mail, le telephone ET le numero d'une commande du client
+ * (EXISTS) — `champ` restreint a l'un des quatre, `fidelite` garde les
+ * « Premier achat » ou les « Deja client ». Une seconde requete, seulement
+ * sur un numero et en page 1, ramene les commandes SANS fiche qui le
+ * portent (le cas orphelin reste lisible a part).
  *
  * Les concatenations '%' || $1 || '%' ont lieu DANS PostgreSQL, sur des
  * parametres lies. Ce n'est pas de la concatenation de chaine cote JS : la
@@ -1206,121 +1209,116 @@ app.get('/api/clients', exigerSession, async (req, res) => {
     // « 45 73 08 » cherche la commande 457308 : les espaces de l'affichage
     // ne comptent pas. Sans effet sur un nom ou un telephone.
     const saisie = numeroSansEspaces(String(req.query.q ?? '').trim());
+    // PAGINATION SERVEUR (partie 2.6, 29/09/2026) : 50 par page, total reel.
+    const pageDemandee = Math.max(1, parseInt(String(req.query.page ?? '1'), 10) || 1);
+    // Le champ cherche : tout (defaut), nom, telephone, email, commande.
+    const champ = CHAMPS_RECHERCHE_CLIENTS.has(String(req.query.champ ?? '')) ? String(req.query.champ) : '';
+    // La fidelite : '' (tous), 'premier' (Premier achat), 'deja' (Deja client).
+    const fidelite = ['premier', 'deja'].includes(String(req.query.fidelite ?? '')) ? String(req.query.fidelite) : '';
 
     // SAISIE VIDE = TOUS LES CLIENTS, et non plus une liste vide.
     // L'onglet Clients est un TABLEAU de tout le fichier, que le champ de
-    // recherche filtre. Une page qui s'ouvre sur du vide n'apprend rien ;
-    // 15 clients tiennent a l'ecran.
+    // recherche filtre. Une page qui s'ouvre sur du vide n'apprend rien.
     const toutLister = saisie.length === 0;
     const motif = echapperLike(saisie);
     const suffixe = suffixeTelephone(saisie);
+    const cherche = (nom) => champ === '' || champ === nom;
+    const chercheNumero = Boolean(!toutLister && cherche('commande') && (suffixe || saisie.length >= MINIMUM_TELEPHONE));
 
     try {
-        // --- 1. Clients par nom, email, telephone, telephone_brut ---------
+        // --- 1. Les clients, UNE requete, comptee et paginee -------------
         //
         // telephone_brut n'est pas du zele : clients.telephone est NULL quand
         // la normalisation a echoue, et c'est exactement le cas ou Jay ne
-        // retrouve pas la fiche. Elle est vide sur les fiches anterieures au
-        // 31/07/2026, donc inutile aujourd'hui et decisive le jour venu.
-        // Le regexp_replace impose un balayage complet : sans importance sur
-        // 15 lignes, a savoir si la table grossit.
+        // retrouve pas la fiche. Le regexp_replace impose un balayage
+        // complet : sans importance a cette taille de fichier.
+        // Un client trouve par le numero d'une de ses commandes porte
+        // `trouve_par_commande`, pour expliquer pourquoi il apparait.
         const clients = await pool.query(
-            `SELECT c.id, c.nom, c.email, c.telephone, c.telephone_motif, c.ville,
-                    c.aime, c.evite,
-                    (SELECT count(*)::int FROM commandes o WHERE o.client_id = c.id)
-                        AS nb_commandes,
-                    (SELECT max(o.date_commande) FROM commandes o WHERE o.client_id = c.id)
-                        AS derniere_commande,
-                    -- LE CRM TIENT-IL LA PREMIERE COMMANDE DE CE CLIENT ?
-                    -- primo est calcule par le Lot 1 depuis l'historique
-                    -- WOOCOMMERCE, pas depuis la presence en base : une seule
-                    -- commande primo suffit donc a dire que nb_commandes est
-                    -- EXACT. Aucune, et c'est un PLANCHER — le client
-                    -- commandait avant l'ouverture du filtre d'entree
-                    -- (22/08/2026, voir infra/points-ouverts.md).
-                    -- Rend NULL sur un client sans commande ; badgeFidelite()
-                    -- traite ce cas en premier, avant de regarder ce booleen.
-                    (SELECT bool_or(o.primo) FROM commandes o WHERE o.client_id = c.id)
-                        AS historique_complet,
-                    -- Statut de la commande la plus recente. Sous-requete
-                    -- plutot que jointure : une jointure sur « la derniere »
-                    -- demanderait un DISTINCT ON ou une fenetre, illisible
-                    -- pour une colonne d'affichage.
-                    (SELECT o.statut FROM commandes o
-                      WHERE o.client_id = c.id
-                      ORDER BY o.date_commande DESC LIMIT 1)
-                        AS derniere_commande_statut
-               FROM clients c
-              WHERE $4::boolean
-                 OR c.nom   ILIKE '%' || $1 || '%' ESCAPE '\\'
-                 OR c.email ILIKE '%' || $1 || '%' ESCAPE '\\'
-                 OR ($2::text IS NOT NULL AND c.telephone LIKE '%' || $2)
-                 OR ($2::text IS NOT NULL AND regexp_replace(
-                        coalesce(c.telephone_brut, ''), '[^0-9]', '', 'g') LIKE '%' || $2)
-              ORDER BY c.nom
-              LIMIT $3`,
-            [motif, suffixe, LIMITE_RECHERCHE, toutLister]
+            `WITH cible AS (
+                SELECT c.id, c.nom, c.email, c.telephone, c.telephone_motif, c.ville,
+                       c.aime, c.evite,
+                       (SELECT count(*)::int FROM commandes o WHERE o.client_id = c.id)
+                           AS nb_commandes,
+                       (SELECT max(o.date_commande) FROM commandes o WHERE o.client_id = c.id)
+                           AS derniere_commande,
+                       -- LE CRM TIENT-IL LA PREMIERE COMMANDE DE CE CLIENT ?
+                       -- primo est calcule par le Lot 1 depuis l'historique
+                       -- WOOCOMMERCE, pas depuis la presence en base : une
+                       -- seule commande primo suffit a dire que nb_commandes
+                       -- est EXACT. Aucune, et c'est un PLANCHER (voir
+                       -- infra/points-ouverts.md). NULL sans commande.
+                       (SELECT bool_or(o.primo) FROM commandes o WHERE o.client_id = c.id)
+                           AS historique_complet,
+                       (SELECT o.statut FROM commandes o
+                         WHERE o.client_id = c.id
+                         ORDER BY o.date_commande DESC LIMIT 1)
+                           AS derniere_commande_statut,
+                       CASE WHEN $8::boolean THEN
+                           (SELECT coalesce(o.numero_affiche, o.id) FROM commandes o
+                             WHERE o.client_id = c.id
+                               AND (o.id ILIKE '%' || $1 || '%' ESCAPE '\\'
+                                    OR o.numero_affiche ILIKE '%' || $1 || '%' ESCAPE '\\')
+                             ORDER BY o.date_commande DESC LIMIT 1)
+                       END AS trouve_par_commande
+                  FROM clients c
+                 WHERE $4::boolean
+                    OR ($5::boolean AND c.nom   ILIKE '%' || $1 || '%' ESCAPE '\\')
+                    OR ($6::boolean AND c.email ILIKE '%' || $1 || '%' ESCAPE '\\')
+                    OR ($7::boolean AND $2::text IS NOT NULL AND c.telephone LIKE '%' || $2)
+                    OR ($7::boolean AND $2::text IS NOT NULL AND regexp_replace(
+                           coalesce(c.telephone_brut, ''), '[^0-9]', '', 'g') LIKE '%' || $2)
+                    OR ($8::boolean AND EXISTS (
+                           SELECT 1 FROM commandes o
+                            WHERE o.client_id = c.id
+                              AND (o.id ILIKE '%' || $1 || '%' ESCAPE '\\'
+                                   OR o.numero_affiche ILIKE '%' || $1 || '%' ESCAPE '\\')))
+             )
+             SELECT *, count(*) OVER () AS total
+               FROM cible
+              WHERE $9::text = ''
+                 OR ($9::text = 'premier' AND nb_commandes = 1 AND historique_complet IS TRUE)
+                 OR ($9::text = 'deja' AND nb_commandes >= 1
+                     AND NOT (nb_commandes = 1 AND historique_complet IS TRUE))
+              ORDER BY nom, id
+              LIMIT $3 OFFSET $10`,
+            [motif, suffixe, LIMITE_RECHERCHE, toutLister,
+             !toutLister && cherche('nom'), !toutLister && cherche('email'), !toutLister && cherche('telephone'),
+             chercheNumero, fidelite, (pageDemandee - 1) * LIMITE_RECHERCHE]
         );
+        const total = Number(clients.rows[0]?.total ?? 0);
+        const pages = Math.max(1, Math.ceil(total / LIMITE_RECHERCHE));
+        const resultats = clients.rows.map(({ total: _t, ...c }) => ({ type: 'client', ...c }));
 
-        // --- 2. Commandes par numero -------------------------------------
-        //
-        // commandes.id et numero_affiche sont tous deux du texte. Jay a l'un
-        // ou l'autre sous les yeux selon qu'il lit un mail client ou Woo.
-        // LEFT JOIN volontaire : une commande peut n'avoir AUCUN client, la
-        // cle etrangere etant en ON DELETE SET NULL.
-        const commandes = !toutLister && (suffixe || saisie.length >= MINIMUM_TELEPHONE)
-            ? await pool.query(
+        // --- 2. Les commandes SANS FICHE qui portent ce numero ------------
+        // commandes.client_id est en ON DELETE SET NULL : une commande peut
+        // n'avoir aucun client. Elle EXISTE, on montre ce que la base sait.
+        // Premiere page seulement, et seulement sur un numero.
+        const orphelines = [];
+        if (chercheNumero && pageDemandee === 1) {
+            const { rows } = await pool.query(
                 `SELECT o.id, o.numero_affiche, o.date_commande, o.statut,
-                        o.total_cts, o.transporteur, o.tracking,
-                        o.client_id, c.nom AS client_nom
+                        o.total_cts, o.transporteur, o.tracking, o.client_id
                    FROM commandes o
-                   LEFT JOIN clients c ON c.id = o.client_id
-                  WHERE o.id             ILIKE '%' || $1 || '%' ESCAPE '\\'
-                     OR o.numero_affiche ILIKE '%' || $1 || '%' ESCAPE '\\'
+                  WHERE o.client_id IS NULL
+                    AND (o.id ILIKE '%' || $1 || '%' ESCAPE '\\'
+                         OR o.numero_affiche ILIKE '%' || $1 || '%' ESCAPE '\\')
                   ORDER BY o.date_commande DESC
                   LIMIT $2`,
                 [motif, LIMITE_RECHERCHE]
-            )
-            : { rows: [] };
-
-        // --- 3. Assemblage ------------------------------------------------
-        const resultats = clients.rows.map((c) => ({ type: 'client', ...c }));
-        const dejaLa = new Set(resultats.map((r) => r.id));
-        const orphelines = [];
-
-        for (const o of commandes.rows) {
-            if (o.client_id === null) {
-                // Commande sans fiche. Elle EXISTE, il faut donc afficher
-                // quelque chose d'utile plutot que rien : le detail part avec
-                // le resultat pour que Jay puisse repondre au telephone.
-                orphelines.push(o);
-            } else if (!dejaLa.has(o.client_id)) {
-                dejaLa.add(o.client_id);
-                resultats.push({
-                    type: 'client',
-                    id: o.client_id,
-                    nom: o.client_nom,
-                    email: null, telephone: null, telephone_motif: null, ville: null,
-                    nb_commandes: null, derniere_commande: o.date_commande,
-                    // Explique pourquoi cette fiche apparait alors que la
-                    // saisie ne ressemble ni a un nom ni a un numero.
-                    trouve_par_commande: o.numero_affiche ?? o.id,
-                });
-            }
-        }
-
-        // Les lignes des commandes orphelines, pour que la carte soit utile.
-        // Une requete de plus, et seulement s'il y en a.
-        if (orphelines.length > 0) {
-            const lignes = await pool.query(
-                `SELECT commande_id, produit, quantite, prix_unitaire_cts
-                   FROM lignes_commande
-                  WHERE commande_id = ANY($1::text[])
-                  ORDER BY id`,
-                [orphelines.map((o) => o.id)]
             );
-            for (const o of orphelines) {
-                o.lignes = lignes.rows.filter((l) => l.commande_id === o.id);
+            orphelines.push(...rows);
+            if (orphelines.length > 0) {
+                const lignes = await pool.query(
+                    `SELECT commande_id, produit, quantite, prix_unitaire_cts
+                       FROM lignes_commande
+                      WHERE commande_id = ANY($1::text[])
+                      ORDER BY id`,
+                    [orphelines.map((o) => o.id)]
+                );
+                for (const o of orphelines) {
+                    o.lignes = lignes.rows.filter((l) => l.commande_id === o.id);
+                }
             }
         }
 
@@ -1328,8 +1326,9 @@ app.get('/api/clients', exigerSession, async (req, res) => {
             requete: saisie,
             resultats,
             commandes_orphelines: orphelines,
-            tronque: clients.rows.length >= LIMITE_RECHERCHE
-                  || commandes.rows.length >= LIMITE_RECHERCHE,
+            total, page: Math.min(pageDemandee, pages), pages, par_page: LIMITE_RECHERCHE,
+            champ, fidelite,
+            tronque: false,
         });
     } catch (err) {
         console.error('[clients] recherche impossible :', err.message);
@@ -4042,11 +4041,14 @@ app.get('/api/commandes', exigerSession, async (req, res) => {
         const pageCommandes = commandes.slice(debut, debut + COMMANDES_PAR_PAGE);
 
         // Le bloc de validation (C3) : adresse, telephone, note client —
-        // pour les commandes A VALIDER de cette page seulement.
-        const aValider = pageCommandes.filter((o) => o.crm.code === 'a_valider').map((o) => o.id);
-        const details = await detailsLivraison(aValider);
+        // pour les commandes A VALIDER de cette page. La NOTE CLIENT, elle,
+        // est lue pour toute la page (partie 2.3, 29/09/2026) : la ligne
+        // la montre quand elle n'est pas vide, quel que soit le statut.
+        const details = await detailsLivraison(pageCommandes.map((o) => o.id));
         for (const o of pageCommandes) {
-            if (o.crm.code === 'a_valider') o.livraison = details.get(o.id) ?? null;
+            const d = details.get(o.id) ?? null;
+            if (o.crm.code === 'a_valider') o.livraison = d;
+            o.note_client = d?.note_client ?? null;
         }
 
         res.json({
@@ -4430,6 +4432,228 @@ app.get('/api/journal', exigerSession, async (req, res) => {
         res.json({ actions: rows, tronque: rows.length >= LIMITE_JOURNAL });
     } catch (err) {
         console.error('[journal] lecture impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * GET /api/historique?date=&type=&numero=
+ *
+ * L'ONGLET HISTORIQUE COMPLET (partie 2.7, 29/09/2026) : le journal des
+ * actions de Jay sur les commandes (journal_actions, comme /api/journal)
+ * ET tout ce qui s'est passe au SAV — appels entrants, sortants, manques
+ * (avec l'issue de qualification), SMS recus et envoyes, mails traites et
+ * envoyes, taches faites. Cinq sources, lues chacune avec le meme filtre de
+ * jour, assemblees en JS dans une forme commune, triees par date.
+ *
+ * `type` : '' (tout) | un code d'ACTIONS_JOURNAL | 'appel' | 'appel_manque'
+ *          | 'sms' | 'mail' | 'tache'.
+ * `numero` : un n° de commande — seules les sources qui en portent un
+ *            (journal, taches) repondent ; les autres sont vides.
+ *
+ * Chaque ligne : { cle, source, cree_le, libelle, ton, detail, commande_id,
+ *   commande_numero, client_id, client_nom, numero, utilisateur, action,
+ *   motif }. Le front n'a qu'une forme a rendre.
+ */
+const TYPES_HISTORIQUE = new Set(['appel', 'appel_manque', 'sms', 'mail', 'tache']);
+
+app.get('/api/historique', exigerSession, async (req, res) => {
+    const date = typeof req.query.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.date)
+        ? req.query.date : null;
+    const typeDemande = String(req.query.type ?? '');
+    const action = ACTIONS_JOURNAL.some((a) => a.valeur === typeDemande) ? typeDemande : null;
+    const type = TYPES_HISTORIQUE.has(typeDemande) ? typeDemande : null;
+    const numero = numeroSansEspaces(String(req.query.numero ?? '').trim()) || null;
+    const motifNumero = echapperLike(numero ?? '');
+    // Le meme intervalle de jour (Europe/Paris) pour toutes les sources.
+    const fenetre = (col) => `($1::date IS NULL
+                     OR (${col} >= $1::date::timestamp AT TIME ZONE 'Europe/Paris'
+                         AND ${col} < ($1::date + 1)::timestamp AT TIME ZONE 'Europe/Paris'))`;
+    const veut = (s) => (type === null && action === null) || (s === 'action' && action !== null)
+        || (s === 'appel' && (type === 'appel' || type === 'appel_manque')) || type === s;
+    try {
+        const lignes = [];
+
+        if (veut('action')) {
+            const { rows } = await pool.query(
+                `SELECT j.id, j.utilisateur, j.commande_id, j.commande_numero,
+                        j.action, j.motif, j.detail, j.cree_le,
+                        c.nom AS client_nom, o.client_id
+                   FROM journal_actions j
+                   LEFT JOIN commandes o ON o.id = j.commande_id
+                   LEFT JOIN clients c ON c.id = o.client_id
+                  WHERE ${fenetre('j.cree_le')}
+                    AND ($2::text IS NULL OR j.action = $2)
+                    AND ($3::text IS NULL
+                         OR j.commande_numero ILIKE '%' || $4 || '%' ESCAPE '\\'
+                         OR j.commande_id     ILIKE '%' || $4 || '%' ESCAPE '\\')
+                  ORDER BY j.cree_le DESC, j.id DESC
+                  LIMIT $5`,
+                [date, action, numero, motifNumero, LIMITE_JOURNAL]
+            );
+            for (const j of rows) {
+                lignes.push({
+                    cle: `j-${j.id}`, source: 'action', cree_le: j.cree_le,
+                    libelle: null, ton: null, action: j.action, motif: j.motif, detail: j.detail,
+                    commande_id: j.commande_id, commande_numero: j.commande_numero,
+                    client_id: j.client_id, client_nom: j.client_nom, numero: null,
+                    utilisateur: j.utilisateur,
+                });
+            }
+        }
+
+        if (veut('tache')) {
+            const { rows } = await pool.query(
+                `SELECT t.id, t.type, t.detail, t.fait_le, t.client_id, t.commande_id,
+                        c.nom AS client_nom, COALESCE(c.telephone, t.numero_inconnu) AS numero,
+                        o.numero_affiche AS commande_numero,
+                        i.qualif_issue, i.qualif_probleme
+                   FROM taches t
+                   LEFT JOIN clients c ON c.id = t.client_id
+                   LEFT JOIN commandes o ON o.id = t.commande_id
+                   LEFT JOIN interactions i ON i.id = t.interaction_id
+                  WHERE t.statut = 'fait' AND t.fait_le IS NOT NULL
+                    AND ${fenetre('t.fait_le')}
+                    AND ($2::text IS NULL
+                         OR o.numero_affiche ILIKE '%' || $3 || '%' ESCAPE '\\'
+                         OR t.commande_id    ILIKE '%' || $3 || '%' ESCAPE '\\')
+                  ORDER BY t.fait_le DESC
+                  LIMIT $4`,
+                [date, numero, motifNumero, LIMITE_JOURNAL]
+            );
+            for (const t of rows) {
+                lignes.push({
+                    cle: `t-${t.id}`, source: 'tache', cree_le: t.fait_le,
+                    libelle: 'Tâche faite', ton: 'sage', action: null, motif: t.type,
+                    detail: [t.detail, t.qualif_issue ? `issue : ${t.qualif_issue}` : null].filter(Boolean).join(' — '),
+                    commande_id: t.commande_id, commande_numero: t.commande_numero ?? t.commande_id,
+                    client_id: t.client_id, client_nom: t.client_nom, numero: t.numero,
+                    utilisateur: UTILISATEUR_SAV,
+                });
+            }
+        }
+
+        // Les sources sans commande : rien a rendre sur un filtre par numero.
+        if (numero === null && veut('appel')) {
+            // Les appels : interactions (avec la qualification) d'abord, la
+            // vue Tasker pour ceux que n8n n'a pas encore ecrits — memes
+            // deux sources, meme dedoublonnage que /api/appels.
+            const interactions = await pool.query(
+                `SELECT i.id, i.type, i.date_interaction, i.duree_sec, i.source_evenement_id,
+                        i.client_id, c.nom AS client_nom, COALESCE(c.telephone, i.numero_inconnu) AS numero,
+                        i.qualif_issue, i.qualif_probleme, i.qualif_commentaire
+                   FROM interactions i
+                   LEFT JOIN clients c ON c.id = i.client_id
+                  WHERE i.type IN ('appel_entrant', 'appel_sortant', 'appel_manque')
+                    AND ${fenetre('i.date_interaction')}
+                    AND ($2::text IS NULL OR i.type = 'appel_manque')
+                  ORDER BY i.date_interaction DESC
+                  LIMIT $3`,
+                [date, type === 'appel_manque' ? 'oui' : null, LIMITE_JOURNAL]
+            );
+            const tasker = await pool.query(
+                `SELECT a.appel_id, a.premier_evenement_id, a.numero, a.sens, a.issue, a.t_debut,
+                        EXTRACT(EPOCH FROM a.duree)::int AS duree_sec, a.client_id, a.client_nom
+                   FROM vue_appels_rattaches a
+                  WHERE ${fenetre('a.t_debut')}
+                    AND ($2::text IS NULL OR a.issue = 'manque')
+                  ORDER BY a.t_debut DESC
+                  LIMIT $3`,
+                [date, type === 'appel_manque' ? 'oui' : null, LIMITE_JOURNAL]
+            );
+            const dejaVus = new Set(interactions.rows.filter((i) => i.source_evenement_id !== null)
+                .map((i) => String(i.source_evenement_id)));
+            const libelleAppel = (t) => (t === 'appel_manque' ? ['Appel manqué', 'red']
+                : t === 'appel_sortant' ? ['Appel passé', 'sage'] : ['Appel reçu', 'sage']);
+            const duree = (sec) => (Number.isInteger(sec) && sec > 0 ? `${Math.floor(sec / 60)} min ${sec % 60} s` : null);
+            for (const i of interactions.rows) {
+                const [libelle, ton] = libelleAppel(i.type);
+                lignes.push({
+                    cle: `i-${i.id}`, source: 'appel', cree_le: i.date_interaction, libelle, ton,
+                    action: null, motif: i.qualif_issue,
+                    detail: [duree(i.duree_sec), i.qualif_probleme ? `problème : ${i.qualif_probleme}` : null,
+                             i.qualif_issue ? `issue : ${i.qualif_issue}` : null, i.qualif_commentaire]
+                        .filter(Boolean).join(' — '),
+                    commande_id: null, commande_numero: null,
+                    client_id: i.client_id, client_nom: i.client_nom, numero: i.numero,
+                    utilisateur: i.type === 'appel_sortant' ? UTILISATEUR_SAV : null,
+                });
+            }
+            for (const a of tasker.rows) {
+                if (dejaVus.has(String(a.premier_evenement_id))) continue;
+                const t = a.issue === 'manque' ? 'appel_manque' : a.sens === 'sortant' ? 'appel_sortant' : 'appel_entrant';
+                const [libelle, ton] = libelleAppel(t);
+                lignes.push({
+                    cle: `a-${a.appel_id}`, source: 'appel', cree_le: a.t_debut, libelle, ton,
+                    action: null, motif: null, detail: duree(a.duree_sec),
+                    commande_id: null, commande_numero: null,
+                    client_id: a.client_id, client_nom: a.client_nom, numero: a.numero,
+                    utilisateur: t === 'appel_sortant' ? UTILISATEUR_SAV : null,
+                });
+            }
+        }
+
+        if (numero === null && veut('sms')) {
+            const { rows } = await pool.query(
+                `SELECT 'r' || i.id AS cle, i.date_interaction AS cree_le, 'SMS reçu' AS libelle,
+                        i.contenu AS texte, i.client_id, c.nom AS client_nom,
+                        COALESCE(c.telephone, i.numero_inconnu) AS numero
+                   FROM interactions i
+                   LEFT JOIN clients c ON c.id = i.client_id
+                  WHERE i.type = 'sms_recu' AND ${fenetre('i.date_interaction')}
+                 UNION ALL
+                 SELECT 'e' || s.id, COALESCE(s.envoye_le, s.cree_le),
+                        CASE WHEN s.envoye_le IS NULL THEN 'SMS en attente' ELSE 'SMS envoyé' END,
+                        s.texte, c.id, c.nom, s.numero
+                   FROM sms_sortants s
+                   LEFT JOIN LATERAL (SELECT c.id, c.nom FROM clients c WHERE c.telephone = s.numero LIMIT 1) c ON true
+                  WHERE ${fenetre('COALESCE(s.envoye_le, s.cree_le)')}
+                 ORDER BY cree_le DESC
+                 LIMIT $2`,
+                [date, LIMITE_JOURNAL]
+            );
+            for (const r of rows) {
+                lignes.push({
+                    cle: `s-${r.cle}`, source: 'sms', cree_le: r.cree_le, libelle: r.libelle,
+                    ton: r.libelle === 'SMS reçu' ? 'blue' : 'ink', action: null, motif: null,
+                    detail: r.texte, commande_id: null, commande_numero: null,
+                    client_id: r.client_id, client_nom: r.client_nom, numero: r.numero,
+                    utilisateur: r.libelle === 'SMS reçu' ? null : UTILISATEUR_SAV,
+                });
+            }
+        }
+
+        if (numero === null && veut('mail')) {
+            const { rows } = await pool.query(
+                `SELECT i.id, i.type, i.date_interaction, i.sujet, i.email_expediteur, i.email_destinataire,
+                        i.client_id, c.nom AS client_nom
+                   FROM interactions i
+                   LEFT JOIN clients c ON c.id = i.client_id
+                  WHERE ((i.type = 'mail_recu' AND i.est_traite = true) OR i.type = 'mail_envoye')
+                    AND ${fenetre('i.date_interaction')}
+                  ORDER BY i.date_interaction DESC
+                  LIMIT $2`,
+                [date, LIMITE_JOURNAL]
+            );
+            for (const m of rows) {
+                const recu = m.type === 'mail_recu';
+                lignes.push({
+                    cle: `m-${m.id}`, source: 'mail', cree_le: m.date_interaction,
+                    libelle: recu ? 'Mail traité' : 'Mail envoyé', ton: recu ? 'sage' : 'ink',
+                    action: null, motif: null,
+                    detail: [m.sujet, recu ? m.email_expediteur : m.email_destinataire].filter(Boolean).join(' — '),
+                    commande_id: null, commande_numero: null,
+                    client_id: m.client_id, client_nom: m.client_nom, numero: null,
+                    utilisateur: recu ? null : UTILISATEUR_SAV,
+                });
+            }
+        }
+
+        lignes.sort((x, y) => new Date(y.cree_le) - new Date(x.cree_le));
+        const rendues = lignes.slice(0, LIMITE_JOURNAL);
+        res.json({ evenements: rendues, tronque: lignes.length > LIMITE_JOURNAL });
+    } catch (err) {
+        console.error('[historique] lecture impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });

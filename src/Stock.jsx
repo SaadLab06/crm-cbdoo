@@ -29,8 +29,8 @@ import {
     lireCommandePourStock, lireMouvementsStock, lireProduits, saisirMouvementsStock,
     renvoyerMouvementStock, annulerMouvementStock, lireAlertesStock, ignorerAlerteStock,
 } from './api.js';
-import { Badge, Carte, TitreSection, Th, Td, Vide } from './composants.jsx';
-import { dateHeure, dateCourte, numeroCommandeLisible } from './format.js';
+import { Badge, Carte, TitreSection, Th, Td, Vide, Numero } from './composants.jsx';
+import { dateHeure, dateCourte } from './format.js';
 // MEME liste que le serveur : l'ecran ne peut pas proposer un type que le
 // serveur refuserait.
 import {
@@ -162,7 +162,7 @@ export default function Stock({ prerempli, surErreurDonnees }) {
                             <button type="button" style={styles.alerteNumero}
                                 onClick={() => setRecherche(String(a.numero_affiche))}
                                 title="Voir ses mouvements">
-                                {numeroCommandeLisible(a.numero_affiche)}
+                                <Numero valeur={a.numero_affiche} />
                             </button>
                             <span style={styles.alerteTexte}>
                                 {a.motif === 'commande_annulee'
@@ -286,7 +286,9 @@ function LigneMouvement({ mouvement: m, numeroDe, confirmation, surRenvoyer,
                 </div>
             </Td>
             <Td style={{ minWidth: 200 }}>
-                <div style={annulee ? styles.barre : undefined}>{m.produit}</div>
+                {/* La VARIETE seule (« GELATO », pas « GELATO - 1 gramme ») :
+                    la colonne Grammes dit le reste (partie 2.5). */}
+                <div style={annulee ? styles.barre : undefined}>{m.variete ?? m.produit}</div>
                 {m.quantite > 1 && <div style={styles.sousTexte}>{m.quantite} × {m.grammage} g</div>}
                 {m.commentaire && <div style={styles.commentaire}>{m.commentaire}</div>}
             </Td>
