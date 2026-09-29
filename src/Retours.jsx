@@ -18,6 +18,14 @@
 // proposees ensuite — numero_affiche visible, id stocke : retours.commande_id
 // est une vraie cle etrangere vers commandes(id), un numero tape a la main
 // serait rejete par la base.
+//
+// RELIE AU STOCK (29/09/2026, partie 4) : le n° de commande tape remplit
+// le client ET propose les produits de la commande (ChoixProduits :
+// quantite ajustable, poids libre pour un retour partiel). AUCUN mouvement
+// tant que le retour n'est pas recu ; au passage a « Reçu », Jay confirme
+// par produit la quantite REVENDABLE — mouvement « Retour revendable » (+)
+// pour celle-ci seulement, le reste va au journal. Une seule fois. Rien de
+// retroactif : les retours existants (texte libre) ne bougent pas.
 // =====================================================================
 
 import { useCallback, useEffect, useState } from 'react';
@@ -25,10 +33,11 @@ import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { C, font, mono } from './palette.js';
 import {
     lireRetours, creerRetour, changerStatutRetour, supprimerRetour,
-    rechercherClients, lireFiche,
+    rechercherClients, lireFiche, lireClientDeCommande, lireProduits,
 } from './api.js';
-import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire } from './composants.jsx';
+import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire, Numero } from './composants.jsx';
 import { dateCourte } from './format.js';
+import ChoixProduits, { blocageLignes, lignesPretes, nouvelleLigne, nouvelUuid } from './ChoixProduits.jsx';
 
 // MEMES LISTES QUE LE SERVEUR (STATUTS_RETOUR / TRANSPORTEURS_RETOUR dans
 // server.js), au caractere pres — apostrophe DROITE dans « l'entrepôt ».
@@ -41,6 +50,8 @@ const STATUTS = [
 ];
 
 const TRANSPORTEURS = ['Chronopost', 'Colissimo', 'Mondial Relay', 'GLS'];
+// Le statut qui fait rentrer la fleur : la reception confirmee (partie 4).
+const STATUT_RECU = 'Reçu à l\'entrepôt';
 
 // Ton du badge par statut. Un statut inconnu s'affiche brut en neutre,
 // meme regle que les statuts de commande : ne jamais casser l'ecran.
@@ -53,6 +64,19 @@ const TONS_STATUT = {
 
 export default function Retours({ surErreurDonnees }) {
     const [liste, setListe] = useState(null);
+    // Le catalogue (varietes, paliers) pour les produits de la commande.
+    const [catalogue, setCatalogue] = useState(null);
+    useEffect(() => {
+        let vivant = true;
+        lireProduits()
+            .then((d) => { if (vivant) setCatalogue(d.produits ?? []); })
+            .catch(() => { if (vivant) setCatalogue([]); });
+        return () => { vivant = false; };
+    }, []);
+    // La reception a confirmer : { id, lignes } — un seul retour a la fois.
+    const [reception, setReception] = useState(null);
+    const [avertissementStock, setAvertissementStock] = useState(null);
+    const stockEnEchec = (resultat) => (resultat?.mouvements ?? []).some((m) => m.envoi_statut !== 'envoye');
     const [echec, setEchec] = useState(false);
     const [saisie, setSaisie] = useState(() => filtresMemorises('retours', { saisie: '' }).saisie);
     const [formOuvert, setFormOuvert] = useState(false);
@@ -83,14 +107,23 @@ export default function Retours({ surErreurDonnees }) {
         return () => { vivant = false; clearTimeout(minuteur); };
     }, [chargerListe, saisie]);
 
-    async function changerStatut(id, statut) {
+    async function changerStatut(retour, statut, confirmation = null) {
         setErreurAction(null);
+        setAvertissementStock(null);
+        // La reception d'un retour a produits structures : d'abord la
+        // confirmation du revendable, ligne par ligne, dans le tableau.
+        if (statut === STATUT_RECU && !confirmation && (retour.lignes?.length > 0) && !retour.recu_le) {
+            setReception({ id: retour.id, lignes: retour.lignes, revendable: retour.lignes.map((l) => l.quantite), uuid: nouvelUuid() });
+            return;
+        }
         try {
-            await changerStatutRetour(id, statut);
+            const r = await changerStatutRetour(retour.id, statut, confirmation ?? {});
+            setReception(null);
+            if (stockEnEchec(r)) setAvertissementStock('Mouvement(s) de stock non reçus par la base Stock : voir Stock SAV › Mouvements (bouton Renvoyer).');
             await chargerListe();
         } catch (err) {
             if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
-            setErreurAction('Le statut n’a pas pu être enregistré — réessayez.');
+            setErreurAction(err.message || 'Le statut n’a pas pu être enregistré — réessayez.');
             // La liste recharge pour que l'ecran revienne a l'etat REEL de la
             // base plutot que d'afficher un statut qui n'a pas ete pris.
             await chargerListe();
@@ -130,6 +163,7 @@ export default function Retours({ surErreurDonnees }) {
 
             {formOuvert && (
                 <FormulaireRetour
+                    catalogue={catalogue}
                     surCree={async () => {
                         setFormOuvert(false);
                         await chargerListe();
@@ -141,11 +175,12 @@ export default function Retours({ surErreurDonnees }) {
             <input
                 value={saisie}
                 onChange={(e) => setSaisie(e.target.value)}
-                placeholder="Rechercher par nom de client…"
+                placeholder="Rechercher par nom ou n° de commande…"
                 style={styles.champRecherche}
             />
 
             {erreurAction && <div style={styles.erreurAction}>{erreurAction}</div>}
+            {avertissementStock && <Carte style={styles.echec} role="status">{avertissementStock}</Carte>}
 
             {echec && (
                 <Carte style={styles.echec}>
@@ -186,7 +221,10 @@ export default function Retours({ surErreurDonnees }) {
                                             key={r.id}
                                             retour={r}
                                             confirmation={aConfirmer === r.id}
-                                            surChangerStatut={(statut) => changerStatut(r.id, statut)}
+                                            reception={reception?.id === r.id ? reception : null}
+                                            surReception={setReception}
+                                            surConfirmerReception={() => changerStatut(r, STATUT_RECU, { revendable: reception.revendable, uuid: reception.uuid })}
+                                            surChangerStatut={(statut) => changerStatut(r, statut)}
                                             surDemanderSuppression={() => setAConfirmer(r.id)}
                                             surAnnulerSuppression={() => setAConfirmer(null)}
                                             surConfirmerSuppression={() => supprimer(r.id)}
@@ -203,7 +241,7 @@ export default function Retours({ surErreurDonnees }) {
 }
 
 function LigneRetour({
-    retour, confirmation, surChangerStatut,
+    retour, confirmation, reception, surReception, surConfirmerReception, surChangerStatut,
     surDemanderSuppression, surAnnulerSuppression, surConfirmerSuppression,
 }) {
     // Un statut inconnu en base reste choisissable tel quel : sans cette
@@ -223,10 +261,19 @@ function LigneRetour({
                         ? <span style={styles.nomLibre}>{retour.nom_libre}</span>
                         : '—')}
             </Td>
-            <Td style={styles.mono}>{retour.commande_numero ?? retour.commande_id ?? '—'}</Td>
+            <Td style={styles.mono}>{retour.commande_id ? <Numero valeur={retour.commande_numero ?? retour.commande_id} /> : '—'}</Td>
             <Td>{retour.transporteur}</Td>
             <Td style={styles.mono}>{retour.tracking ?? '—'}</Td>
-            <Td style={{ lineHeight: 1.5 }}>{retour.produit ?? '—'}</Td>
+            <Td style={{ lineHeight: 1.5 }}>
+                {retour.produit ?? '—'}
+                {/* Recu : le revendable confirme, et les mouvements vivants. */}
+                {retour.recu_le && retour.lignes && (
+                    <div style={styles.revendable}>
+                        revendable : {retour.lignes.map((l) => `${l.revendable ?? 0}/${l.quantite}`).join(', ')}
+                        {retour.nb_mouvements > 0 && <> · <Badge ton="sage">stock +{retour.nb_mouvements}</Badge></>}
+                    </div>
+                )}
+            </Td>
             <Td style={{ lineHeight: 1.5 }}>{retour.motif}</Td>
             <Td>
                 {/* LE STATUT SE CHANGE ICI, dans la ligne : c'est Jay qui le
@@ -235,13 +282,39 @@ function LigneRetour({
                 <div style={styles.celluleStatut}>
                     <Badge ton={TONS_STATUT[retour.statut] ?? 'ink'}>{retour.statut}</Badge>
                     <select
-                        value={retour.statut}
+                        value={reception ? STATUT_RECU : retour.statut}
                         onChange={(e) => surChangerStatut(e.target.value)}
                         style={styles.selecteurStatut}
                         aria-label="Changer le statut"
                     >
                         {options.map((s) => <option key={s} value={s}>{s}</option>)}
                     </select>
+                    {/* LA RECEPTION (partie 4) : par produit, la quantite
+                        revendable — c'est elle seule qui rentre en stock. */}
+                    {reception && (
+                        <div style={styles.reception}>
+                            {reception.lignes.map((l, i) => (
+                                <div key={i} style={styles.receptionLigne}>
+                                    <input type="number" min="0" max={l.quantite} step="1"
+                                        value={reception.revendable[i]}
+                                        onChange={(e) => {
+                                            const suite = [...reception.revendable];
+                                            suite[i] = parseInt(e.target.value, 10);
+                                            surReception({ ...reception, revendable: suite });
+                                        }}
+                                        style={styles.nombre} aria-label={`Revendable ${l.variete}`} />
+                                    <span>/ {l.quantite} × {l.grammage} g {l.variete}</span>
+                                </div>
+                            ))}
+                            <div style={styles.receptionActions}>
+                                <button type="button" onClick={surConfirmerReception} style={styles.boutonRecu}
+                                    disabled={reception.revendable.some((n, i) => !Number.isInteger(n) || n < 0 || n > reception.lignes[i].quantite)}>
+                                    Reçu · revendable en stock
+                                </button>
+                                <BoutonSecondaire onClick={() => surReception(null)}>Annuler</BoutonSecondaire>
+                            </div>
+                        </div>
+                    )}
                 </div>
             </Td>
             <Td style={{ whiteSpace: 'nowrap', color: C.soft }}>
@@ -275,7 +348,7 @@ function aujourdhui() {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-function FormulaireRetour({ surCree, surErreurDonnees }) {
+function FormulaireRetour({ catalogue, surCree, surErreurDonnees }) {
     // --- Rattachement client, par RECHERCHE --------------------------
     const [clientSaisie, setClientSaisie] = useState('');
     const [resultats, setResultats] = useState(null);
@@ -283,6 +356,13 @@ function FormulaireRetour({ surCree, surErreurDonnees }) {
     // --- Commandes du client choisi ----------------------------------
     const [commandes, setCommandes] = useState([]);
     const [commandeId, setCommandeId] = useState('');
+    // --- Le n° de commande tape (partie 4) : remplit le client, la
+    //     commande, et propose ses produits. ---------------------------
+    const [numeroSaisi, setNumeroSaisi] = useState('');
+    const [commandeInfo, setCommandeInfo] = useState(null);   // { etat, nom }
+    // Les produits structures : lignes ChoixProduits, depuis la commande.
+    const [lignes, setLignes] = useState([]);
+    const [modeTexte, setModeTexte] = useState(false);
     // --- Les champs du retour ----------------------------------------
     const [transporteur, setTransporteur] = useState(TRANSPORTEURS[0]);
     const [tracking, setTracking] = useState('');
@@ -314,6 +394,38 @@ function FormulaireRetour({ surCree, surErreurDonnees }) {
         return () => { vivant = false; clearTimeout(minuteur); };
     }, [clientSaisie, client, surErreurDonnees]);
 
+    // Le n° de commande, apres 250 ms sans frappe : client + commande +
+    // produits (lignes de fleur, un grammage hors palier passe en libre).
+    useEffect(() => {
+        const numero = numeroSaisi.trim();
+        if (numero.length === 0) { setCommandeInfo(null); return undefined; }
+        let vivant = true;
+        setCommandeInfo({ etat: 'recherche' });
+        const minuteur = setTimeout(async () => {
+            try {
+                const r = await lireClientDeCommande(numero);
+                if (!vivant) return;
+                if (!r.trouvee) { setCommandeInfo({ etat: 'introuvable' }); return; }
+                if (!r.client_id) { setCommandeInfo({ etat: 'sans_fiche' }); return; }
+                setClient({ id: r.client_id, nom: r.client_nom });
+                setClientSaisie('');
+                setResultats(null);
+                setCommandes([{ id: r.commande_id, numero_affiche: r.numero_affiche, date_commande: r.date_commande }]);
+                setCommandeId(r.commande_id);
+                setLignes((r.lignes ?? []).map((l) => {
+                    const paliers = (catalogue ?? []).find((p) => p.variete === l.variete)?.poids ?? [];
+                    return nouvelleLigne({ ...l, libre: !paliers.includes(l.grammage) });
+                }));
+                setCommandeInfo({ etat: 'remplie', nom: r.client_nom });
+            } catch (err) {
+                if (!vivant) return;
+                if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+                setCommandeInfo(null);
+            }
+        }, 250);
+        return () => { vivant = false; clearTimeout(minuteur); };
+    }, [numeroSaisi, catalogue, surErreurDonnees]);
+
     async function choisirClient(c) {
         setClient({ id: c.id, nom: c.nom });
         setClientSaisie('');
@@ -337,9 +449,15 @@ function FormulaireRetour({ surCree, surErreurDonnees }) {
         setClient(null);
         setCommandes([]);
         setCommandeId('');
+        setLignes([]);
+        setNumeroSaisi('');
     }
 
-    const incomplet = produit.trim().length === 0
+    // Les produits au catalogue, quand une commande est rattachee et que
+    // Jay n'a pas choisi le texte ; le texte libre sinon.
+    const modeCatalogue = commandeId !== '' && !modeTexte && (catalogue?.length ?? 0) > 0;
+    const raisonLignes = modeCatalogue ? blocageLignes(lignes) : null;
+    const incomplet = (modeCatalogue ? (lignesPretes(lignes).length === 0 || raisonLignes !== null) : produit.trim().length === 0)
         || motif.trim().length === 0
         || dateRetour.length === 0;
     const inactif = enCours || incomplet;
@@ -359,7 +477,9 @@ function FormulaireRetour({ surCree, surErreurDonnees }) {
                 commande_id: commandeId || null,
                 transporteur,
                 tracking: tracking.trim() || null,
-                produit: produit.trim(),
+                // Au catalogue : les lignes (le texte est genere par le
+                // serveur, aucun mouvement avant la reception).
+                ...(modeCatalogue ? { lignes: lignesPretes(lignes) } : { produit: produit.trim() }),
                 motif: motif.trim(),
                 statut,
                 date_retour: dateRetour,
@@ -379,6 +499,19 @@ function FormulaireRetour({ surCree, surErreurDonnees }) {
         <Carte style={styles.formulaire}>
             <form onSubmit={enregistrer}>
                 <div style={styles.grilleChamps}>
+                    {/* LE N° DE COMMANDE D'ABORD (partie 4) : il remplit le
+                        client et propose les produits. Table locale, sans
+                        webhook — meme aide que le formulaire Renvoi. */}
+                    <label style={styles.etiquette}>N° de commande
+                        <input value={numeroSaisi}
+                            onChange={(e) => setNumeroSaisi(e.target.value)}
+                            placeholder="Ex : 457380" style={{ ...styles.champ, fontFamily: mono }} />
+                        {commandeInfo?.etat === 'recherche' && <span style={styles.indice}>Recherche…</span>}
+                        {commandeInfo?.etat === 'introuvable' && <span style={styles.indiceAlerte}>Commande introuvable dans le CRM.</span>}
+                        {commandeInfo?.etat === 'sans_fiche' && <span style={styles.indiceAlerte}>Commande sans fiche client.</span>}
+                        {commandeInfo?.etat === 'remplie' && <span style={styles.indice}>Client : {commandeInfo.nom}.</span>}
+                    </label>
+
                     <label style={styles.etiquette}>Client (facultatif)
                         {client
                             ? <span style={styles.clientChoisi}>
@@ -457,10 +590,17 @@ function FormulaireRetour({ surCree, surErreurDonnees }) {
                             placeholder="Ex : XT884201456FR" style={styles.champ} />
                     </label>
 
-                    <label style={styles.etiquette}>Produit
-                        <input value={produit} onChange={(e) => setProduit(e.target.value)}
-                            placeholder="Ex : 4g Greekush + 2g SRH" style={styles.champ} />
-                    </label>
+                    {!modeCatalogue && (
+                        <label style={styles.etiquette}>Produit
+                            <input value={produit} onChange={(e) => setProduit(e.target.value)}
+                                placeholder="Ex : 4g Greekush + 2g SRH" style={styles.champ} />
+                            {commandeId !== '' && modeTexte && (
+                                <button type="button" onClick={() => setModeTexte(false)} style={styles.lienMode}>
+                                    → produits de la commande (stock)
+                                </button>
+                            )}
+                        </label>
+                    )}
 
                     <label style={styles.etiquette}>Motif du retour
                         <input value={motif} onChange={(e) => setMotif(e.target.value)}
@@ -479,6 +619,19 @@ function FormulaireRetour({ surCree, surErreurDonnees }) {
                     </label>
                 </div>
 
+                {/* Les produits de la commande (partie 4) : quantite
+                    ajustable, poids libre pour un retour partiel, une ligne
+                    se retire. Aucun mouvement avant la reception. */}
+                {modeCatalogue && (
+                    <div style={styles.produits}>
+                        <ChoixProduits catalogue={catalogue} lignes={lignes} surChanger={setLignes}
+                            desactive={enCours} boutonAjouter="+ Produit" />
+                        <button type="button" onClick={() => setModeTexte(true)} disabled={enCours} style={styles.lienMode}>
+                            Texte libre, sans stock
+                        </button>
+                    </div>
+                )}
+
                 {erreur && <div style={styles.erreur}>{erreur}</div>}
 
                 <div style={styles.actions}>
@@ -489,7 +642,7 @@ function FormulaireRetour({ surCree, surErreurDonnees }) {
                     {/* UN BOUTON DESACTIVE DIT POURQUOI. */}
                     {incomplet && !enCours && (
                         <span style={styles.raison}>
-                            Produit, motif et date sont obligatoires.
+                            {raisonLignes ?? 'Produit, motif et date sont obligatoires.'}
                         </span>
                     )}
                 </div>
@@ -563,7 +716,25 @@ const styles = {
     resultatEmail: { color: C.soft, fontSize: 12.5 },
     aucun: { font: `12.5px ${font}`, color: C.soft, padding: '7px 10px' },
     indice: { font: `12px ${font}`, color: C.soft, fontStyle: 'italic' },
+    indiceAlerte: { font: `12px ${font}`, color: C.amber },
     nomLibre: { fontWeight: 400, fontStyle: 'italic', color: C.ink },
+    revendable: { font: `12px ${font}`, color: C.soft, marginTop: 3 },
+    reception: { display: 'flex', flexDirection: 'column', gap: 5, marginTop: 4, font: `12.5px ${font}`, color: C.ink },
+    receptionLigne: { display: 'flex', gap: 6, alignItems: 'center', whiteSpace: 'nowrap' },
+    receptionActions: { display: 'flex', gap: 6, alignItems: 'center' },
+    nombre: {
+        width: 46, font: `13px ${mono}`, padding: '3px 6px', textAlign: 'right',
+        border: `1px solid ${C.sageLine}`, borderRadius: 7, background: C.card,
+    },
+    boutonRecu: {
+        font: `600 12.5px ${font}`, color: '#FFFFFF', background: C.forest,
+        border: 'none', borderRadius: 7, padding: '5px 11px', cursor: 'pointer', whiteSpace: 'nowrap',
+    },
+    produits: { display: 'flex', flexDirection: 'column', gap: 8, marginTop: 12 },
+    lienMode: {
+        font: `600 12.5px ${font}`, color: C.forest, background: 'transparent', border: 'none',
+        padding: 0, cursor: 'pointer', textDecoration: 'underline', textUnderlineOffset: 3, textAlign: 'left',
+    },
     erreur: { color: C.red, fontSize: 13.5, marginTop: 10 },
     actions: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 12 },
     boutonEnregistrer: {

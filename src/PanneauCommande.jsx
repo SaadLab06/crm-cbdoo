@@ -160,7 +160,7 @@ export default function PanneauCommande({ commande, catalogue, surMiseAJour, sur
 export function tonAction(action) {
     return {
         validation: 'sage', remise_a_valider: 'amber', signalement: 'amber',
-        note: 'blue', mouvement_stock: 'ink', alerte_stock: 'red',
+        note: 'blue', mouvement_stock: 'ink', alerte_stock: 'red', retour_recu: 'sage',
     }[action] ?? 'ink';
 }
 

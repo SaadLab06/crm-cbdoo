@@ -290,9 +290,18 @@ export const lireRetours = (q) =>
 export const creerRetour = (champs) =>
     appelerApi('/api/retours', { methode: 'POST', corps: champs });
 
-/** Faire evoluer le statut, seul champ modifiable. Liste blanche serveur. */
-export const changerStatutRetour = (id, statut) =>
-    appelerApi(`/api/retours/${id}`, { methode: 'PATCH', corps: { statut } });
+/**
+ * Faire evoluer le statut, seul champ modifiable. Liste blanche serveur.
+ * La RECEPTION (partie 4, 29/09/2026) : au passage a « Reçu » d'un retour
+ * avec des produits structures, `revendable` (une quantite par ligne, dans
+ * l'ordre) et `uuid` — le serveur cree les mouvements « Retour revendable »
+ * et repond 409 `reception_a_confirmer` tant qu'ils manquent.
+ */
+export const changerStatutRetour = (id, statut, { revendable, uuid } = {}) =>
+    appelerApi(`/api/retours/${id}`, {
+        methode: 'PATCH',
+        corps: { statut, ...(revendable ? { revendable, uuid } : {}) },
+    });
 
 /** Effacer une ligne — APRES la confirmation explicite de l'ecran. */
 export const supprimerRetour = (id) =>

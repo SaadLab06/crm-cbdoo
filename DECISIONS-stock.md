@@ -234,3 +234,35 @@ SAV avec « Ignorer », et écrit leur première apparition dans
 `journal_actions` (action `alerte_stock`, motif = clé) — c'est la ligne de
 l'Historique. Vérification toutes les 15 minutes, comme la collecte des avis.
 Jay décide ; le CRM ne contre-passe rien tout seul.
+
+## D19. Les renvois et les retours créent leurs mouvements eux-mêmes
+
+Brief du 29/09/2026 (parties 3 et 4, migration 028). Jay ne saisit plus
+« Renvoi colis perdu » ni « Retour revendable » à la main dans Stock SAV :
+les mouvements naissent de ses gestes, et la saisie manuelle reste pour les
+exceptions.
+
+**Renvoi.** Quand la commande est connue du CRM, les produits se choisissent
+au catalogue (`ChoixProduits`, le même composant que le panneau Modifier —
+produit, palier ou poids libre, quantité, « reprendre les produits de la
+commande »). Le texte « Produits renvoyés » du Google Sheet est **généré**
+(« 2 × 4 g GORILLA GLUE ; 3 g WHITE WIDOW V3 ») ; le corps envoyé aux
+webhooks n8n (`corpsRenvoiSheet`) ne change pas. Enregistrer écrit le renvoi
+ET ses mouvements « Renvoi colis perdu » (−) dans la même transaction (uuid
+de saisie, uuid dérivés, `ON CONFLICT DO NOTHING` : un nouvel essai ne
+recrée rien), puis le Sheet et le stock après COMMIT. Modifier les produits
+contre-passe les mouvements vivants et en crée de nouveaux ; supprimer
+contre-passe. `mouvements_sav.renvoi_id` porte le lien, sans FK. Une
+commande inconnue du CRM garde le texte libre, sans mouvement.
+
+**Retour.** Le n° de commande remplit le client et propose les produits de
+la commande (quantité ajustable, poids libre pour un retour partiel).
+**Aucun mouvement à la création**, quel que soit le statut. Au passage à
+« Reçu à l'entrepôt », Jay confirme par produit la quantité **revendable** :
+mouvement « Retour revendable » (+) pour celle-ci seulement ; le reste va au
+journal (`retour_recu`). `retours.recu_le` fige la réception : une seule
+fois. Supprimer un retour reçu contre-passe. Un retour sur une commande
+remboursée est autorisé (exception de D18).
+
+**Rien de rétroactif** : renvois et retours existants ont `lignes` NULL, ils
+ne bougent pas.

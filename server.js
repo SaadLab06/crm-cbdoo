@@ -2356,6 +2356,8 @@ const STATUTS_RETOUR = [
     'Reçu à l\'entrepôt',
     'Jamais reçu',
 ];
+// Le statut qui fait rentrer la fleur (partie 4) : la reception confirmee.
+const STATUT_RETOUR_RECU = 'Reçu à l\'entrepôt';
 
 // Les quatre transporteurs du prototype. Ferme aussi : un transporteur
 // inconnu en base s'afficherait brut, mais on n'en cree pas de nouveaux.
@@ -2380,7 +2382,7 @@ const LIMITE_TEXTE_RETOUR = 2_000;
  * deux ne sont jamais remplis ensemble, le POST normalise.
  */
 app.get('/api/retours', exigerSession, async (req, res) => {
-    const saisie = String(req.query.q ?? '').trim();
+    const saisie = numeroSansEspaces(String(req.query.q ?? '').trim());
     const sansRecherche = saisie.length === 0;
     const motif = echapperLike(saisie);
 
@@ -2390,13 +2392,19 @@ app.get('/api/retours', exigerSession, async (req, res) => {
                     r.client_nom AS nom_libre,
                     r.commande_id, o.numero_affiche AS commande_numero,
                     r.transporteur, r.tracking, r.produit, r.motif, r.statut,
-                    r.date_retour, r.cree_le
+                    r.date_retour, r.cree_le, r.lignes, r.recu_le,
+                    (SELECT count(*)::int FROM mouvements_sav m
+                      WHERE m.retour_id = r.id AND m.type <> '${TYPE_CONTRE_PASSATION}'
+                        AND NOT EXISTS (SELECT 1 FROM mouvements_sav cp WHERE cp.annule_uuid = m.uuid))
+                        AS nb_mouvements
                FROM retours r
                LEFT JOIN clients cl ON cl.id = r.client_id
                LEFT JOIN commandes o ON o.id = r.commande_id
               WHERE $2::boolean
                  OR cl.nom ILIKE '%' || $3 || '%' ESCAPE '\\'
                  OR r.client_nom ILIKE '%' || $3 || '%' ESCAPE '\\'
+                 OR r.commande_id ILIKE '%' || $3 || '%' ESCAPE '\\'
+                 OR o.numero_affiche ILIKE '%' || $3 || '%' ESCAPE '\\'
               ORDER BY r.date_retour DESC NULLS LAST, r.cree_le DESC
               LIMIT $1`,
             [LIMITE_RETOURS, sansRecherche, motif]
@@ -2429,7 +2437,16 @@ app.post('/api/retours', exigerSession, express.json({ limit: '16kb' }), async (
         return res.status(400).json({ erreur: 'statut invalide' });
     }
 
-    const produit = typeof c.produit === 'string' ? c.produit.trim() : '';
+    // Les produits STRUCTURES (partie 4, 29/09/2026) : la liste des produits
+    // de la commande, quantites ajustees, poids libre pour un retour
+    // partiel. Le texte `produit` en est genere. Sans eux : texte libre.
+    let lignes = null;
+    if (Array.isArray(c.lignes) && c.lignes.length > 0) {
+        const n = normaliserLignesProduits(c.lignes);
+        if (!n.ok) return res.status(400).json({ erreur: n.erreur });
+        lignes = n.lignes.map((l) => ({ ...l, revendable: null }));
+    }
+    const produit = lignes ? texteProduits(lignes) : (typeof c.produit === 'string' ? c.produit.trim() : '');
     const motif = typeof c.motif === 'string' ? c.motif.trim() : '';
     if (produit.length === 0 || motif.length === 0) {
         return res.status(400).json({ erreur: 'produit et motif sont obligatoires' });
@@ -2497,16 +2514,25 @@ app.post('/api/retours', exigerSession, express.json({ limit: '16kb' }), async (
                 return res.status(400).json({ erreur: 'commande introuvable pour ce client' });
             }
         }
+        // Des produits structures exigent la commande : les mouvements
+        // « Retour revendable » la portent, et le catalogue les verifie.
+        if (lignes !== null) {
+            if (commandeId === null) return res.status(400).json({ erreur: 'des produits structurés exigent une commande' });
+            const p = await preparerLignesStock(lignes);
+            if (!p.ok) return res.status(400).json({ erreur: p.erreur });
+        }
 
         const { rows } = await pool.query(
             `INSERT INTO retours
                     (client_id, client_nom, commande_id, transporteur, tracking,
-                     produit, motif, statut, date_retour)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     produit, motif, statut, date_retour, lignes)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              RETURNING id`,
             [clientId, nomLibre, commandeId, transporteur, tracking,
-             produit, motif, statut, dateRetour]
+             produit, motif, statut, dateRetour, lignes ? JSON.stringify(lignes) : null]
         );
+        // AUCUN mouvement a la creation, quel que soit le statut : le stock
+        // ne bouge qu'a la reception confirmee (PATCH, revendable).
         res.status(201).json({ ok: true, id: rows[0].id });
     } catch (err) {
         console.error('[retours] creation impossible :', err.message);
@@ -2519,25 +2545,85 @@ app.post('/api/retours', exigerSession, express.json({ limit: '16kb' }), async (
  * Les autres champs ne se modifient pas : une erreur de saisie se corrige
  * en supprimant la ligne (confirmation explicite) et en la recreant.
  */
-app.patch('/api/retours/:id', exigerSession, express.json({ limit: '4kb' }), async (req, res) => {
+app.patch('/api/retours/:id', exigerSession, express.json({ limit: '16kb' }), async (req, res) => {
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
         return res.status(400).json({ erreur: 'identifiant invalide' });
     }
-    const statut = typeof req.body?.statut === 'string' ? req.body.statut.trim() : '';
+    const corps = req.body ?? {};
+    const statut = typeof corps.statut === 'string' ? corps.statut.trim() : '';
     if (!STATUTS_RETOUR.includes(statut)) {
         return res.status(400).json({ erreur: 'statut invalide' });
     }
+    // LA RECEPTION (partie 4) : au passage a « Reçu », pour un retour avec
+    // des produits structures pas encore recu, Jay confirme par produit la
+    // quantite REVENDABLE — `revendable: [n, n, ...]`, dans l'ordre des
+    // lignes — avec l'uuid de la saisie. Mouvement « Retour revendable »
+    // (+) pour chaque quantite > 0 ; le reste ne bouge pas, mais le journal
+    // le dit. Une seule fois : recu_le fige la reception.
+    const revendable = Array.isArray(corps.revendable) ? corps.revendable : null;
+    const uuid = typeof corps.uuid === 'string' && FORME_UUID.test(corps.uuid) ? corps.uuid.toLowerCase() : null;
 
     try {
-        const { rows } = await pool.query(
-            `UPDATE retours SET statut = $1 WHERE id = $2 RETURNING id, statut`,
-            [statut, id]
-        );
-        if (rows.length === 0) {
-            return res.status(404).json({ erreur: 'retour introuvable' });
+        const { rows: existants } = await pool.query(
+            `SELECT r.id, r.statut, r.lignes, r.recu_le, r.commande_id FROM retours r WHERE r.id = $1`, [id]);
+        if (existants.length === 0) return res.status(404).json({ erreur: 'retour introuvable' });
+        const retour = existants[0];
+        const lignes = lignesDeBase(retour.lignes);
+        const reception = statut === STATUT_RETOUR_RECU && lignes !== null && lignes.length > 0 && !retour.recu_le;
+
+        if (!reception) {
+            const { rows } = await pool.query(
+                `UPDATE retours SET statut = $1 WHERE id = $2 RETURNING id, statut`, [statut, id]);
+            return res.json({ ok: true, id: rows[0].id, statut: rows[0].statut, mouvements: [] });
         }
-        res.json({ ok: true, id: rows[0].id, statut: rows[0].statut });
+
+        // --- La reception : les quantites revendables, ligne par ligne ---
+        if (!revendable || revendable.length !== lignes.length) {
+            return res.status(409).json({ erreur: 'reception_a_confirmer', lignes, message: 'Confirmez la quantité revendable de chaque produit.' });
+        }
+        if (!uuid) return res.status(400).json({ erreur: 'identifiant de saisie manquant' });
+        for (let i = 0; i < lignes.length; i += 1) {
+            const n = revendable[i];
+            if (!Number.isInteger(n) || n < 0 || n > lignes[i].quantite) {
+                return res.status(400).json({ erreur: `${lignes[i].variete} : revendable de 0 à ${lignes[i].quantite}` });
+            }
+        }
+        const commande = await commandePourStock(retour.commande_id);
+        if (!commande) return res.status(400).json({ erreur: 'commande introuvable dans le CRM' });
+        const aRentrer = lignes.map((l, i) => ({ ...l, quantite: revendable[i] })).filter((l) => l.quantite > 0);
+        const p = await preparerLignesStock(aRentrer);
+        if (!p.ok) return res.status(400).json({ erreur: p.erreur });
+        const confirmees = lignes.map((l, i) => ({ ...l, revendable: revendable[i] }));
+        const bilan = confirmees.map((l) => `${l.revendable}/${l.quantite} × ${l.grammage} g ${l.variete}`).join(' ; ');
+
+        const client = await pool.connect();
+        let mouvements = [];
+        try {
+            await client.query('BEGIN');
+            await client.query(
+                `UPDATE retours SET statut = $1, recu_le = now(), lignes = $3 WHERE id = $2`,
+                [statut, id, JSON.stringify(confirmees)]);
+            await journaliser(client, {
+                commandeId: commande.id, commandeNumero: commande.numero_affiche,
+                action: 'retour_recu', motif: null,
+                detail: `Retour n° ${id} reçu — revendable : ${bilan}`,
+            });
+            if (p.lignes.length > 0) {
+                mouvements = await ecrireMouvementsSaisie(client, {
+                    type: 'retour_revendable', lignes: p.lignes, uuidBase: uuid, commande,
+                    retourId: id, commentaire: `Retour n° ${id} reçu`,
+                });
+            }
+            await client.query('COMMIT');
+        } catch (err) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw err;
+        } finally {
+            client.release();
+        }
+        const envoyes = await envoyerLignesStock(mouvements);
+        res.json({ ok: true, id, statut, recu: true, mouvements: envoyes });
     } catch (err) {
         console.error('[retours] statut impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
@@ -2560,13 +2646,27 @@ app.delete('/api/retours/:id', exigerSession, async (req, res) => {
     }
 
     try {
-        const { rows } = await pool.query(
-            `DELETE FROM retours WHERE id = $1 RETURNING id`, [id]
-        );
-        if (rows.length === 0) {
-            return res.status(404).json({ erreur: 'retour introuvable' });
+        // Un retour deja recu a fait rentrer de la fleur : la supprimer
+        // contre-passe ses mouvements, dans la meme transaction (partie 4).
+        const client = await pool.connect();
+        let cp = [];
+        try {
+            await client.query('BEGIN');
+            cp = await contrePasserSaisie(client, { retourId: id, commentaire: `Retour n° ${id} supprimé` });
+            const { rows } = await client.query(`DELETE FROM retours WHERE id = $1 RETURNING id`, [id]);
+            if (rows.length === 0) {
+                await client.query('ROLLBACK');
+                return res.status(404).json({ erreur: 'retour introuvable' });
+            }
+            await client.query('COMMIT');
+        } catch (err) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw err;
+        } finally {
+            client.release();
         }
-        res.json({ ok: true });
+        const envoyes = await envoyerLignesStock(cp);
+        res.json({ ok: true, mouvements: envoyes });
     } catch (err) {
         console.error('[retours] suppression impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });

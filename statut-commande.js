@@ -114,6 +114,9 @@ export const ACTIONS_JOURNAL = [
     // sur une commande devenue payee. Le motif porte la cle de l'alerte
     // (commande_annulee:<id>, note_a_reporter:<note>, ignoree:<cle>).
     { valeur: 'alerte_stock', texte: 'Alerte stock' },
+    // Partie 4 : la reception d'un retour confirmee par Jay, avec le
+    // revendable par produit (les mouvements + suivent, journalises a part).
+    { valeur: 'retour_recu', texte: 'Retour reçu' },
 ];
 export const libelleAction = (valeur) =>
     ACTIONS_JOURNAL.find((a) => a.valeur === valeur)?.texte ?? String(valeur ?? '');
