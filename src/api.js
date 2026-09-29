@@ -464,3 +464,14 @@ export const renvoyerMouvementStock = (id) =>
 /** La contre-passation : annule une ligne recue par le stock. */
 export const annulerMouvementStock = (id, commentaire) =>
     appelerApi(`/api/stock/mouvements/${id}/annuler`, { methode: 'POST', corps: { commentaire } });
+
+/**
+ * Les alertes stock (partie 0, 29/09/2026) : commandes annulees apres des
+ * mouvements SAV (a contre-passer), notes ecrites En attente sur une
+ * commande payee depuis (a reporter). { alertes: [{ cle, motif, ... }] }.
+ */
+export const lireAlertesStock = () => appelerApi('/api/stock/alertes');
+
+/** L'alerte ne revient plus (journalisee). */
+export const ignorerAlerteStock = (cle) =>
+    appelerApi('/api/stock/alertes/ignorer', { methode: 'POST', corps: { cle } });

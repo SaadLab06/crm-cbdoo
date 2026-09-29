@@ -49,6 +49,7 @@ import {
     STATUTS_CRM, MOTIFS_PROBLEME, ACTIONS_JOURNAL, SLUGS_WOO,
     enrichirCommande, calculerStatutColis, libelleMotifProbleme,
     statutColisParCode as statutColisParCodeServeur,
+    STATUTS_CRM_SANS_STOCK, stockAutorise, messageNoteSeule,
 } from './statut-commande.js';
 
 const RACINE = path.dirname(fileURLToPath(import.meta.url));
@@ -4064,6 +4065,14 @@ app.get('/api/commandes', exigerSession, async (req, res) => {
  * rendent apres coup, pour que l'ecran se mette a jour sans recharger.
  */
 async function lireCommandeEnrichie(commandeId, maintenant = new Date()) {
+    const parId = await lireCommandesEnrichies([commandeId], maintenant);
+    return parId.get(commandeId) ?? null;
+}
+
+/** Plusieurs commandes enrichies, par id : Map(id -> commande). */
+async function lireCommandesEnrichies(ids, maintenant = new Date()) {
+    const parId = new Map();
+    if (ids.length === 0) return parId;
     const { rows } = await pool.query(
         `SELECT o.id, o.numero_affiche, o.date_commande, o.date_paiement,
                 o.statut, o.primo, o.paiement, o.transporteur, o.mode_livraison,
@@ -4080,10 +4089,11 @@ async function lireCommandeEnrichie(commandeId, maintenant = new Date()) {
            FROM commandes o
            LEFT JOIN clients c ON c.id = o.client_id
            ${SQL_JOINTURES_STATUT_CRM}
-          WHERE o.id = $1`,
-        [commandeId]
+          WHERE o.id = ANY($1::text[])`,
+        [ids]
     );
-    return rows.length === 0 ? null : poserCrm(rows[0], maintenant);
+    for (const r of rows) parId.set(r.id, poserCrm(r, maintenant));
+    return parId;
 }
 
 /** L'identifiant de commande d'une route, ou null. Texte : c'est l'id Woo. */
@@ -4584,6 +4594,16 @@ app.post('/api/commandes/:id/modifier', exigerSession, express.json({ limit: '32
     }
 
     try {
+        // --- La regle stock / statut (partie 0) --------------------------
+        // Non validee ou en attente : la note seule. Le serveur le refuse
+        // meme si l'ecran l'a propose. Le code CRM est fige sur la note.
+        const avant = await lireCommandeEnrichie(commandeId);
+        if (!avant) return res.status(404).json({ erreur: 'commande introuvable' });
+        const codeCrm = avant.crm.code;
+        if (!stockAutorise(codeCrm) && lignes.length > 0) {
+            return res.status(409).json({ erreur: messageNoteSeule(codeCrm), note_seule: true, crm: avant.crm });
+        }
+
         // --- Les lignes de stock, depuis le catalogue -------------------
         const catalogue = lignes.some((l) => l.grammage !== null) ? await lireCatalogue() : null;
         const aEcrire = [];
@@ -4636,10 +4656,10 @@ app.post('/api/commandes/:id/modifier', exigerSession, express.json({ limit: '32
 
             if (!deja) {
                 const { rows } = await client.query(
-                    `INSERT INTO notes_commande (commande_id, commande_numero, texte, auteur, mouvement)
-                     VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+                    `INSERT INTO notes_commande (commande_id, commande_numero, texte, auteur, mouvement, statut_crm)
+                     VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
                     [commandeId, cmd.numero_affiche ?? commandeId, note, UTILISATEUR_SAV,
-                     aEcrire[0]?.type ?? null]
+                     aEcrire[0]?.type ?? null, codeCrm]
                 );
                 noteRow = rows[0];
                 await journaliser(client, {
@@ -5182,6 +5202,15 @@ app.post('/api/stock/mouvements', exigerSession, express.json({ limit: '32kb' })
             if (commande === null) {
                 return res.status(404).json({ erreur: `Commande ${numero} introuvable dans le CRM.` });
             }
+            // La regle stock / statut (partie 0) : rien ne sort du stock
+            // pour une commande non validee ou en attente. Un retour
+            // revendable (+) reste possible : c'est de la fleur qui rentre.
+            if (type.code !== 'retour_revendable') {
+                const enrichie = await lireCommandeEnrichie(commande.id);
+                if (enrichie && !stockAutorise(enrichie.crm.code)) {
+                    return res.status(409).json({ erreur: messageNoteSeule(enrichie.crm.code), crm: enrichie.crm });
+                }
+            }
         }
 
         // --- Les lignes, dans la forme qui part -----------------------
@@ -5381,6 +5410,150 @@ app.post('/api/stock/mouvements/:id/annuler', exigerSession, express.json({ limi
             return res.status(409).json({ erreur: 'Cette ligne est déjà annulée.' });
         }
         console.error('[stock] contre-passation impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+// ---------------------------------------------------------------------
+// LES ALERTES STOCK (partie 0, 29/09/2026). Deux cas, calcules a la
+// lecture, jamais figes :
+//   commande_annulee   la commande a des mouvements SAV non contre-passes
+//                      et elle est « Non validée » aujourd'hui (annulee,
+//                      remboursee, attente expiree) : la fleur n'est pas
+//                      partie, Jay fait « Annuler » (contre-passation).
+//                      PAS DE CONTRE-PASSATION AUTOMATIQUE.
+//   note_a_reporter    une note ecrite pendant que la commande etait
+//                      « En attente » (note seule, stock inchange), et la
+//                      commande est payee depuis, sans mouvement SAV
+//                      posterieur a la note : les gestes sont a reporter.
+// Une alerte disparait d'elle-meme (tout contre-passe, un mouvement
+// apres la note) ou par « Ignorer » (journal, motif ignoree:<cle>). La
+// premiere apparition d'une alerte ecrit UNE ligne dans le journal
+// (Historique), motif = cle.
+// ---------------------------------------------------------------------
+const INTERVALLE_ALERTES_STOCK = 15 * 60 * 1000;
+const DELAI_PREMIERES_ALERTES_STOCK = 90 * 1000;
+
+async function lireAlertesStock({ journal = true } = {}) {
+    const maintenant = new Date();
+    // 1. Les commandes qui ont des SORTIES de stock vivantes (types de sens
+    //    −1, ni contre-passation, ni contre-passees). Un retour revendable
+    //    (+) sur une commande remboursee est normal, il n'alerte pas.
+    const typesSortie = TYPES_MOUVEMENT.filter((t) => t.sens === -1).map((t) => t.code);
+    const { rows: vivants } = await pool.query(
+        `SELECT m.commande_id, count(*)::int AS n, sum(m.grammes)::int AS grammes,
+                max(m.cree_le) AS dernier_le
+           FROM mouvements_sav m
+           LEFT JOIN mouvements_sav cp ON cp.annule_uuid = m.uuid
+          WHERE m.commande_id IS NOT NULL
+            AND m.type = ANY($1::text[]) AND cp.id IS NULL
+          GROUP BY m.commande_id`,
+        [typesSortie]
+    );
+    // 2. Les notes ecrites En attente, sans mouvement SAV apres elles.
+    const { rows: notes } = await pool.query(
+        `SELECT n.id, n.commande_id, n.texte, n.cree_le
+           FROM notes_commande n
+          WHERE n.statut_crm = 'en_attente' AND n.commande_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM mouvements_sav m
+                             WHERE m.commande_id = n.commande_id AND m.cree_le > n.cree_le)
+          ORDER BY n.cree_le`
+    );
+    // 3. Ce que le journal sait deja : les alertes deja ecrites, les ignorees.
+    const { rows: connues } = await pool.query(
+        `SELECT motif FROM journal_actions WHERE action = 'alerte_stock'`
+    );
+    const dejaEcrites = new Set();
+    const ignorees = new Set();
+    for (const c of connues) {
+        const motif = String(c.motif ?? '');
+        if (motif.startsWith('ignoree:')) ignorees.add(motif.slice('ignoree:'.length));
+        else dejaEcrites.add(motif);
+    }
+
+    const ids = [...new Set([...vivants.map((v) => v.commande_id), ...notes.map((n) => n.commande_id)])];
+    const commandes = await lireCommandesEnrichies(ids, maintenant);
+    const alertes = [];
+    for (const v of vivants) {
+        const cmd = commandes.get(v.commande_id);
+        if (!cmd || cmd.crm.code !== 'non_validee') continue;
+        alertes.push({
+            cle: `commande_annulee:${cmd.id}`, motif: 'commande_annulee',
+            commande_id: cmd.id, numero_affiche: cmd.numero_affiche ?? cmd.id,
+            crm: { code: cmd.crm.code, texte: cmd.crm.texte, ton: cmd.crm.ton, slug: cmd.crm.slug },
+            mouvements: v.n, grammes: v.grammes, le: v.dernier_le,
+            detail: `${cmd.crm.texte} (${cmd.crm.slug}) avec ${v.n} mouvement${v.n > 1 ? 's' : ''} SAV, ${v.grammes} g : à contre-passer`,
+        });
+    }
+    for (const n of notes) {
+        const cmd = commandes.get(n.commande_id);
+        if (!cmd || !stockAutorise(cmd.crm.code)) continue;
+        alertes.push({
+            cle: `note_a_reporter:${n.id}`, motif: 'note_a_reporter',
+            commande_id: cmd.id, numero_affiche: cmd.numero_affiche ?? cmd.id,
+            crm: { code: cmd.crm.code, texte: cmd.crm.texte, ton: cmd.crm.ton, slug: cmd.crm.slug },
+            note_id: n.id, note_texte: n.texte, le: n.cree_le,
+            detail: `Note écrite en attente, commande ${cmd.crm.texte.toLowerCase()} depuis : à reporter en stock — ${n.texte.length > 120 ? `${n.texte.slice(0, 120)}…` : n.texte}`,
+        });
+    }
+    const visibles = alertes.filter((a) => !ignorees.has(a.cle));
+
+    // La premiere apparition va dans l'Historique, une fois.
+    if (journal) {
+        for (const a of visibles) {
+            if (dejaEcrites.has(a.cle)) continue;
+            try {
+                await pool.query(
+                    `INSERT INTO journal_actions (utilisateur, commande_id, commande_numero, action, motif, detail)
+                     VALUES ($1, $2, $3, 'alerte_stock', $4, $5)`,
+                    [UTILISATEUR_SAV, a.commande_id, a.numero_affiche, a.cle, a.detail]
+                );
+                dejaEcrites.add(a.cle);
+            } catch (err) {
+                console.error('[stock] alerte non journalisee :', err.message);
+            }
+        }
+    }
+    return visibles;
+}
+
+async function signalerAlertesStock() {
+    try {
+        const alertes = await lireAlertesStock({ journal: true });
+        if (alertes.length > 0) console.log(`[stock] ${alertes.length} alerte(s) stock en cours`);
+    } catch (err) {
+        console.error('[stock] verification des alertes impossible :', err.message);
+    }
+}
+
+/** GET /api/stock/alertes — les alertes en cours, journalisees au passage. */
+app.get('/api/stock/alertes', exigerSession, async (req, res) => {
+    try {
+        res.json({ alertes: await lireAlertesStock({ journal: true }) });
+    } catch (err) {
+        console.error('[stock] lecture des alertes impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/** POST /api/stock/alertes/ignorer { cle } — l'alerte ne revient plus. */
+app.post('/api/stock/alertes/ignorer', exigerSession, express.json({ limit: '4kb' }), async (req, res) => {
+    const cle = typeof req.body?.cle === 'string' ? req.body.cle.trim() : '';
+    if (!/^(commande_annulee|note_a_reporter):[A-Za-z0-9_-]{1,64}$/.test(cle)) {
+        return res.status(400).json({ erreur: 'alerte inconnue' });
+    }
+    try {
+        const alertes = await lireAlertesStock({ journal: false });
+        const a = alertes.find((x) => x.cle === cle);
+        if (!a) return res.status(404).json({ erreur: 'alerte inconnue' });
+        await pool.query(
+            `INSERT INTO journal_actions (utilisateur, commande_id, commande_numero, action, motif, detail)
+             VALUES ($1, $2, $3, 'alerte_stock', $4, $5)`,
+            [UTILISATEUR_SAV, a.commande_id, a.numero_affiche, `ignoree:${cle}`, 'Alerte ignorée par le SAV']
+        );
+        res.json({ ok: true });
+    } catch (err) {
+        console.error('[stock] alerte non ignoree :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });
@@ -6557,6 +6730,14 @@ setTimeout(() => {
     collecterAvisGarantis();
     setInterval(collecterAvisGarantis, INTERVALLE_COLLECTE_AVIS).unref();
 }, DELAI_PREMIERE_COLLECTE).unref();
+
+// Les alertes stock (partie 0) : memes regles, toutes les 15 minutes —
+// une commande annulee apres coup doit apparaitre dans l'Historique
+// meme si personne n'ouvre l'onglet Stock SAV ce jour-la.
+setTimeout(() => {
+    signalerAlertesStock();
+    setInterval(signalerAlertesStock, INTERVALLE_ALERTES_STOCK).unref();
+}, DELAI_PREMIERES_ALERTES_STOCK).unref();
 
 // Verification de la base au demarrage : on veut savoir tout de suite, dans
 // le journal du conteneur, si le role, le mot de passe ou le reseau sont

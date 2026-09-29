@@ -82,11 +82,23 @@ const mouvementsBase = new Map();    // uuid -> ligne mouvements_sav
 const notesBase = [];                // notes_commande
 let prochainId = 100;
 
+// Le statut Woo de la commande du banc : processing (A valider), ou
+// on-hold pour la regle stock / statut (partie 0, 29/09/2026).
+let statutWoo = 'processing';
+
 function repondre(texte, params = []) {
     const t = texte.replace(/\s+/g, ' ').trim();
     sql.push({ texte: t.slice(0, 90), params });
     if (/FROM commandes WHERE id = \$1 FOR UPDATE/.test(t)) {
-        return { rows: [{ id: '457118', numero_affiche: '457118', statut: 'processing', date_commande: new Date() }] };
+        return { rows: [{ id: '457118', numero_affiche: '457118', statut: statutWoo, date_commande: new Date() }] };
+    }
+    // La commande enrichie (lireCommandesEnrichies) : la lecture qui
+    // donne le statut CRM avant d'ecrire, et la commande rendue apres.
+    if (/FROM commandes o/.test(t) && /o\.id = ANY\(\$1::text\[\]\)/.test(t)) {
+        if (!(params[0] ?? []).includes('457118')) return { rows: [] };
+        return { rows: [{ id: '457118', numero_affiche: '457118', statut: statutWoo,
+                          date_commande: new Date(), date_paiement: new Date(), lignes: [],
+                          validee_le: null, probleme_motif: null }] };
     }
     if (/FROM mouvements_sav m/.test(t) && /m\.uuid = ANY/.test(t)) {
         return { rows: (params[0] ?? []).map((u) => mouvementsBase.get(u)).filter(Boolean) };
@@ -96,7 +108,8 @@ function repondre(texte, params = []) {
     }
     if (/INSERT INTO notes_commande/.test(t)) {
         const n = { id: prochainId++, commande_id: params[0], commande_numero: params[1], texte: params[2],
-                    auteur: params[3], mouvement: params[4], woo_ok: null, woo_erreur: null, cree_le: new Date() };
+                    auteur: params[3], mouvement: params[4], statut_crm: params[5] ?? null,
+                    woo_ok: null, woo_erreur: null, cree_le: new Date() };
         notesBase.push(n);
         return { rows: [n] };
     }
@@ -358,6 +371,36 @@ const hors = await appeler('/api/commandes/457118/modifier', {
 dit('un retrait hors catalogue passe, sans identifiant boutique',
     hors.statut === 200 && [...mouvementsBase.values()][0]?.product_id === null
     && [...mouvementsBase.values()][0]?.grammes === 20, hors.corps?.erreur);
+
+// --- 5 bis. La regle stock / statut (partie 0, 29/09/2026) ------------
+// Commande en attente (on-hold du jour) : une ligne de produit est
+// refusee (409, message court), la note seule passe et porte le code CRM.
+statutWoo = 'on-hold';
+mouvementsBase.clear(); notesBase.length = 0; envoisStock.length = 0; envoisWoo.length = 0;
+const attenteLignes = await appeler('/api/commandes/457118/modifier', {
+    uuid: '55555555-2222-4333-8444-555555555555',
+    lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'WHITE WIDOW V3', grammage: 10, quantite: 1 }],
+});
+dit('en attente + ligne : 409, note seule, aucun mouvement, rien vers Woo ni le stock',
+    attenteLignes.statut === 409 && attenteLignes.corps?.note_seule === true
+    && attenteLignes.corps?.erreur === 'Commande en attente : note seule, stock inchangé'
+    && mouvementsBase.size === 0 && envoisWoo.length === 0 && envoisStock.length === 0,
+    attenteLignes.corps);
+const attenteNote = await appeler('/api/commandes/457118/modifier', {
+    uuid: '55555555-2222-4333-8444-555555555555', lignes: [], commentaire: 'ajouter 2 g quand payee',
+});
+dit('en attente + note seule : 200, note vers Woo, statut_crm = en_attente sur la note',
+    attenteNote.statut === 200 && envoisWoo.length === 1 && notesBase[0]?.statut_crm === 'en_attente',
+    { statut: attenteNote.statut, note: notesBase[0]?.statut_crm });
+statutWoo = 'cancelled';
+const morteLignes = await appeler('/api/commandes/457118/modifier', {
+    uuid: '66666666-2222-4333-8444-555555555555',
+    lignes: [{ action: 'enlever', variete: 'AK-47 CBD', grammage: 100, quantite: 1 }],
+});
+dit('annulee + retrait : 409 « non validée », aucun mouvement',
+    morteLignes.statut === 409 && morteLignes.corps?.erreur === 'Commande non validée : note seule, stock inchangé'
+    && mouvementsBase.size === 0, morteLignes.corps);
+statutWoo = 'processing';
 
 // --- 6. Sans session, rien ne passe ----------------------------------
 const memoire = cookie;

@@ -52,6 +52,24 @@ export const STATUTS_CRM = [
 const PAR_CODE = new Map(STATUTS_CRM.map((s) => [s.code, s]));
 export const statutCrm = (code) => PAR_CODE.get(code) ?? PAR_CODE.get('en_attente');
 
+/**
+ * REGLE STOCK / STATUT (lot UX + stock, 29/09/2026, partie 0).
+ *
+ * Une commande « Non validée » (failed, cancelled, refunded, attente
+ * expiree) ou « En attente » (on-hold, pending, wait-transfert) n'a
+ * JAMAIS de mouvement de stock : rien n'est parti, rien ne part. Le
+ * panneau Modifier n'ecrit que la note ; un renvoi n'ecrit pas de
+ * mouvement ; le serveur refuse ce que l'ecran n'aurait pas du proposer.
+ * SEULE EXCEPTION : « Retour revendable » (+), qui rend de la fleur au
+ * stock — une commande remboursee (refunded) est justement le cas normal
+ * d'un retour. Et la contre-passation, qui ne fait qu'annuler.
+ */
+export const STATUTS_CRM_SANS_STOCK = new Set(['non_validee', 'en_attente']);
+export const stockAutorise = (code) => !STATUTS_CRM_SANS_STOCK.has(code);
+/** Le message court, le meme a l'ecran et dans la reponse du serveur. */
+export const messageNoteSeule = (code) =>
+    `Commande ${code === 'en_attente' ? 'en attente' : 'non validée'} : note seule, stock inchangé`;
+
 /** Les slugs WooCommerce confirmes le 24/09/2026 (brief, C1). */
 export const SLUGS_WOO = {
     processing: 'processing',
@@ -91,6 +109,11 @@ export const ACTIONS_JOURNAL = [
     // taches, et le retour en file d'une tache archivee.
     { valeur: 'archivage_auto', texte: 'Archivage auto' },
     { valeur: 'desarchivage', texte: 'Désarchivage' },
+    // Partie 0 (29/09/2026) : une commande qui a des mouvements SAV et
+    // passe « Non validée » apres coup, ou une note ecrite « En attente »
+    // sur une commande devenue payee. Le motif porte la cle de l'alerte
+    // (commande_annulee:<id>, note_a_reporter:<note>, ignoree:<cle>).
+    { valeur: 'alerte_stock', texte: 'Alerte stock' },
 ];
 export const libelleAction = (valeur) =>
     ACTIONS_JOURNAL.find((a) => a.valeur === valeur)?.texte ?? String(valeur ?? '');

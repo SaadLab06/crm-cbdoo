@@ -209,3 +209,28 @@ accepte sans identifiant boutique, comme pour une ligne de commande. Un
 **ajout**, lui, se fait toujours au catalogue. Tapée à la main dans l'onglet
 Stock SAV sans le drapeau `hors_catalogue`, une variété inconnue reste
 refusée : le catalogue protège de la faute de frappe, pas du produit disparu.
+
+## D18. Une commande « Non validée » ou « En attente » n'a jamais de mouvement de stock
+
+Brief du 29/09/2026 (partie 0). Rien n'est parti pour une commande annulée,
+remboursée, en attente de paiement ou dont l'attente a expiré : le panneau
+« Modifier » n'y écrit que la note (message court « Commande non validée :
+note seule, stock inchangé »), un renvoi n'y écrit pas de mouvement, et le
+serveur refuse (409) ce que l'écran n'aurait pas dû proposer — dans
+`/api/commandes/:id/modifier` comme dans la saisie manuelle de Stock SAV.
+La règle vit dans `statut-commande.js` (`STATUTS_CRM_SANS_STOCK`,
+`stockAutorise`, `messageNoteSeule`), une seule fois pour les deux côtés.
+
+**Exception** : « Retour revendable » (+), qui rend de la fleur au stock — une
+commande remboursée est justement le cas normal d'un retour. La
+contre-passation, qui ne fait qu'annuler, passe toujours.
+
+**Signalement, jamais de contre-passation automatique.** Une commande qui a
+des sorties de stock SAV vivantes et passe « Non validée » après coup, ou une
+note écrite pendant « En attente » (`notes_commande.statut_crm`, migration
+026) sur une commande payée depuis sans mouvement postérieur : le serveur les
+calcule à la lecture (`GET /api/stock/alertes`), les affiche en tête de Stock
+SAV avec « Ignorer », et écrit leur première apparition dans
+`journal_actions` (action `alerte_stock`, motif = clé) — c'est la ligne de
+l'Historique. Vérification toutes les 15 minutes, comme la collecte des avis.
+Jay décide ; le CRM ne contre-passe rien tout seul.

@@ -27,10 +27,10 @@ import { useCallback, useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
 import {
     lireCommandePourStock, lireMouvementsStock, lireProduits, saisirMouvementsStock,
-    renvoyerMouvementStock, annulerMouvementStock,
+    renvoyerMouvementStock, annulerMouvementStock, lireAlertesStock, ignorerAlerteStock,
 } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide } from './composants.jsx';
-import { dateHeure } from './format.js';
+import { dateHeure, dateCourte, numeroCommandeLisible } from './format.js';
 // MEME liste que le serveur : l'ecran ne peut pas proposer un type que le
 // serveur refuserait.
 import {
@@ -46,6 +46,20 @@ export default function Stock({ prerempli, surErreurDonnees }) {
     const [catalogue, setCatalogue] = useState(null);
     const [aConfirmer, setAConfirmer] = useState(null);
     const [erreurAction, setErreurAction] = useState(null);
+    // Partie 0 : les alertes (commande annulee apres des mouvements, note
+    // ecrite En attente sur une commande payee depuis). Relues apres
+    // chaque geste : une contre-passation peut en eteindre une.
+    const [alertes, setAlertes] = useState([]);
+
+    const chargerAlertes = useCallback(async () => {
+        try {
+            const d = await lireAlertesStock();
+            setAlertes(d.alertes ?? []);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); }
+            // Sinon : les alertes restent celles d'avant, le carnet suffit.
+        }
+    }, [surErreurDonnees]);
 
     const chargerListe = useCallback(async () => {
         try {
@@ -56,7 +70,19 @@ export default function Stock({ prerempli, surErreurDonnees }) {
             if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
             setEchec(true);
         }
-    }, [recherche, surErreurDonnees]);
+        chargerAlertes();
+    }, [recherche, surErreurDonnees, chargerAlertes]);
+
+    async function ignorer(cle) {
+        setErreurAction(null);
+        try {
+            await ignorerAlerteStock(cle);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setErreurAction(err.message || 'Non enregistré — réessayez.');
+        }
+        await chargerAlertes();
+    }
 
     useEffect(() => {
         let vivant = true;
@@ -125,6 +151,31 @@ export default function Stock({ prerempli, surErreurDonnees }) {
                     ? `Mouvements envoyés par le SAV — ${mouvements.length}`
                     : 'Mouvements envoyés par le SAV'}
             />
+
+            {alertes.length > 0 && (
+                <Carte style={styles.alertes}>
+                    {alertes.map((a) => (
+                        <div key={a.cle} style={styles.alerte}>
+                            <Badge ton={a.motif === 'commande_annulee' ? 'barre' : 'amber'}>
+                                {a.motif === 'commande_annulee' ? a.crm.texte : 'Note à reporter'}
+                            </Badge>
+                            <button type="button" style={styles.alerteNumero}
+                                onClick={() => setRecherche(String(a.numero_affiche))}
+                                title="Voir ses mouvements">
+                                {numeroCommandeLisible(a.numero_affiche)}
+                            </button>
+                            <span style={styles.alerteTexte}>
+                                {a.motif === 'commande_annulee'
+                                    ? `${a.mouvements} mouvement${a.mouvements > 1 ? 's' : ''} · ${a.grammes} g → Annuler`
+                                    : `${dateCourte(a.le)} · ${a.note_texte}`}
+                            </span>
+                            <button type="button" onClick={() => ignorer(a.cle)} style={styles.boutonSecondaire}>
+                                Ignorer
+                            </button>
+                        </div>
+                    ))}
+                </Carte>
+            )}
 
             <input
                 value={recherche}
@@ -678,6 +729,13 @@ const styles = {
     echec: { padding: '14px 16px', background: C.amberBg, borderColor: '#E8D3AE', color: C.amber, fontSize: 14 },
     avertissement: { padding: '12px 16px', background: C.amberBg, borderColor: '#E8D3AE', color: C.amber, fontSize: 13.5, marginBottom: 12 },
     erreurAction: { color: C.red, fontSize: 13.5, margin: '0 0 10px' },
+    alertes: { padding: '8px 14px', marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 6 },
+    alerte: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', font: `13.5px ${font}`, color: C.ink },
+    alerteNumero: {
+        font: `700 13.5px ${mono}`, color: C.forest, background: 'transparent', border: 'none',
+        padding: 0, cursor: 'pointer', textDecoration: 'underline',
+    },
+    alerteTexte: { flex: '1 1 240px', color: C.ink },
     champRecherche: {
         font: `14px ${font}`, color: C.ink, padding: '9px 13px',
         border: `1px solid ${C.sageLine}`, borderRadius: 9,

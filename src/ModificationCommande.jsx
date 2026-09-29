@@ -22,6 +22,7 @@ import { modifierCommande } from './api.js';
 import { nomProduitAffiche } from './format.js';
 import { decouperProduit, redigerNoteModification } from '../composition-commande.js';
 import { sansMarqueCadeau } from '../mouvements-stock.js';
+import { stockAutorise, messageNoteSeule } from '../statut-commande.js';
 
 // Les motifs d'un ajout, dans l'ordre des boutons. Les codes sont ceux de
 // mouvements-stock.js ; le serveur refuse tout autre.
@@ -56,7 +57,11 @@ function produitsDeLaCommande(lignes) {
 }
 
 export default function ModificationCommande({ commande, catalogue, surEnregistre, surErreurDonnees }) {
-    const produits = produitsDeLaCommande(commande.lignes);
+    // Partie 0 : non validee ou en attente = la note seule. Aucune ligne
+    // de produit a l'ecran, le message court a la place ; le serveur
+    // refuse de toute facon.
+    const noteSeule = !stockAutorise(commande.crm?.code);
+    const produits = noteSeule ? [] : produitsDeLaCommande(commande.lignes);
     // { [cle]: quantite a enlever } — absent = pas enleve.
     const [retraits, setRetraits] = useState({});
     // Les ajouts : { id, variete, grammage, quantite, motif, recherche }.
@@ -144,6 +149,8 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
 
     return (
         <form onSubmit={enregistrer} style={styles.bloc}>
+            {noteSeule && <div style={styles.noteSeule}>{messageNoteSeule(commande.crm?.code)}</div>}
+
             {/* Les produits de la commande : un clic sur « Enlever », la
                 quantite apparait. */}
             {produits.map((p) => {
@@ -225,15 +232,17 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
                 </div>
             ))}
 
-            <div style={styles.ligne}>
-                <button type="button" disabled={enCours || !catalogue || catalogue.length === 0}
-                    onClick={() => setAjouts([...ajouts, {
-                        id: nouvelUuid(), variete: '', recherche: '', grammage: null, quantite: 1, motif: 'cadeau_ajout',
-                    }])}
-                    style={styles.pastille}
-                >+ Ajouter</button>
-                {catalogue !== null && catalogue.length === 0 && <span style={styles.gris}>catalogue illisible</span>}
-            </div>
+            {!noteSeule && (
+                <div style={styles.ligne}>
+                    <button type="button" disabled={enCours || !catalogue || catalogue.length === 0}
+                        onClick={() => setAjouts([...ajouts, {
+                            id: nouvelUuid(), variete: '', recherche: '', grammage: null, quantite: 1, motif: 'cadeau_ajout',
+                        }])}
+                        style={styles.pastille}
+                    >+ Ajouter</button>
+                    {catalogue !== null && catalogue.length === 0 && <span style={styles.gris}>catalogue illisible</span>}
+                </div>
+            )}
 
             <textarea value={commentaire} rows={1} maxLength={1000} disabled={enCours}
                 placeholder="Commentaire"
@@ -307,6 +316,7 @@ const styles = {
         border: `1px solid ${C.sageLine}`, borderRadius: 8, background: C.card,
     },
     note: { font: `13.5px/1.45 ${font}`, color: C.amber, background: C.amberBg, borderRadius: 8, padding: '8px 12px', maxWidth: 640 },
+    noteSeule: { font: `600 13px ${font}`, color: C.soft },
     actions: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' },
     bouton: {
         font: `700 14px ${font}`, color: '#FFFFFF', background: C.forest,
