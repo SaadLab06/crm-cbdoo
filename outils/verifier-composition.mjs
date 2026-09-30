@@ -21,7 +21,9 @@
 // sous ce nom, il le garde.
 // =====================================================================
 
-import { decouperProduit, nommerProduit, redigerNoteModification } from '../composition-commande.js';
+import {
+    decouperProduit, nommerProduit, redigerNoteModification, normaliserNoteClient, cleNom,
+} from '../composition-commande.js';
 import { estCadeau, normaliserNom } from '../catalogue-boutique.js';
 
 let ok = 0;
@@ -91,6 +93,69 @@ verifier('note : rien a dire rend null', redigerNoteModification([], '') === nul
 verifier('note : des espaces seuls valent rien', redigerNoteModification([], '   ') === null);
 verifier('note : un motif inconnu tombe sur « ajouter », jamais sur un vide',
     redigerNoteModification([{ ...ajout, motif: 'autre' }]) === 'Ajouter 10 g WHITE WIDOW V3.');
+
+// --- 2 bis. LE CONTRAT DU FORMAT (Saad, 30/09/2026) ------------------
+// Exactement : verbe (Ajouter | échantillon | échange | retirer, premiere
+// lettre en capitale sur le premier segment seulement), « 2 × » seulement
+// si quantite > 1, « N g », le nom, « ; » entre les segments. Un poids
+// libre (3 g) passe ; jamais de decimale : redigerNoteModification ne
+// recoit que des entiers (les routes refusent 2,5 avant).
+verifier('contrat : poids libre « Ajouter 3 g GELATO. »',
+    redigerNoteModification([{ ...ajout, variete: 'GELATO', grammage: 3 }]) === 'Ajouter 3 g GELATO.');
+verifier('contrat : pas de « 1 × » pour une quantite de 1',
+    !/×/.test(redigerNoteModification([ajout])));
+verifier('contrat : « 2 × » avec la croix de multiplication et des espaces',
+    redigerNoteModification([{ ...ajout, quantite: 2 }]) === 'Ajouter 2 × 10 g WHITE WIDOW V3.');
+verifier('contrat : les verbes gardent leur casse (échantillon, échange, retirer en minuscules apres le premier)',
+    redigerNoteModification([echantillon, echange, retrait])
+    === 'Échantillon 2 × 1 g GORILLA GLUE ; échange 4 g LIFTER USA ; retirer 20 g AMNESIA HAZE.');
+verifier('contrat : un grammage decimal ne fait jamais « 2.5 g » (il est ignore, la route l a refuse avant)',
+    !/2\.5|2,5/.test(redigerNoteModification([{ ...ajout, grammage: 2.5 }])));
+
+// --- 2 ter. LE CRAYON « NOTE CLIENT » : normalisation des lignes produit --
+// normaliserNoteClient remet chaque ligne qui commence par un verbe au
+// format exact, via redigerNoteModification ; les autres lignes ne
+// bougent pas ; une ligne incomprehensible bloque, avec son numero.
+const CATALOGUE_TEST = ['GELATO', 'GORILLA GLUE', 'WHITE WIDOW V3', 'AMNESIA HAZE'];
+const resoudre = (nom) => CATALOGUE_TEST.find((v) => cleNom(v) === cleNom(nom)) ?? null;
+const norm = (t) => normaliserNoteClient(t, resoudre);
+const memeTexte = (t, attendu) => { const r = norm(t); return r.ok && r.texte === attendu; };
+const refus = (t, motif) => { const r = norm(t); return !r.ok && r.erreurs.some((e) => e.includes(motif)); };
+
+verifier('crayon : « ajouter 3g gelato » -> « Ajouter 3 g GELATO. »',
+    memeTexte('ajouter 3g gelato', 'Ajouter 3 g GELATO.'), JSON.stringify(norm('ajouter 3g gelato')));
+verifier('crayon : « Ajouter 2x4 g Gorilla Glue » -> « Ajouter 2 × 4 g GORILLA GLUE. »',
+    memeTexte('Ajouter 2x4 g Gorilla Glue', 'Ajouter 2 × 4 g GORILLA GLUE.'));
+verifier('crayon : verbe sans accent ni casse (« ECHANTILLON 1 gramme white widow v3 »)',
+    memeTexte('ECHANTILLON 1 gramme white widow v3', 'Échantillon 1 g WHITE WIDOW V3.'));
+verifier('crayon : plusieurs segments et un commentaire, les retraits en dernier',
+    memeTexte('retirer 20 g amnesia haze ; ajouter 10g gelato — anniversaire',
+        'Ajouter 10 g GELATO ; retirer 20 g AMNESIA HAZE — anniversaire.'));
+verifier('crayon : un produit hors catalogue garde le nom tape',
+    memeTexte('ajouter 5 g Pollen Bleu', 'Ajouter 5 g Pollen Bleu.'));
+verifier('crayon : « retirer Grinder » passe sans poids',
+    memeTexte('retirer Grinder', 'Retirer Grinder.'));
+verifier('crayon : une ligne deja au format ressort identique',
+    memeTexte('Ajouter 3 g GELATO ; échantillon 2 × 1 g GORILLA GLUE.', 'Ajouter 3 g GELATO ; échantillon 2 × 1 g GORILLA GLUE.'));
+verifier('crayon : les lignes libres restent telles quelles, seule la ligne produit bouge',
+    memeTexte('Sonner deux fois.\nCode porte 1234\najouter 3 g gelato',
+        'Sonner deux fois.\nCode porte 1234\nAjouter 3 g GELATO.'));
+verifier('crayon : une decimale est refusee (« 2,5 g »), pas arrondie',
+    refus('ajouter 2,5 g gelato', 'grammes entiers'));
+verifier('crayon : une decimale a point aussi (« 2.5g »)',
+    refus('ajouter 2.5g gelato', 'grammes entiers'));
+verifier('crayon : poids manquant, avec le numero de ligne',
+    refus('Sonner deux fois.\najouter gelato', 'Ligne 2 : poids manquant'));
+verifier('crayon : un nombre sans unite est refuse (« ajouter 3 GELATO »)',
+    refus('ajouter 3 GELATO', 'poids'));
+verifier('crayon : produit manquant',
+    refus('ajouter 3 g', 'produit manquant'));
+verifier('crayon : un segment fautif est designe dans une ligne a plusieurs produits',
+    refus('ajouter 3 g gelato ; échange gorilla glue', 'Ligne 1, produit 2 : poids manquant'));
+verifier('crayon : une note sans ligne produit ressort intacte',
+    memeTexte('Livrer avant vendredi.', 'Livrer avant vendredi.'));
+verifier('crayon : un verbe au milieu d une phrase ne fait pas une ligne produit',
+    memeTexte('Merci d ajouter un mot', 'Merci d ajouter un mot'));
 
 // --- 3. Les cadeaux et les noms de la boutique -----------------------
 // La Store API sert les cadeaux comme n'importe quel produit :

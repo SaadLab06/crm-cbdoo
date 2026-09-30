@@ -82,3 +82,120 @@ export function redigerNoteModification(lignes, commentaire = '') {
     if (libre.length > 0) texte = texte.length > 0 ? `${texte} — ${libre}` : libre;
     return /[.!?]$/.test(texte) ? texte : `${texte}.`;
 }
+
+// =====================================================================
+// LE CRAYON « NOTE CLIENT » (30/09/2026, exigence de Saad) : quand Jay
+// reecrit customer_note a la main, chaque LIGNE PRODUIT est remise au
+// format exact de redigerNoteModification — ou bloquee, avec la raison.
+//
+// Une ligne produit = une ligne qui commence par un des verbes
+// (ajouter, échantillon, échange, retirer — sans egard a la casse ni aux
+// accents). Elle peut porter plusieurs segments separes par « ; », et un
+// commentaire apres « — ». Chaque segment : verbe, quantite facultative
+// (« 2 × », « 2x », « 2 * »), poids en GRAMMES ENTIERS (« 3 g », « 3g »,
+// « 3 grammes ») — facultatif seulement pour « retirer » (un grinder n'a
+// pas de poids) —, puis le nom du produit, remis tel qu'au catalogue s'il
+// y est reconnu. Les autres lignes (livraison, code porte...) restent
+// telles quelles.
+//
+// LA SORTIE PASSE PAR redigerNoteModification : c'est LA garantie que le
+// format est le meme que celui du panneau Modifier, aujourd'hui et le
+// jour ou il changera.
+// =====================================================================
+
+/** Une cle de comparaison : minuscules, sans accents, espaces reduits. */
+export function cleNom(texte) {
+    return String(texte ?? '')
+        .normalize('NFD').replace(/[̀-ͯ]/g, '')
+        .toLowerCase()
+        .replace(/[‐-―−]/g, '-')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+// verbe (cle sans accent) -> { action, motif }
+const VERBES_LUS = new Map([
+    ['ajouter', { action: 'ajouter', motif: 'cadeau_ajout' }],
+    ['echantillon', { action: 'ajouter', motif: 'echantillon' }],
+    ['echange', { action: 'ajouter', motif: 'echange_envoi' }],
+    ['retirer', { action: 'enlever', motif: 'annulation_export' }],
+]);
+const MOTIF_VERBE = /^(ajouter|echantillon|echange|retirer)\b/;
+
+/** La ligne commence-t-elle par un verbe de note ? */
+export function estLigneProduit(ligne) {
+    return MOTIF_VERBE.test(cleNom(ligne));
+}
+
+/**
+ * Un segment (« ajouter 2x4 g Gorilla Glue ») -> { ok, ligne } ou
+ * { ok: false, erreur }. `resoudreProduit(nom)` rend le nom du catalogue
+ * ou null : le nom tape reste alors tel quel.
+ */
+export function analyserSegment(segment, resoudreProduit = () => null) {
+    const brut = String(segment ?? '').trim().replace(/\.$/, '').trim();
+    const cle = cleNom(brut);
+    const mv = cle.match(MOTIF_VERBE);
+    if (!mv) return { ok: false, erreur: 'verbe manquant' };
+    const { action, motif } = VERBES_LUS.get(mv[1]);
+    // Le reste, dans le texte d'origine (pour garder la casse du nom) :
+    // on coupe au premier espace — la cle sans accents n'a pas la meme
+    // longueur que le verbe tape (« échantillon »).
+    let reste = brut.replace(/^\S+/, '').trim();
+
+    // La quantite : « 2 × », « 2x », « 2 * », « 2 fois ».
+    let quantite = 1;
+    const mq = reste.match(/^(\d+)\s*(?:×|x|X|\*|fois)\s*/);
+    if (mq) { quantite = parseInt(mq[1], 10); reste = reste.slice(mq[0].length); }
+    if (!Number.isInteger(quantite) || quantite < 1 || quantite > 99) return { ok: false, erreur: 'quantité invalide' };
+
+    // Le poids : « 3 g », « 3g », « 3 gr », « 3 grammes » — entiers. Une
+    // decimale (« 2,5 g », « 2.5g ») est refusee, pas arrondie.
+    let grammage = null;
+    const mp = reste.match(/^(\d+(?:[.,]\d+)?)\s*(?:grammes?|gr|g)\b\.?\s*/i);
+    if (mp) {
+        if (/[.,]/.test(mp[1])) return { ok: false, erreur: 'grammes entiers' };
+        grammage = parseInt(mp[1], 10);
+        if (!Number.isInteger(grammage) || grammage <= 0) return { ok: false, erreur: 'poids invalide' };
+        reste = reste.slice(mp[0].length);
+    } else if (/^\d/.test(reste)) {
+        return { ok: false, erreur: 'poids invalide' };   // « 3 GELATO » : un nombre sans unite
+    }
+    if (grammage === null && action !== 'enlever') return { ok: false, erreur: 'poids manquant' };
+
+    const nom = reste.replace(/\s+/g, ' ').trim();
+    if (nom.length === 0) return { ok: false, erreur: 'produit manquant' };
+    const variete = resoudreProduit(nom) ?? nom;
+    return { ok: true, ligne: { action, motif, variete, grammage, quantite } };
+}
+
+/**
+ * Une note client entiere -> { ok: true, texte } (chaque ligne produit
+ * remise au format) ou { ok: false, erreurs: ['Ligne 2 : poids manquant'] }.
+ * Les lignes qui ne commencent pas par un verbe ne sont pas touchees.
+ */
+export function normaliserNoteClient(texte, resoudreProduit = () => null) {
+    const lignes = String(texte ?? '').split(/\r?\n/);
+    const erreurs = [];
+    const sortie = lignes.map((ligne, i) => {
+        if (!estLigneProduit(ligne)) return ligne;
+        // Le commentaire, apres le premier « — » (ou « -- ») ; la fin de
+        // phrase « . » tombe, redigerNoteModification la remet.
+        const sansPoint = ligne.trim().replace(/\.$/, '');
+        const coupe = sansPoint.split(/\s+(?:—|--)\s+/);
+        const segments = coupe[0].split(/\s*;\s*/).filter((s) => s.length > 0);
+        const commentaire = coupe.slice(1).join(' — ').trim();
+        const pretes = [];
+        for (let j = 0; j < segments.length; j += 1) {
+            const r = analyserSegment(segments[j], resoudreProduit);
+            if (!r.ok) {
+                erreurs.push(`Ligne ${i + 1}${segments.length > 1 ? `, produit ${j + 1}` : ''} : ${r.erreur}`);
+                continue;
+            }
+            pretes.push(r.ligne);
+        }
+        return redigerNoteModification(pretes, commentaire) ?? ligne;
+    });
+    if (erreurs.length > 0) return { ok: false, erreurs };
+    return { ok: true, texte: sortie.join('\n') };
+}

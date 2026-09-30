@@ -24,6 +24,7 @@ import { validerCommande, remettreAValider, signalerProbleme, remplacerNoteClien
 import { Badge, BoutonSecondaire } from './composants.jsx';
 import { telephoneBrutLisible, libellePays, dateHeure, lignesProduitsAffichees } from './format.js';
 import { MOTIFS_PROBLEME } from '../statut-commande.js';
+import { normaliserNoteClient, cleNom } from '../composition-commande.js';
 
 /** Le bandeau « Annuler » reste visible ce temps-la apres « Valider ». */
 export const DELAI_ANNULATION_MS = 8_000;
@@ -88,20 +89,27 @@ export function AdresseLivraison({ livraison, telephoneFiche }) {
  * aucun effet stock. `surMiseAJour(commande)` recoit la commande rendue,
  * livraison comprise — c'est elle qui porte le nouveau texte.
  */
-export function NoteClient({ texte, commandeId, surMiseAJour, surErreurDonnees }) {
+export function NoteClient({ texte, commandeId, catalogue = null, surMiseAJour, surErreurDonnees }) {
     const [edition, setEdition] = useState(false);
     const [brouillon, setBrouillon] = useState('');
     const [enCours, setEnCours] = useState(false);
     const [erreur, setErreur] = useState(null);
     if (!texte && !edition) return null;
 
+    // L'APERCU (30/09/2026, Saad) : les lignes produit remises au format
+    // exact — meme fonction que le serveur (composition-commande.js), nom
+    // du catalogue si l'ecran l'a ; sinon le serveur le pose. Une ligne
+    // incomprehensible bloque Enregistrer et dit laquelle.
+    const resoudre = (nom) => (catalogue ?? []).find((p) => cleNom(p.variete) === cleNom(nom))?.variete ?? null;
+    const apercu = edition ? normaliserNoteClient(brouillon.trim(), resoudre) : null;
+
     async function enregistrer(ev) {
         ev.preventDefault();
-        if (enCours) return;
+        if (enCours || !apercu?.ok) return;
         setEnCours(true);
         setErreur(null);
         try {
-            const r = await remplacerNoteClient(commandeId, brouillon);
+            const r = await remplacerNoteClient(commandeId, apercu.texte);
             setEdition(false);
             if (r?.commande) surMiseAJour?.(r.commande);
         } catch (err) {
@@ -127,13 +135,20 @@ export function NoteClient({ texte, commandeId, surMiseAJour, surErreurDonnees }
                 : <form onSubmit={enregistrer} style={styles.noteForme}>
                     <textarea value={brouillon} rows={3} maxLength={1000} autoFocus disabled={enCours}
                         onChange={(e) => setBrouillon(e.target.value)} style={styles.noteZone} />
+                    {/* Ce qui partira, tel quel — ou ce qui bloque. */}
+                    {apercu?.ok && apercu.texte !== brouillon.trim() && (
+                        <div style={styles.noteApercu}>{apercu.texte}</div>
+                    )}
+                    {apercu && !apercu.ok && apercu.erreurs.map((e, i) => <div key={i} style={styles.erreur}>{e}</div>)}
                     <div style={styles.noteActions}>
-                        <button type="submit" disabled={enCours} style={styles.noteBouton}>
+                        <button type="submit" disabled={enCours || !apercu?.ok}
+                            style={{ ...styles.noteBouton, ...(!apercu?.ok ? styles.noteBoutonInactif : null) }}>
                             {enCours ? 'Enregistrement…' : 'Enregistrer'}
                         </button>
                         <BoutonSecondaire onClick={() => setEdition(false)} disabled={enCours}>Annuler</BoutonSecondaire>
                         {erreur && <span style={styles.erreur}>{erreur}</span>}
                     </div>
+                    <div style={styles.noteDiscret}>Sans effet stock — corriger un poids : « Annuler » dans Stock SAV.</div>
                   </form>}
         </div>
     );
@@ -158,7 +173,7 @@ export function ProduitsCommande({ lignes }) {
  * d'annulation expire — le parent retire alors la ligne s'il le veut.
  */
 export default function ValidationCommande({ commande, surMiseAJour, surTermine, surErreurDonnees,
-                                             surAjouterNote, sansProduits = false }) {
+                                             surAjouterNote, sansProduits = false, catalogue = null }) {
     const [signalement, setSignalement] = useState(false);
     const [motif, setMotif] = useState('');
     const [detail, setDetail] = useState('');
@@ -262,7 +277,7 @@ export default function ValidationCommande({ commande, surMiseAJour, surTermine,
                 <AdresseLivraison livraison={commande.livraison} telephoneFiche={commande.client_telephone} />
                 <div style={styles.colonneDroite}>
                     <NoteClient texte={commande.livraison?.note_client ?? null} commandeId={commande.id}
-                        surMiseAJour={surMiseAJour} surErreurDonnees={surErreurDonnees} />
+                        catalogue={catalogue} surMiseAJour={surMiseAJour} surErreurDonnees={surErreurDonnees} />
                     {/* `sansProduits` : la ligne du tableau les montre deja
                         (onglet Commandes) — pas de seconde liste. */}
                     {!sansProduits && <ProduitsCommande lignes={commande.lignes} />}
@@ -359,6 +374,9 @@ const styles = {
         border: '1px solid #E8D3AE', borderRadius: 6, background: C.card,
     },
     noteActions: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' },
+    noteApercu: { font: `13.5px/1.5 ${font}`, color: C.ink, whiteSpace: 'pre-wrap', padding: '6px 8px', background: C.card, borderRadius: 6 },
+    noteBoutonInactif: { background: C.sageLine, color: C.soft, cursor: 'default' },
+    noteDiscret: { font: `11.5px ${font}`, color: C.soft },
     noteBouton: {
         font: `700 13px ${font}`, color: '#FFFFFF', background: C.forest,
         border: 'none', borderRadius: 8, padding: '6px 14px', cursor: 'pointer',

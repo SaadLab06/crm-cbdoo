@@ -477,6 +477,7 @@ function LigneCommande({ commande, surOuvrirFiche, rang, catalogue, ouvert,
                     <td colSpan={NB_COLONNES} style={styles.celluleValidation}>
                         <ValidationCommande
                             commande={commande}
+                            catalogue={catalogue}
                             sansProduits
                             surMiseAJour={surMiseAJour}
                             surTermine={surRecharger}

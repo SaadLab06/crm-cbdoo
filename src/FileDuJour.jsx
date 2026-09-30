@@ -48,7 +48,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { C, font, mono } from './palette.js';
 import {
-    lireFileDuJour, lireTachesFaites, modifierTache, qualifierTache, lireCommandesATraiter,
+    lireFileDuJour, lireTachesFaites, modifierTache, qualifierTache, lireCommandesATraiter, lireProduits,
 } from './api.js';
 import ValidationCommande, { recemmentValidee } from './ValidationCommande.jsx';
 import { Badge, Carte, TitreSection, Vide, BoutonSecondaire, Numero } from './composants.jsx';
@@ -184,6 +184,14 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surOuvrir
     const [actualisation, setActualisation] = useState(false);
     // La tache dont le panneau de qualification est ouvert, ou null.
     const [enQualification, setEnQualification] = useState(null);
+    // Le catalogue, pour l'apercu du crayon « Note client » (noms exacts).
+    // Son echec ne bloque rien : le serveur pose le nom de toute facon.
+    const [catalogue, setCatalogue] = useState(null);
+    useEffect(() => {
+        let vivant = true;
+        lireProduits().then((d) => { if (vivant) setCatalogue(d.produits ?? []); }).catch(() => {});
+        return () => { vivant = false; };
+    }, []);
     // La pastille active, memorisee comme les filtres des autres onglets :
     // au retour d'une fiche, Jay retrouve la categorie qu'il traitait.
     const [filtre, setFiltre] = useState(() => filtresMemorises('file', { filtre: 'tout' }).filtre);
@@ -455,6 +463,7 @@ export default function FileDuJour({ pouls, surBattre, surOuvrirFiche, surOuvrir
                                 <CarteCommandeAValider
                                     key={c.id}
                                     commande={c}
+                                    catalogue={catalogue}
                                     surOuvrirFiche={surOuvrirFiche}
                                     surOuvrirCommande={surOuvrirCommande}
                                     surMiseAJour={remplacerCommande}
@@ -720,7 +729,7 @@ const jourCourt = (cle) => (cle ? `${cle.slice(8, 10)}/${cle.slice(5, 7)}` : '')
  * Une commande A VALIDER, en tete de file (lot C4). L'en-tete dit qui et
  * quoi ; le bloc dessous est LE MEME que dans l'onglet Commandes.
  */
-function CarteCommandeAValider({ commande, surOuvrirFiche, surOuvrirCommande, surMiseAJour, surTermine, surErreurDonnees }) {
+function CarteCommandeAValider({ commande, catalogue, surOuvrirFiche, surOuvrirCommande, surMiseAJour, surTermine, surErreurDonnees }) {
     const crm = commande.crm;
     // Validee a l'instant : la carte reste le temps du bandeau « Annuler »,
     // puis surTermine recharge et elle quitte le groupe.
@@ -748,6 +757,7 @@ function CarteCommandeAValider({ commande, surOuvrirFiche, surOuvrirCommande, su
             </div>
             <ValidationCommande
                 commande={commande}
+                catalogue={catalogue}
                 surMiseAJour={surMiseAJour}
                 surTermine={surTermine}
                 surAjouterNote={() => surOuvrirCommande(commande)}

@@ -42,6 +42,7 @@ export function nouvelleLigne(depuis = null, motif = null) {
 export function blocageLignes(lignes) {
     for (const a of lignes) {
         if (!a.variete) return 'Choisissez un produit.';
+        if (a.decimale) return `${a.variete} : grammes entiers`;
         if (!a.grammage) return `${a.variete} : ${a.libre ? 'poids en g' : 'choisissez un poids'}.`;
         if (a.libre && a.grammage > GRAMMES_LIBRES_MAX) return `${a.variete} : au plus ${GRAMMES_LIBRES_MAX} g`;
         if (!Number.isInteger(a.quantite) || a.quantite < 1 || a.quantite > QUANTITE_MAX) return `${a.variete} : 1 à ${QUANTITE_MAX}`;
@@ -103,18 +104,26 @@ export default function ChoixProduits({ catalogue, lignes, surChanger, motifs = 
                                 tapes a la main (3 g de GELATO). */}
                             <select value={a.libre ? POIDS_LIBRE : (a.grammage ?? '')} disabled={desactive}
                                 onChange={(e) => (e.target.value === POIDS_LIBRE
-                                    ? maj(a.id, { libre: true, grammage: null })
-                                    : maj(a.id, { libre: false, grammage: parseInt(e.target.value, 10) || null }))}
+                                    ? maj(a.id, { libre: true, grammage: null, saisieGrammes: '', decimale: false })
+                                    : maj(a.id, { libre: false, grammage: parseInt(e.target.value, 10) || null, decimale: false }))}
                                 style={styles.liste} aria-label="Poids">
                                 <option value="">g</option>
                                 {(entreeDe(a.variete)?.poids ?? []).map((g) => <option key={g} value={g}>{g} g</option>)}
                                 <option value={POIDS_LIBRE}>libre</option>
                             </select>
                             {a.libre && (
-                                <input type="number" min="1" max={GRAMMES_LIBRES_MAX} step="1" value={a.grammage ?? ''}
+                                // GRAMMES ENTIERS : « 2,5 » n'est pas arrondi, il est
+                                // refuse (blocageLignes le dit). Champ texte numerique
+                                // plutot que type=number : l'ecran voit ce que Jay a tape.
+                                <input type="text" inputMode="numeric" value={a.saisieGrammes ?? (a.grammage ?? '')}
                                     disabled={desactive} autoFocus placeholder="g"
-                                    onChange={(e) => maj(a.id, { grammage: parseInt(e.target.value, 10) || null })}
-                                    style={styles.nombre} aria-label="Grammes" />
+                                    onChange={(e) => {
+                                        const v = e.target.value.trim();
+                                        const entier = /^\d+$/.test(v);
+                                        maj(a.id, { saisieGrammes: v, grammage: entier ? parseInt(v, 10) : null,
+                                                    decimale: v.length > 0 && !entier });
+                                    }}
+                                    style={{ ...styles.nombre, ...(a.decimale ? styles.nombreRefuse : null) }} aria-label="Grammes" />
                             )}
                             <input type="number" min="1" max={QUANTITE_MAX} step="1" value={a.quantite}
                                 disabled={desactive}
@@ -163,6 +172,7 @@ export const styles = {
         width: 56, font: `14px ${mono}`, padding: '5px 8px', textAlign: 'right',
         border: `1px solid ${C.sageLine}`, borderRadius: 8, background: C.card,
     },
+    nombreRefuse: { borderColor: C.red, color: C.red },
     liste: {
         font: `13.5px ${font}`, padding: '5px 8px',
         border: `1px solid ${C.sageLine}`, borderRadius: 8, background: C.card,

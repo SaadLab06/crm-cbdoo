@@ -28,7 +28,9 @@ import pg from 'pg';
 import { analyser } from './sms-segments.js';
 // Partage avec src/Commandes.jsx : l'apercu montre a Jay exactement ce que
 // le serveur va construire, parce que c'est le meme code.
-import { decouperProduit, nommerProduit, redigerNoteModification } from './composition-commande.js';
+import {
+    decouperProduit, nommerProduit, redigerNoteModification, normaliserNoteClient, cleNom,
+} from './composition-commande.js';
 import { catalogueBoutique, normaliserNom } from './catalogue-boutique.js';
 // Partage avec src/Stock.jsx : les six types de mouvement de stock, leurs
 // libelles et ce que chacun exige. Une seule liste des deux cotes.
@@ -2849,6 +2851,7 @@ function normaliserLignesProduits(brutes) {
         const variete = typeof l?.variete === 'string' ? l.variete.trim() : '';
         if (variete.length === 0) return { ok: false, erreur: 'variété manquante' };
         const grammage = l?.grammage;
+        if (typeof grammage === 'number' && !Number.isInteger(grammage)) return { ok: false, erreur: `${variete} : grammes entiers` };
         if (!Number.isInteger(grammage) || grammage <= 0) return { ok: false, erreur: `grammage invalide pour ${variete}` };
         const quantite = l?.quantite ?? 1;
         if (!Number.isInteger(quantite) || quantite < 1 || quantite > QUANTITE_MAX_LIGNE) {
@@ -5226,6 +5229,7 @@ function uuidDerive(base, rang) {
 function preparerLigneCatalogue(catalogue, { variete, grammage, quantite = 1, hors_catalogue = false, libre = false }) {
     const nom = typeof variete === 'string' ? variete.trim() : '';
     if (nom.length === 0) return { ok: false, erreur: 'variété manquante' };
+    if (typeof grammage === 'number' && !Number.isInteger(grammage)) return { ok: false, erreur: `${nom} : grammes entiers` };
     const entree = catalogue?.get(normaliserNom(nom)) ?? null;
     if (!entree) {
         if (hors_catalogue !== true) return { ok: false, erreur: `variété inconnue : ${nom}` };
@@ -5254,6 +5258,21 @@ function preparerLigneCatalogue(catalogue, { variete, grammage, quantite = 1, ho
     return { ok: true, ligne: { variete: entree.nom, produit: nommerProduit(entree.nom, grammage),
                                 product_id: entree.product_id, variation_id: entree.poids.get(grammage),
                                 grammage, quantite, grammes } };
+}
+
+/**
+ * Un resolveur « nom tape -> nom du catalogue » (casse et accents
+ * ignores), pour normaliserNoteClient. Catalogue injoignable : rend
+ * toujours null, le nom tape reste tel quel — la note n'attend pas Woo.
+ */
+async function resolveurCatalogue() {
+    try {
+        const catalogue = await lireCatalogue();
+        const parCle = new Map([...catalogue.values()].map((e) => [cleNom(e.nom), e.nom]));
+        return (nom) => parCle.get(cleNom(nom)) ?? null;
+    } catch {
+        return () => null;
+    }
 }
 
 /**
@@ -5306,7 +5325,11 @@ app.post('/api/commandes/:id/modifier', exigerSession, express.json({ limit: '32
             return res.status(400).json({ erreur: `quantité invalide pour ${variete}` });
         }
         const grammage = l?.grammage === null || l?.grammage === undefined ? null : l.grammage;
-        if (grammage !== null && (!Number.isInteger(grammage) || grammage <= 0)) {
+        // GRAMMES ENTIERS UNIQUEMENT (Saad, 30/09) : 2,5 g est refuse, pas arrondi.
+        if (grammage !== null && (typeof grammage !== 'number' || !Number.isInteger(grammage))) {
+            return res.status(400).json({ erreur: `${variete} : grammes entiers` });
+        }
+        if (grammage !== null && grammage <= 0) {
             return res.status(400).json({ erreur: `grammage invalide pour ${variete}` });
         }
         // Sans poids (grinder, box) : on ne peut que l'ENLEVER, et ca ne
@@ -5492,11 +5515,20 @@ app.post('/api/commandes/:id/modifier', exigerSession, express.json({ limit: '32
 app.put('/api/commandes/:id/note-client', exigerSession, express.json({ limit: '16kb' }), async (req, res) => {
     const commandeId = idCommandeDe(req);
     if (!commandeId) return res.status(400).json({ erreur: 'commande invalide' });
-    const texte = typeof req.body?.texte === 'string' ? req.body.texte.trim().slice(0, LIMITE_COMMENTAIRE_NOTE) : null;
-    if (texte === null) return res.status(400).json({ erreur: 'texte manquant' });
+    const brut = typeof req.body?.texte === 'string' ? req.body.texte.trim().slice(0, LIMITE_COMMENTAIRE_NOTE) : null;
+    if (brut === null) return res.status(400).json({ erreur: 'texte manquant' });
     try {
         const cmd = await lireCommandeEnrichie(commandeId);
         if (!cmd) return res.status(404).json({ erreur: 'commande introuvable' });
+        // LE FORMAT DES LIGNES PRODUIT (30/09/2026, Saad) : chaque ligne qui
+        // commence par un verbe est remise au format exact de
+        // redigerNoteModification, nom du catalogue s'il est reconnu ; une
+        // ligne incomprehensible bloque tout, rien ne part vers Woo. Le
+        // catalogue est un confort (le nom exact), pas une condition.
+        const resoudre = await resolveurCatalogue();
+        const norm = normaliserNoteClient(brut, resoudre);
+        if (!norm.ok) return res.status(400).json({ erreur: norm.erreurs.join(' · '), erreurs: norm.erreurs });
+        const texte = norm.texte;
         const avant = (await detailsLivraison([commandeId])).get(commandeId)?.note_client ?? '';
         if (texte === avant) return res.json({ ok: true, deja: true, note: null, commande: cmd });
 

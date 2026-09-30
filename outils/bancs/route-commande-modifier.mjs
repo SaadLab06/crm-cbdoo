@@ -414,6 +414,12 @@ const tropLibre = await appeler('/api/commandes/457118/modifier', {
     lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'WHITE WIDOW V3', grammage: 5000, quantite: 1, libre: true }],
 });
 dit('poids libre 5000 g : refuse', tropLibre.statut === 400, tropLibre.corps);
+const decimal = await appeler('/api/commandes/457118/modifier', {
+    uuid: '77777777-2222-4333-8444-555555555558',
+    lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'WHITE WIDOW V3', grammage: 2.5, quantite: 1, libre: true }],
+});
+dit('poids libre 2,5 g : refuse, « grammes entiers », rien d ecrit',
+    decimal.statut === 400 && /grammes entiers/.test(decimal.corps?.erreur ?? '') && mouvementsBase.size === 1, decimal.corps);
 const libreInconnue = await appeler('/api/commandes/457118/modifier', {
     uuid: '77777777-2222-4333-8444-555555555557',
     lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'PAS AU CATALOGUE', grammage: 3, quantite: 1, libre: true }],
@@ -444,6 +450,22 @@ dit('Woo en panne : 502, rien de trace (Woo d abord)',
 modeWoo = 'ok';
 const remplMeme = await appeler('/api/commandes/457118/note-client', { texte: 'Sonner deux fois.' }, 'PUT');
 dit('meme texte : deja: true, rien ne part', remplMeme.corps?.deja === true && envoisWoo.length === 2);
+// Le format des lignes produit (Saad, 30/09) : normalise cote serveur,
+// nom du catalogue ; une ligne fautive bloque tout, rien vers Woo.
+envoisWoo.length = 0; notesBase.length = 0; journalBase.length = 0;
+const remplFormat = await appeler('/api/commandes/457118/note-client',
+    { texte: 'Sonner deux fois.\najouter 3g white widow v3 ; echantillon 2x1g la crème' }, 'PUT');
+dit('crayon : lignes produit remises au format, nom du catalogue, ligne libre intacte',
+    remplFormat.statut === 200
+    && envoisWoo[0]?.corps?.note === 'Sonner deux fois.\nAjouter 3 g WHITE WIDOW V3 ; échantillon 2 × 1 g LA CRÈME.',
+    envoisWoo[0]?.corps?.note);
+const remplFautif = await appeler('/api/commandes/457118/note-client', { texte: 'ajouter gelato\nSonner.' }, 'PUT');
+dit('crayon : ligne fautive -> 400 « Ligne 1 : poids manquant », rien vers Woo, rien de trace',
+    remplFautif.statut === 400 && /Ligne 1 : poids manquant/.test(remplFautif.corps?.erreur ?? '')
+    && envoisWoo.length === 1 && notesBase.length === 1, remplFautif.corps);
+const remplDecimal = await appeler('/api/commandes/457118/note-client', { texte: 'Ajouter 2,5 g WHITE WIDOW V3' }, 'PUT');
+dit('crayon : decimale -> 400 « grammes entiers »',
+    remplDecimal.statut === 400 && /grammes entiers/.test(remplDecimal.corps?.erreur ?? ''), remplDecimal.corps);
 
 // --- 5 bis. La regle stock / statut (partie 0, 29/09/2026) ------------
 // Commande en attente (on-hold du jour) : une ligne de produit est

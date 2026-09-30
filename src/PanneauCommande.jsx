@@ -101,6 +101,7 @@ export default function PanneauCommande({ commande, catalogue, surMiseAJour, sur
                             <AdresseLivraison livraison={details.livraison} telephoneFiche={commande.client_telephone} />
                             <div style={{ flex: '1 1 280px' }}>
                                 <NoteClient texte={details.livraison?.note_client ?? null} commandeId={commande.id}
+                                    catalogue={catalogue}
                                     surMiseAJour={(c) => { surMiseAJour(c); charger(); }}
                                     surErreurDonnees={surErreurDonnees} />
                             </div>
