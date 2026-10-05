@@ -30,6 +30,7 @@ import {
     jourExpeditionPrevu, instantAlerteRetardExpedition, badgeAvantHeureLimite,
     joursCalendairesDepuis, joursOuvresDepuis, delaiLivraisonMax,
     JOURS_ENVOYEE_SANS_NOUVELLES, JOURS_ATTENTE_MAX, estAvantMiseEnService,
+    JOURS_RELAIS_ALERTE, JOURS_RELAIS_NON_CONFIRME,
 } from './config-metier.js';
 import { transporteurDeCommande } from './libelles-commande.js';
 
@@ -117,6 +118,10 @@ export const ACTIONS_JOURNAL = [
     // Partie 4 : la reception d'un retour confirmee par Jay, avec le
     // revendable par produit (les mouvements + suivent, journalises a part).
     { valeur: 'retour_recu', texte: 'Retour reçu' },
+    // Partie B (05/10/2026) : le clic « Retiré » sur un colis au point
+    // relais (GLS, Colissimo), et l'archivage de la tache « Colis non
+    // retiré » passe par archivage_auto, motif colis_retire.
+    { valeur: 'colis_retire', texte: 'Colis retiré' },
 ];
 export const libelleAction = (valeur) =>
     ACTIONS_JOURNAL.find((a) => a.valeur === valeur)?.texte ?? String(valeur ?? '');
@@ -166,7 +171,21 @@ export function calculerStatutCrm(c, maintenant = new Date()) {
         return rendre(estAvantMiseEnService(c.date_commande) ? 'ancienne' : 'a_valider');
     }
 
-    if (slug === SLUGS_WOO.lpcDelivered || estLivree(c)) return rendre('terminee');
+    // Au point relais (partie B) : pas livre tant que le client n'a pas
+    // retire — Envoyee, avec le badge « Au relais · X j » (rouge au-dela
+    // du seuil). Vaut pour lpc_delivered aussi : chez Colissimo, livre sur
+    // une commande Point relais = depose au relais.
+    if (c.colis_etat === 'relais' && (SLUGS_ENVOYEE.has(slug) || slug === SLUGS_WOO.lpcDelivered)) {
+        const jours = c.colis_relais_jours ?? joursCalendairesDepuis(c.colis_relais_depuis, maintenant) ?? 0;
+        badges.push({ texte: `Au relais · ${jours} j`, ton: jours > JOURS_RELAIS_ALERTE ? 'redVif' : 'amber' });
+        return rendre('envoyee');
+    }
+
+    if (slug === SLUGS_WOO.lpcDelivered || estLivree(c)) {
+        // Tenu pour retire apres 15 jours au relais sans retrait connu.
+        if (c.colis_non_confirme) badges.push({ texte: 'non confirmé', ton: 'ink' });
+        return rendre('terminee');
+    }
 
     if (SLUGS_ENVOYEE.has(slug)) {
         if (slug === SLUGS_WOO.lpcAnomaly) badges.push({ texte: 'Anomalie', ton: 'red' });
@@ -336,8 +355,11 @@ export const CODES_COLIS = {
         acheminement: ['SC', 'O', 'TA', 'TS', 'RB', 'CL', 'I'],
     },
     gls: {
-        relais: [],   // aucun statut « en attente au point relais » observe
-        livre: ['DELIVERED', 'DELIVEREDPS'],
+        // DELIVEREDPS = depose au point relais (05/10/2026, partie B) : ce
+        // n'est plus « livre » — le client n'a rien recu — mais « au
+        // relais », jusqu'au clic « Retiré » de Jay ou 15 jours.
+        relais: ['DELIVEREDPS'],
+        livre: ['DELIVERED'],
         incident: ['NOTDELIVERED', 'CANCELED', 'FINAL'],
         non_scanne: ['PREADVICE'],
         notification: [],
@@ -394,7 +416,7 @@ export function rangColis(k) {
     const code = codeNormalise(k.dernier_code);
     const etat = k.statut ?? k.etat ?? null;
     if (etat === 'livre' || codeDitLivre(t, code)) return 0;
-    if (code !== null && codesDe(t).relais.includes(code)) return 1;
+    if (etat === 'relais' || (code !== null && codesDe(t).relais.includes(code))) return 1;
     if (etat === 'anomalie' || etat === 'clos' || (code !== null && codesDe(t).incident.includes(code))) return 3;
     if (code === null || codeDitNonScanne(t, code)) return 4;
     return 2;   // acheminement, notification, code inconnu : ca bouge
@@ -415,6 +437,53 @@ export function meilleurColis(liste) {
 }
 
 /**
+ * LE POINT RELAIS (05/10/2026, partie B). Situe une ligne `colis` (la
+ * TABLE, pas la vue) : depose au relais ? retire ? tenu pour retire ?
+ *   Chronopost : AB = depose (date de l'evenement), RI ou D = retire / livre.
+ *   GLS        : DELIVEREDPS = depose (livre_le, que le polling pose),
+ *                DELIVERED = livre. Pas de retrait connu : le clic de Jay.
+ *   Colissimo  : livre sur une commande Point relais (`modeRelais`) =
+ *                depose. Pas de retrait connu : le clic de Jay.
+ * MEME REGLE QUE vue_colis (migration 030), ecrite deux fois a dessein :
+ * le statut CRM lit la table colis (SQL_COLONNES_STATUT_CRM), la tache de
+ * livraison n8n lit la vue. Les deux doivent dire la meme chose.
+ *
+ * Rend { etat, relais_depuis, relais_jours, alerte, non_confirme, livre_le }.
+ *   etat : 'relais' | 'livre' | le statut de la ligne (en_cours, anomalie, clos)
+ */
+export function situerColis(k, { modeRelais = false, statutWoo = null, livreConfirmeLe = null, maintenant = new Date() } = {}) {
+    const t = k.transporteur;
+    const code = codeNormalise(k.dernier_code);
+    const statut = k.statut ?? k.etat ?? null;
+    const retire = k.retire_le ?? null;
+    let depose = null;
+    if (t === 'chronopost' && code !== null && codesDe(t).relais.includes(code)) {
+        depose = k.dernier_evenement_le ?? k.maj_le ?? null;
+    } else if (t === 'gls' && code !== null && codesDe(t).relais.includes(code)) {
+        depose = k.livre_le ?? k.dernier_evenement_le ?? k.maj_le ?? null;
+    } else if (t === 'colissimo' && modeRelais
+               && (statut === 'livre'
+                   || (statut === 'en_cours' && (statutWoo === SLUGS_WOO.lpcDelivered || Boolean(livreConfirmeLe))))) {
+        // La ligne dit livre (rattrapage), ou le plugin le dit sur une ligne
+        // encore en_cours. Jamais une ligne close ni en anomalie.
+        depose = k.livre_le ?? livreConfirmeLe ?? k.maj_le ?? null;
+    }
+    const base = { relais_depuis: depose, relais_jours: null, alerte: false, non_confirme: false, retire_le: retire };
+    if (retire) return { ...base, etat: 'livre', livre_le: retire };
+    if (t === 'chronopost' && codeDitLivre(t, code)) {
+        return { ...base, etat: 'livre', livre_le: k.livre_le ?? k.dernier_evenement_le ?? null };
+    }
+    if (depose) {
+        const jours = joursCalendairesDepuis(depose, maintenant) ?? 0;
+        if (jours > JOURS_RELAIS_NON_CONFIRME) {
+            return { ...base, relais_jours: jours, etat: 'livre', non_confirme: true, livre_le: depose };
+        }
+        return { ...base, relais_jours: jours, alerte: jours > JOURS_RELAIS_ALERTE, etat: 'relais', livre_le: null };
+    }
+    return { ...base, etat: statut, livre_le: k.livre_le ?? null };
+}
+
+/**
  * Le statut d'un colis de vue_colis, enrichi par le serveur (ligne
  * /api/colis + les colonnes de la commande : statut, date_paiement,
  * date_commande, pays, mode_livraison, transporteur).
@@ -428,10 +497,20 @@ export function calculerStatutColis(k, maintenant = new Date()) {
     const slug = String(k.statut ?? '');
     const rendre = (code, detail = null) => ({ ...statutColisParCode(code), code_brut: codeBrut, detail });
 
+    const codes = codesDe(transporteur);
+
+    // 0. Au point relais (partie B) : la vue le dit (etat 'relais', avec
+    //    relais_depuis). « depuis X j », rouge au-dela du seuil. Avant le
+    //    test « livre » : pour Colissimo, lpc_delivered sur une commande
+    //    Point relais EST le depot au relais.
+    if (k.etat === 'relais') {
+        const jours = joursCalendairesDepuis(k.relais_depuis, maintenant) ?? 0;
+        return rendre('relais', { jours, alerte: jours > JOURS_RELAIS_ALERTE, depuis: k.relais_depuis });
+    }
+
     // 1. Livre — sert au passage en Terminee, la liste ne l'affiche pas.
     //    Le code livre (D, RI) suffit, meme si la ligne colis est encore
     //    en_cours : c'est le cas RI du 24/09/2026.
-    const codes = codesDe(transporteur);
     if (k.etat === 'livre' || slug === SLUGS_WOO.lpcDelivered || k.livre_confirme_le
         || (codeBrut && codes.livre.includes(codeBrut))) {
         return rendre('livre');

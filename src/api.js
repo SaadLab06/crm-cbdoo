@@ -471,6 +471,16 @@ export const ecarterColis = (commandeId, ecarte) =>
         methode: 'PATCH', corps: { ecarte },
     });
 
+/**
+ * « Retiré » (partie B, 05/10/2026) : Jay a verifie que le client a
+ * retire son colis au point relais (GLS, Colissimo). Ecrit colis.retire_le,
+ * journalise, archive la tache « Colis non retiré » s'il y en a une.
+ */
+export const retirerColis = (commandeId, numeroSuivi) =>
+    appelerApi(`/api/colis/${encodeURIComponent(commandeId)}/retire`, {
+        methode: 'POST', corps: { numero_suivi: numeroSuivi },
+    });
+
 // --- ONGLET STOCK SAV --------------------------------------------------
 //
 // Le SAV ENVOIE des mouvements de stock (par le serveur, qui les relaie a

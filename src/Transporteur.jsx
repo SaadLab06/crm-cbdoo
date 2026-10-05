@@ -26,7 +26,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { C, font, mono } from './palette.js';
-import { lireColis, ecarterColis } from './api.js';
+import { lireColis, ecarterColis, retirerColis } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire, Numero } from './composants.jsx';
 import {
     dateHeure, ageDepuis, libelleTransporteur, libellePays, } from './format.js';
@@ -74,6 +74,19 @@ export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErr
         await charger();
     }
 
+    /** « Retiré » (partie B) : GLS / Colissimo au point relais. Meme regle,
+     *  on recharge apres la reponse. */
+    async function retirer(commandeId, numeroSuivi) {
+        setErreurAction(null);
+        try {
+            await retirerColis(commandeId, numeroSuivi);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setErreurAction(err.message || 'Le retrait n’a pas pu être enregistré — réessayez.');
+        }
+        await charger();
+    }
+
     useEffect(() => { charger(); }, [charger]);
 
     const tous = donnees?.colis ?? [];
@@ -106,7 +119,10 @@ export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErr
                     >Tous ({actifs})</button>
                     {FILTRES.map((s) => {
                         const n = donnees.compteurs?.[s.code] ?? 0;
-                        const rouge = (s.code === 'retard_expedition' || s.code === 'retard_livraison' || s.code === 'incident') && n > 0;
+                        // « Au point relais » passe en rouge des qu'un colis y est
+                        // depuis plus de JOURS_RELAIS_ALERTE jours.
+                        const rouge = ((s.code === 'retard_expedition' || s.code === 'retard_livraison' || s.code === 'incident') && n > 0)
+                            || (s.code === 'relais' && (donnees.compteurs?.relais_alerte ?? 0) > 0);
                         const actif = filtres.statut === s.code;
                         return (
                             <button
@@ -160,6 +176,7 @@ export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErr
                                 <Th>N° suivi</Th>
                                 <Th>Expédié le</Th>
                                 <Th>Depuis</Th>
+                                <Th>Au relais</Th>
                                 <Th> </Th>
                             </tr>
                         </thead>
@@ -171,6 +188,7 @@ export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErr
                                     surOuvrirFiche={surOuvrirFiche}
                                     surOuvrirCommande={surOuvrirCommande}
                                     surBasculerEcarte={basculerEcarte}
+                                    surRetirer={retirer}
                                 />
                             ))}
                         </tbody>
@@ -198,13 +216,16 @@ function texteStatut(st) {
     if (st.code === 'pas_expedie' && d?.prevu) return `${st.texte} · prévu ${jourCourt(d.prevu)}`;
     if (st.code === 'retard_livraison') return `Retard · ${d.ouvres} j`;
     if (st.code === 'acheminement' && d) return `${st.texte} · ${d.ouvres} j / ${d.delai}`;
+    if (st.code === 'relais' && d) return `${st.texte} · ${d.jours} j`;
     return st.texte;
 }
 
-function Ligne({ colis, surOuvrirFiche, surOuvrirCommande, surBasculerEcarte }) {
+function Ligne({ colis, surOuvrirFiche, surOuvrirCommande, surBasculerEcarte, surRetirer }) {
     const ecarte = colis.suivi_ecarte_le !== null && colis.suivi_ecarte_le !== undefined;
     const st = colis.statut_colis;
-    const rouge = st.code === 'retard_expedition' || st.code === 'retard_livraison' || st.code === 'incident';
+    // Au point relais depuis trop longtemps (partie B) : rouge aussi.
+    const relaisAlerte = st.code === 'relais' && st.detail?.alerte === true;
+    const rouge = st.code === 'retard_expedition' || st.code === 'retard_livraison' || st.code === 'incident' || relaisAlerte;
     const age = ageDepuis(colis.expedie_le);
     // Le code brut du transporteur (ou le statut Woo cote Colissimo), au
     // survol : la pastille traduit, le survol montre la matiere.
@@ -283,16 +304,29 @@ function Ligne({ colis, surOuvrirFiche, surOuvrirCommande, surBasculerEcarte }) 
 
             <Td style={styles.age}>{age ?? '—'}</Td>
 
-            {/* UN CLIC, SANS CONFIRMATION : barrer ne detruit rien. */}
+            {/* « depuis X j » au point relais (partie B), rouge au-dela du seuil. */}
+            <Td style={{ ...styles.age, ...(relaisAlerte ? styles.relaisAlerte : null) }}>
+                {st.code === 'relais' && st.detail ? `${st.detail.jours} j` : '—'}
+            </Td>
+
+            {/* UN CLIC, SANS CONFIRMATION : barrer ne detruit rien. Au point
+                relais (GLS, Colissimo), le bouton devient « Retiré » : Jay a
+                verifie, la ligne sort, le journal le dit. Chronopost sort
+                tout seul (RI). */}
             <Td>
-                <BoutonSecondaire
-                    onClick={() => surBasculerEcarte(colis.commande_id, !ecarte)}
-                    title={ecarte
-                        ? 'Remettre cette ligne dans les colis à suivre'
-                        : 'Barrer : plus rien à faire sur ce colis'}
-                >
-                    {ecarte ? 'Réactiver' : 'Barrer'}
-                </BoutonSecondaire>
+                {colis.retirable && !ecarte
+                    ? <BoutonSecondaire
+                        onClick={() => surRetirer(colis.commande_id, colis.numero_suivi)}
+                        title="Le client a retiré son colis au point relais"
+                      >Retiré</BoutonSecondaire>
+                    : <BoutonSecondaire
+                        onClick={() => surBasculerEcarte(colis.commande_id, !ecarte)}
+                        title={ecarte
+                            ? 'Remettre cette ligne dans les colis à suivre'
+                            : 'Barrer : plus rien à faire sur ce colis'}
+                      >
+                        {ecarte ? 'Réactiver' : 'Barrer'}
+                      </BoutonSecondaire>}
             </Td>
         </tr>
     );
@@ -303,6 +337,7 @@ const styles = {
     carte: { padding: '18px 0 8px', overflow: 'hidden' },
     ligneEcartee: { textDecoration: 'line-through', opacity: 0.5 },
     ligneRouge: { background: C.redVifBg },
+    relaisAlerte: { color: C.redVif, fontWeight: 700 },
     compte: { font: `600 13px ${font}`, color: C.soft },
     pastilles: { display: 'flex', gap: 8, flexWrap: 'wrap', margin: '0 14px 12px' },
     pastille: {

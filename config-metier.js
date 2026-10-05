@@ -58,6 +58,20 @@ export const JOURS_ENVOYEE_SANS_NOUVELLES = 21;
  *  ensuite. wait-transfert (virement) : idem avec son propre seuil. */
 export const JOURS_ATTENTE_MAX = { 'on-hold': 2, pending: 2, 'wait-transfert': 5 };
 
+// =====================================================================
+// 4 bis. LE POINT RELAIS (lot Transporteur du 05/10/2026, partie B)
+// =====================================================================
+/** Un colis depose au point relais (Chronopost AB, GLS DELIVEREDPS,
+ *  Colissimo livre sur une commande Point relais) et pas encore retire :
+ *  « depuis X j », en ROUGE au-dela de ce seuil (jours calendaires). C'est
+ *  aussi le seuil de la tache « Colis non retiré » de la File du jour
+ *  (Chronopost seulement — c'est le seul qui dit le retrait, code RI). */
+export const JOURS_RELAIS_ALERTE = 3;
+/** Au-dela, sans retrait connu (RI, ou le clic « Retiré » de Jay), le colis
+ *  est tenu pour retire : la commande passe Terminee avec le badge « non
+ *  confirmé », l'appel de bienvenue part. */
+export const JOURS_RELAIS_NON_CONFIRME = 15;
+
 export const ZONE = 'Europe/Paris';
 
 // =====================================================================

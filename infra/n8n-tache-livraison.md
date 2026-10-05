@@ -657,3 +657,52 @@ l'appli si besoin.
 **Ce que ce workflow ne fait pas.** Il n'envoie aucun SMS, aucun mail,
 ne modifie ni `colis` ni `commandes`, et ne ferme aucune tache. Il
 insere des lignes dans `taches`, et rien d'autre.
+
+---
+
+## Correctif du 05/10/2026 — Point relais : l'appel part au RETRAIT (partie B)
+
+**Ce qui change, et où.** L'essentiel est dans la base, pas dans n8n :
+la migration 030 apprend à `vue_colis` l'état `relais`. Pour une commande
+en mode Point relais, un colis déposé au relais (Chronopost AB, GLS
+DELIVEREDPS, Colissimo livré) a désormais `etat = 'relais'`, et ne passe
+`livre` qu'au retrait — RI Chronopost, ou le clic « Retiré » de Jay dans
+l'onglet Transporteur (GLS, Colissimo) — avec `livre_le` = la date du
+retrait. Après 15 jours sans retrait connu, le colis est tenu pour retiré
+(`etat = 'livre'`, `livre_le` = la date du dépôt) ; le CRM dit
+« Terminée · non confirmé ». Domicile : rien ne change.
+
+**Conséquence pour ce workflow.** Le nœud « Creer les taches de
+livraison » filtre `v.etat = 'livre'` : **sans rien changer**, l'appel de
+bienvenue d'une commande Point relais part au retrait, plus au dépôt.
+Deux détails :
+- Le cas « tenu pour retiré » à 15 jours **ne déclenche pas d'appel** :
+  `livre_le` (la date du dépôt) a plus de 7 jours, le garde-fou de
+  fraîcheur l'écarte. C'est voulu — pas de retrait connu, pas de
+  bienvenue. Si tu veux un appel quand même, dis-le : il suffit que la vue
+  pose `livre_le = relais_depuis + 15 jours`.
+- Chronopost RI est maintenant `livre` dans la vue (il ne l'était jamais :
+  453474, RI depuis le 22/09, jamais appelé). Ces colis déclenchent donc
+  l'appel au retrait.
+
+**Le seul changement de texte (cosmétique, le JSON du dépôt l'a) :** dans
+« Creer les taches de livraison », remplacer
+
+```sql
+    'Appeler le nouveau client — colis livré '
+```
+par
+```sql
+    'Appeler le nouveau client — '
+        || CASE WHEN v.mode_relais THEN 'colis retiré ' ELSE 'colis livré ' END
+```
+`v.mode_relais` est une colonne de la vue depuis la 030 (true quand le
+mode de livraison contient « relais »). Rien d'autre ne bouge : ni le
+J+2, ni le polling (AB, RI, DELIVEREDPS sont déjà écrits tels quels dans
+`colis`), ni la découverte.
+
+**Vérifier.** Un GLS DELIVEREDPS sur une commande Point relais :
+`SELECT etat, livre_le, mode_relais, relais_depuis FROM vue_colis WHERE
+commande_id = '…';` → `relais`, `livre_le` NULL, pas de tâche. Clic
+« Retiré » dans le CRM → `livre`, `livre_le` = maintenant → la tâche part
+au passage suivant, détail « colis retiré le … ».

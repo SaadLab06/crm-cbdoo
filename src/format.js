@@ -432,6 +432,10 @@ export function typeTache(type) {
         // directement, comme n'importe quel type libre. Si Jay appelle le
         // client apres coup, sa note se prend sur la fiche, la ou elle vit.
         avis: { texte: 'Avis à rappeler', ton: 'amber', qualifiable: false },
+        // Chronopost AB depuis plus de JOURS_RELAIS_ALERTE jours sans RI
+        // (partie B, 05/10/2026) : Jay relance le client. Archivee toute
+        // seule au retrait. Pas d'appel d'origine : non qualifiable.
+        colis_non_retire: { texte: 'Colis non retiré', ton: 'amber', qualifiable: false },
     }[type] ?? { texte: type, ton: 'ink', qualifiable: false };
 }
 

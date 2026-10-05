@@ -46,13 +46,13 @@ import {
 // Partage avec l'appli : le statut CRM (calcule a la lecture, jamais fige),
 // le retard d'expedition, le statut d'un colis, et les listes blanches des
 // motifs de probleme et des actions du journal. Lot C, 24/09/2026.
-import { estAvantMiseEnService, JOURS_ARCHIVAGE_TACHES } from './config-metier.js';
+import { estAvantMiseEnService, JOURS_ARCHIVAGE_TACHES, JOURS_RELAIS_ALERTE } from './config-metier.js';
 import {
     STATUTS_CRM, MOTIFS_PROBLEME, ACTIONS_JOURNAL, SLUGS_WOO,
     enrichirCommande, calculerStatutColis, libelleMotifProbleme,
     statutColisParCode as statutColisParCodeServeur,
     STATUTS_CRM_SANS_STOCK, stockAutorise, messageNoteSeule,
-    meilleurColis, rangColis,
+    meilleurColis, rangColis, situerColis,
 } from './statut-commande.js';
 
 const RACINE = path.dirname(fileURLToPath(import.meta.url));
@@ -664,7 +664,9 @@ app.get('/api/colis', exigerSession, async (req, res) => {
                     v.numero_affiche, v.transporteur, v.etat, v.pays,
                     COALESCE(v.numero_suivi, cmd.tracking) AS numero_suivi,
                     v.expedie_le, v.dernier_evenement_le,
-                    v.dernier_code, v.dernier_label, v.livre_le,
+                    v.dernier_code, v.dernier_label, v.livre_le, v.decouvert_le,
+                    -- Le point relais (migration 030) : depose quand, retire quand.
+                    v.mode_relais, v.relais_depuis, v.retire_le,
                     -- Le dernier incident vu (migration 024), au survol.
                     ci.incident_code, ci.incident_label, ci.incident_le,
                     cmd.suivi_ecarte_le,
@@ -736,6 +738,10 @@ app.get('/api/colis', exigerSession, async (req, res) => {
                 livraison_court: libelleLivraison(mode_livraison, livraison_transporteur).court,
                 statut_woo: statut,
                 statut_colis: st,
+                // « Retiré » : le clic de Jay, pour GLS et Colissimo au relais
+                // (Chronopost dit le retrait lui-meme : RI). Il faut une
+                // ligne colis pour l'ecrire — pas sur le repli Colissimo.
+                retirable: st.code === 'relais' && k.transporteur !== 'chronopost' && k.decouvert_le !== null,
                 source: 'colis',
             };
         })
@@ -797,6 +803,10 @@ app.get('/api/colis', exigerSession, async (req, res) => {
         for (const k of colis) {
             if (k.suivi_ecarte_le) continue;
             compteurs[k.statut_colis.code] = (compteurs[k.statut_colis.code] ?? 0) + 1;
+            // Au relais depuis trop longtemps (partie B) : la pastille rougit.
+            if (k.statut_colis.code === 'relais' && k.statut_colis.detail?.alerte) {
+                compteurs.relais_alerte = (compteurs.relais_alerte ?? 0) + 1;
+            }
         }
 
         // Ce que la bascule ramenerait. Calcule meme quand elle est active
@@ -876,6 +886,148 @@ app.patch('/api/colis/:commandeId', exigerSession, express.json({ limit: '1kb' }
     }
 });
 
+
+/**
+ * POST /api/colis/:commandeId/retire { numero_suivi } — « Retiré » (partie
+ * B, 05/10/2026) : Jay a verifie que le client a retire son colis au
+ * point relais (GLS, Colissimo — Chronopost le dit lui-meme, code RI).
+ * Ecrit colis.retire_le / retire_par = 'sav' (le seul UPDATE de crm_web
+ * sur colis, migration 030), journalise, et archive la tache « Colis non
+ * retiré » s'il y en avait une. Une ligne deja retiree : 409.
+ */
+app.post('/api/colis/:commandeId/retire', exigerSession, express.json({ limit: '1kb' }), async (req, res) => {
+    const commandeId = String(req.params.commandeId ?? '').trim();
+    const numero = String(req.body?.numero_suivi ?? '').trim();
+    if (commandeId.length === 0 || commandeId.length > 64 || numero.length === 0 || numero.length > 64) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `UPDATE colis SET retire_le = now(), retire_par = 'sav', maj_le = now()
+              WHERE commande_id = $1 AND numero_suivi = $2 AND retire_le IS NULL
+          RETURNING id, transporteur, numero_suivi, retire_le`,
+            [commandeId, numero]
+        );
+        if (rows.length === 0) {
+            await client.query('ROLLBACK');
+            const { rows: deja } = await pool.query(
+                `SELECT retire_le FROM colis WHERE commande_id = $1 AND numero_suivi = $2`, [commandeId, numero]);
+            return deja.length === 0
+                ? res.status(404).json({ erreur: 'colis introuvable' })
+                : res.status(409).json({ erreur: 'Déjà retiré.' });
+        }
+        const k = rows[0];
+        const { rows: cmd } = await client.query(`SELECT numero_affiche FROM commandes WHERE id = $1`, [commandeId]);
+        await journaliser(client, {
+            commandeId, commandeNumero: cmd[0]?.numero_affiche, action: 'colis_retire', motif: k.transporteur,
+            detail: `Colis ${k.numero_suivi} retiré au point relais (${k.transporteur})`,
+        });
+        await archiverTachesColisRetire(client, k.id, commandeId, cmd[0]?.numero_affiche);
+        await client.query('COMMIT');
+        res.json({ ok: true, colis: k });
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('[colis] retrait impossible :', err.message);
+        res.status(503).json({ erreur: 'enregistrement impossible' });
+    } finally {
+        client.release();
+    }
+});
+
+/** Archive la tache « Colis non retiré » d'un colis, avec sa ligne de journal. */
+async function archiverTachesColisRetire(client, colisId, commandeId, commandeNumero) {
+    const { rows } = await client.query(
+        `UPDATE taches SET statut = 'archivee'
+          WHERE type = 'colis_non_retire' AND colis_id = $1 AND statut = 'a_faire'
+      RETURNING id`,
+        [colisId]
+    );
+    for (const t of rows) {
+        await journaliser(client, {
+            commandeId, commandeNumero, action: 'archivage_auto', motif: 'colis_retire',
+            detail: `Tâche #${t.id} (colis non retiré) archivée : colis retiré`,
+        });
+    }
+    return rows.length;
+}
+
+// ---------------------------------------------------------------------
+// LA TACHE « COLIS NON RETIRÉ » (partie B, 05/10/2026). Chronopost
+// seulement : c'est le seul transporteur qui dit le retrait (RI), donc le
+// seul pour lequel « pas retire » est un fait et non une absence
+// d'information. Un colis AB depuis plus de JOURS_RELAIS_ALERTE jours,
+// sans RI ni retrait, fait UNE tache (unique par colis, migration 030)
+// dans la File du jour ; elle s'archive toute seule au retrait (RI vu par
+// le polling, ou clic « Retiré »). GLS et Colissimo : Jay verifie a la
+// main, pas de tache automatique.
+// ---------------------------------------------------------------------
+const INTERVALLE_COLIS_RELAIS = 60 * 60 * 1000;
+const DELAI_PREMIER_COLIS_RELAIS = 120 * 1000;
+
+async function signalerColisNonRetires() {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        // 1. Les nouvelles taches.
+        const { rows: creees } = await client.query(
+            `INSERT INTO taches (client_id, commande_id, colis_id, type, detail, priorite, statut)
+             SELECT cmd.client_id, cmd.id, c.id, 'colis_non_retire',
+                    'Colis non retiré — au point relais depuis le '
+                        || to_char(COALESCE(c.dernier_evenement_le, c.maj_le) AT TIME ZONE 'Europe/Paris', 'DD/MM')
+                        || ' (Chronopost ' || c.numero_suivi || ') — commande ' || COALESCE(cmd.numero_affiche, cmd.id),
+                    'moyenne', 'a_faire'
+               FROM colis c
+               JOIN commandes cmd ON cmd.id = c.commande_id
+              WHERE c.transporteur = 'chronopost'
+                AND upper(c.dernier_code) = 'AB'
+                AND c.retire_le IS NULL
+                AND c.statut = 'en_cours'
+                AND cmd.client_id IS NOT NULL
+                AND cmd.suivi_ecarte_le IS NULL
+                AND COALESCE(c.dernier_evenement_le, c.maj_le) < now() - make_interval(days => $1)
+             ON CONFLICT (colis_id) WHERE type = 'colis_non_retire' AND colis_id IS NOT NULL DO NOTHING
+             RETURNING id, commande_id, colis_id`,
+            [JOURS_RELAIS_ALERTE]
+        );
+        for (const t of creees) {
+            const { rows: cmd } = await client.query(`SELECT numero_affiche FROM commandes WHERE id = $1`, [t.commande_id]);
+            await journaliser(client, {
+                commandeId: t.commande_id, commandeNumero: cmd[0]?.numero_affiche,
+                action: 'signalement', motif: null,
+                detail: `Tâche #${t.id} : colis non retiré au point relais depuis plus de ${JOURS_RELAIS_ALERTE} j`,
+            });
+        }
+        // 2. Les taches dont le colis est retire (RI, D, livre, ou le clic).
+        const { rows: aArchiver } = await client.query(
+            `SELECT t.id, t.commande_id, c.numero_suivi, cmd.numero_affiche
+               FROM taches t
+               JOIN colis c ON c.id = t.colis_id
+               LEFT JOIN commandes cmd ON cmd.id = t.commande_id
+              WHERE t.type = 'colis_non_retire' AND t.statut = 'a_faire'
+                AND (c.retire_le IS NOT NULL OR c.statut = 'livre'
+                     OR upper(c.dernier_code) IN ('RI', 'D'))`
+        );
+        for (const t of aArchiver) {
+            await client.query(`UPDATE taches SET statut = 'archivee' WHERE id = $1 AND statut = 'a_faire'`, [t.id]);
+            await journaliser(client, {
+                commandeId: t.commande_id, commandeNumero: t.numero_affiche,
+                action: 'archivage_auto', motif: 'colis_retire',
+                detail: `Tâche #${t.id} (colis non retiré) archivée : colis ${t.numero_suivi} retiré`,
+            });
+        }
+        await client.query('COMMIT');
+        if (creees.length > 0 || aArchiver.length > 0) {
+            console.log(`[colis] relais : ${creees.length} tâche(s) créée(s), ${aArchiver.length} archivée(s)`);
+        }
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        console.error('[colis] taches de relais impossibles :', err.message);
+    } finally {
+        client.release();
+    }
+}
 
 app.get('/api/sante', exigerSession, async (req, res) => {
     const reponse = {
@@ -4200,7 +4352,8 @@ const SQL_COLONNES_STATUT_CRM = `
                                 'transporteur', k.transporteur, 'statut', k.statut,
                                 'dernier_code', k.dernier_code, 'dernier_label', k.dernier_label,
                                 'dernier_evenement_le', k.dernier_evenement_le,
-                                'numero_suivi', k.numero_suivi, 'maj_le', k.maj_le)
+                                'numero_suivi', k.numero_suivi, 'maj_le', k.maj_le,
+                                'livre_le', k.livre_le, 'retire_le', k.retire_le)
                             ORDER BY k.maj_le DESC)
                        FROM colis k WHERE k.commande_id = o.id) AS colis_tous,
                     o.livre_confirme_le,
@@ -4292,7 +4445,13 @@ function poserCrm(o, maintenant) {
     // Le MEILLEUR colis de la commande (partie 5) : c'est lui que le
     // statut CRM, le retard d'expedition et la ligne regardent. Les autres
     // numeros restent listes (colis_numeros) pour l'ecran.
-    const tous = Array.isArray(o.colis_tous) ? o.colis_tous : [];
+    // Chaque colis est d'abord SITUE (partie B : au relais, retire, tenu
+    // pour retire) — meme regle que vue_colis — puis le meilleur est choisi.
+    const modeRelais = libelleLivraison(o.mode_livraison, o.transporteur).type === 'relais';
+    const tous = (Array.isArray(o.colis_tous) ? o.colis_tous : []).map((x) => {
+        const sit = situerColis(x, { modeRelais, statutWoo: o.statut, livreConfirmeLe: o.livre_confirme_le ?? null, maintenant });
+        return { ...x, statut: sit.etat, situation: sit };
+    });
     const k = meilleurColis(tous);
     const { colis_tous: _tous, ...reste } = o;
     Object.assign(reste, {
@@ -4303,6 +4462,10 @@ function poserCrm(o, maintenant) {
         colis_dernier_evenement_le: k?.dernier_evenement_le ?? null,
         colis_numero_suivi: k?.numero_suivi ?? null,
         colis_numeros: tous.map((x) => x.numero_suivi).filter(Boolean),
+        colis_relais_depuis: k?.situation?.relais_depuis ?? null,
+        colis_relais_jours: k?.situation?.relais_jours ?? null,
+        colis_non_confirme: k?.situation?.non_confirme ?? false,
+        colis_retire_le: k?.situation?.retire_le ?? null,
     });
     o = reste;
     return {
@@ -7570,6 +7733,14 @@ setTimeout(() => {
     signalerAlertesStock();
     setInterval(signalerAlertesStock, INTERVALLE_ALERTES_STOCK).unref();
 }, DELAI_PREMIERES_ALERTES_STOCK).unref();
+
+// Les colis au point relais (partie B) : la tache « Colis non retiré »
+// (Chronopost, apres JOURS_RELAIS_ALERTE jours) et son archivage au
+// retrait, toutes les heures — le polling Chronopost est horaire aussi.
+setTimeout(() => {
+    signalerColisNonRetires();
+    setInterval(signalerColisNonRetires, INTERVALLE_COLIS_RELAIS).unref();
+}, DELAI_PREMIER_COLIS_RELAIS).unref();
 
 // Verification de la base au demarrage : on veut savoir tout de suite, dans
 // le journal du conteneur, si le role, le mot de passe ou le reseau sont
