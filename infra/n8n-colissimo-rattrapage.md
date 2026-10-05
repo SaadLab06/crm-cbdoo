@@ -926,3 +926,217 @@ appels au lieu de 40 + 10, et aucune commande d'avant le 24/09.
 plafond de 40 lignes par passage (80 appels Colissimo par jour au plus).
 En regime etabli, les lignes lpc_delivered se confirment au premier
 passage et sortent.
+
+---
+
+## Correctif du 05/10/2026 au soir — point de retrait : livre = RETIRE, le depot se lit dans la timeline (partie B, migration 031)
+
+**L'erreur corrigee.** La partie B supposait que, sur une commande point
+relais, « livre » (step 5, webhook lpc_delivered) etait le depot au
+relais. Karol l'a verifie sur trois colis relais reels (laposte.fr) :
+c'est le RETRAIT par le client (« Votre Colissimo a ete retire »). Le
+depot est un evenement distinct, plus tot : « Votre Colissimo vous attend
+dans votre point de retrait » (CG037244638FR : au relais 10:41, retire
+13:27, webhook lpc_delivered 14:33 ; CG037247308FR : 14:19 / 15:16 /
+16:33 ; 9M01446530427 : 09:15 / 17:15 / 17:48). Delai de garde : 5 j en
+consigne Pickup, 14 j en relais commercant.
+
+**Ce qui change.** Migration 031 d'abord (`colis.relais_depuis`,
+vue_colis). Puis ce workflow, trois noeuds :
+- noeud 3 « Colis colissimo a verifier » : un colis lpc_transit d'une
+  commande POINT RELAIS est interroge des 2 jours (c'est la seule facon de
+  connaitre la date du depot : le plugin ne la dit pas), puis A CHAQUE
+  PASSAGE tant qu'il est au relais et pas retire (`relais_depuis` pose,
+  `retire_le` vide, ligne en_cours, commande pas lpc_delivered). Domicile :
+  5 jours, inchange. Les colis au relais passent en tete de l'ORDER BY
+  (sinon, interroges au passage precedent, ils seraient derniers derriere
+  le plafond). La commande point relais se reconnait par la meta LPC
+  `lpc_forced_shipping_address_on_relay` (27 677 occurrences le 05/10) ou
+  le libelle « relais » — meme test que vue_colis.
+- noeud 5 « Lire la timeline Colissimo » : sort `relais_le`, la date de
+  l'evenement « vous attend dans votre point de retrait » (PREMIERE
+  occurrence). Reconnu par le LIBELLE (sans accents ni casse : « point de
+  retrait », ou « vous attend » + « retrait ») ou par le code `MD2`.
+  **Les codes viennent de la documentation publique du WS de suivi, de
+  memoire, pas d'une reponse reelle** : le releve du 22/08 ne gardait que
+  le premier evenement. Le releve de forme affiche donc maintenant TOUS
+  les evenements (code | date | libelle) : au premier passage sur un colis
+  relais, lire les Executions et completer `CODES_RELAIS` si le code reel
+  n'est pas MD2 (le libelle fait le travail en attendant). Le critere de
+  livraison (step 5 actif avec date) ne change pas : c'est le retrait.
+- noeud 6 « Ecrire le colis » : `$8 relais_le` → `relais_depuis`, pose une
+  fois, jamais reecrit.
+
+**Noeud 3 — requete REMPLACEE par :**
+
+```sql
+-- CORRECTIF DU 05/10/2026 (partie A) : les LIGNES COLIS, pas la vue.
+-- Chaque numero Colissimo connu (noeud precedent) est interroge tant que
+-- sa ligne est en_cours — commande completed, lpc_transit ou
+-- lpc_anomaly, de moins de 35 jours. `completed` sans lpc_* est
+-- exactement le cas du plugin bloque sur une etiquette reimprimee.
+-- Ce noeud est en « Execute Once » : une seule selection par passage,
+-- quel que soit le nombre de lignes rendues par le noeud precedent.
+SELECT c.id AS colis_id, c.commande_id, c.numero_suivi, cmd.statut AS statut_woo
+  FROM colis c
+  JOIN commandes cmd ON cmd.id = c.commande_id
+  -- POINT RELAIS (031, 05/10/2026 au soir) : la meta LPC
+  -- lpc_forced_shipping_address_on_relay (posee par le plugin quand le
+  -- client a choisi un point de retrait), ou le libelle « relais » du mode
+  -- de livraison. Meme test que vue_colis.
+  CROSS JOIN LATERAL (
+      SELECT (cmd.mode_livraison ILIKE '%relais%'
+              OR EXISTS (SELECT 1 FROM evenements_woo e
+                          WHERE e.commande_woo = cmd.id
+                            AND COALESCE(lower(trim(jsonb_path_query_first(e.payload,
+                                    '$.meta_data[*] ? (@.key == "lpc_forced_shipping_address_on_relay").value') #>> '{}')), '')
+                                NOT IN ('', '0', 'false', 'no', 'null'))) AS relais
+  ) r
+ WHERE c.transporteur = 'colissimo'
+   AND c.statut = 'en_cours'
+   -- PAS lpc_delivered (a, 05/10/2026) : quand le plugin dit livre, la vue
+   -- le dit aussi (migrations 029 / 031 : chez Colissimo, livre EST le
+   -- retrait, meme en point relais) et la tache de livraison la lit. Les
+   -- interroger couterait un appel par livraison du mois et repousserait
+   -- les vraies lignes derriere le plafond.
+   AND cmd.statut IN ('completed', 'lpc_transit', 'lpc_anomaly')
+   AND cmd.date_commande > now() - interval '35 days'
+   -- La borne de mise en service (b), meme valeur que le noeud precedent.
+   AND cmd.date_commande >= 'DATE-DE-MISE-EN-SERVICE'
+   AND (
+        -- AU POINT DE RETRAIT ET PAS RETIRE (031) : A CHAQUE PASSAGE, pour
+        -- attraper le retrait (step 5 de la timeline). Le webhook
+        -- lpc_delivered le dira aussi, mais pas si le plugin suit une
+        -- autre etiquette. S'arrete au retrait (ligne livre, commande
+        -- lpc_delivered, ou clic « Retiré » de Jay), ou a la purge 35 j.
+        (c.relais_depuis IS NOT NULL AND c.retire_le IS NULL)
+     -- ON N'INTERROGE PAS UN COLIS FRAIS.
+     -- lpc_transit, POINT RELAIS : 2 jours apres l'expedition (031) — c'est
+     -- la seule facon de connaitre la date du depot au relais (l'evenement
+     -- « vous attend dans votre point de retrait »), le plugin ne la dit
+     -- pas. Puis a chaque passage (ligne ci-dessus).
+     OR (cmd.statut = 'lpc_transit' AND r.relais
+         AND COALESCE(c.expedie_le, cmd.date_commande) < now() - interval '2 days')
+     -- lpc_transit, DOMICILE : 5 jours apres l'expedition — valeur MESUREE
+     -- le 21/08/2026 (p90 = 4 j 02:44), ne pas l'abaisser : le webhook
+     -- lpc_delivered fera le travail gratuitement.
+     OR (cmd.statut = 'lpc_transit' AND NOT r.relais
+         AND COALESCE(c.expedie_le, cmd.date_commande) < now() - interval '5 days')
+     -- completed sans lpc_* : 2 jours apres la commande — le plugin n'a pas
+     -- bascule le statut a l'expedition, il ne basculera peut-etre jamais
+     -- (etiquette reimprimee) ; attendre 5 jours, c'est 5 jours de fausse
+     -- alerte « Retard expedition ».
+     OR (cmd.statut = 'completed'
+         AND cmd.date_commande < now() - interval '2 days')
+     -- lpc_anomaly : tout de suite — le plugin a parle, on confirme la
+     -- ligne colis et on apprend quel numero.
+     OR cmd.statut = 'lpc_anomaly'
+   )
+ -- Les colis au relais d'abord (ils ont ete interroges au passage
+ -- precedent, l'ordre par dernier_check_le les mettrait derniers) ; puis
+ -- jamais interroge, puis le plus anciennement verifie ; a egalite les
+ -- commandes les plus RECENTES d'abord (c) : si le plafond mord, ce sont
+ -- les vieilles qui attendent, pas celles que Jay regarde.
+ ORDER BY (c.relais_depuis IS NOT NULL AND c.retire_le IS NULL) DESC,
+          c.dernier_check_le NULLS FIRST, cmd.date_commande DESC, c.id
+ -- *** LE PLAFOND DUR. *** Une ligne = un appel. 40 x 2 passages = 80
+ -- appels par jour au maximum absolu, quoi qu'il arrive en amont.
+ LIMIT 40;
+```
+
+**Noeud 5 — REMPLACER TOUT le code par celui du JSON du depot** (noeud du
+meme nom). L'ajout, pour lecture :
+
+```js
+    // LE DEPOT AU POINT DE RETRAIT (031). L'evenement « Votre Colissimo
+    // vous attend dans votre point de retrait » : reconnu par son LIBELLE
+    // (sans accents ni casse : « point de retrait », ou « vous attend »
+    // + « retrait »), et par son CODE si c'est l'un de ceux-ci.
+    // *** HONNETEMENT : les codes viennent de la documentation publique
+    // du WS de suivi Colissimo, de memoire, pas d'une reponse reelle (le
+    // releve du 22/08 ne gardait que le premier evenement). MD2 = « mis a
+    // disposition dans le point de retrait ». Le libelle est le filet. Le
+    // releve de forme ci-dessus affiche desormais TOUS les evenements
+    // (code | date | libelle) : au premier passage sur un colis relais,
+    // lire les Executions et completer CODES_RELAIS si besoin. ***
+    // La PREMIERE occurrence (la plus ancienne) fait foi : un colis peut
+    // etre re-avise.
+    const CODES_RELAIS = ['MD2'];
+    const sansAccents = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    const ditRelais = (ev) => {
+        const c = codeEv(ev);
+        if (c !== null && CODES_RELAIS.includes(c.toUpperCase())) return true;
+        const l = sansAccents(labelEv(ev));
+        return l.includes('point de retrait') || (l.includes('vous attend') && l.includes('retrait'));
+    };
+    const datesRelais = evenements.filter(ditRelais).map(dateEv).filter(Boolean).sort();
+    vu.relais_le = datesRelais[0] ?? null;
+```
+
+**Noeud 6 — Query Parameters :**
+`={{ $json.colis_id }}, {{ $json.livre_le }}, {{ $json.expedie_le }}, {{ $json.dernier_le }}, {{ $json.code }}, {{ $json.label }}, {{ $json.erreur }}, {{ $json.relais_le }}`
+Requete REMPLACEE par :
+
+```sql
+-- CORRECTIF DU 05/10/2026 : la LIGNE COLIS d'abord (un numero = une
+-- ligne), la commande ensuite (noeud suivant).
+--   $1 colis_id   $2 livre_le   $3 expedie_le   $4 dernier_le
+--   $5 code       $6 label      $7 erreur       $8 relais_le (031)
+-- Les dates Colissimo N'ONT PAS DE FUSEAU (« 2026-08-18T15:03:09.994 ») :
+-- `::timestamp AT TIME ZONE 'Europe/Paris'`, JAMAIS `::timestamptz`
+-- (la session n8n est en UTC : deux heures de trop en ete).
+UPDATE colis
+   SET statut = CASE
+           WHEN $2::text IS NOT NULL THEN 'livre'
+           -- 104, 105, 107, 108 : ce colis ne repondra jamais. Clos, avec le
+           -- code en dernier_code : plus jamais interroge, visible au survol.
+           WHEN $7::text IS NOT NULL THEN 'clos'
+           ELSE statut
+       END,
+       livre_le = CASE WHEN $2::text IS NOT NULL
+                       THEN $2::timestamp AT TIME ZONE 'Europe/Paris'
+                       ELSE livre_le END,
+       -- Le premier scan, pose une fois, jamais reecrit.
+       expedie_le = COALESCE(expedie_le,
+                             CASE WHEN $3::text IS NOT NULL
+                                  THEN $3::timestamp AT TIME ZONE 'Europe/Paris' END),
+       dernier_evenement_le = CASE WHEN $4::text IS NOT NULL
+                                   THEN $4::timestamp AT TIME ZONE 'Europe/Paris'
+                                   ELSE dernier_evenement_le END,
+       -- Le depot au point de retrait (031), pose une fois, jamais reecrit.
+       -- La vue en fait l'etat 'relais' tant que le colis n'est pas livre
+       -- (= retire, chez Colissimo).
+       relais_depuis = COALESCE(relais_depuis,
+                                CASE WHEN $8::text IS NOT NULL
+                                     THEN $8::timestamp AT TIME ZONE 'Europe/Paris' END),
+       dernier_code  = COALESCE($7::text, $5::text, dernier_code),
+       dernier_label = COALESCE(CASE WHEN $7::text IS NOT NULL THEN 'Colissimo : code ' || $7::text END,
+                                $6::text, dernier_label),
+       -- « J'ai regarde » : pose a chaque reponse, livraison ou non.
+       dernier_check_le = now(),
+       -- maj_le ne bouge que si une donnee metier change.
+       maj_le = CASE WHEN $2::text IS NOT NULL OR $3::text IS NOT NULL OR $5::text IS NOT NULL OR $7::text IS NOT NULL
+                       OR ($8::text IS NOT NULL AND relais_depuis IS NULL)
+                     THEN now() ELSE maj_le END
+ WHERE id = $1
+   -- Une livraison n'est jamais reecrite, un colis clos n'est pas rouvert.
+   AND statut = 'en_cours'
+RETURNING id, commande_id, numero_suivi, statut, livre_le, expedie_le, relais_depuis, dernier_code;
+```
+
+**Cout.** Sur le releve du 05/10 (36 commandes Colissimo en 11 jours, soit
+3 a 4 par jour ; les commandes relais sont environ un quart des
+evenements LPC, donc environ un colis relais par jour), un colis relais
+coute 2 appels par jour entre son 2e jour et son retrait — 2 a 6 appels
+par colis, soit **de l'ordre de 2 a 6 appels de plus par jour**, et un
+regime etabli autour de 10 a 15 appels par jour tous cas confondus.
+Plafond inchange : 40 lignes par passage, 80 appels par jour. Un colis
+jamais retire est interroge jusqu'a la purge (35 j) : 70 appels au pire,
+etales.
+
+**Verifier.** Un colis relais frais : `SELECT numero_suivi, statut,
+relais_depuis, livre_le, dernier_label FROM colis WHERE commande_id =
+'…';` → `relais_depuis` pose au passage qui suit le depot, `statut`
+en_cours ; `vue_colis.etat` = `relais`, CRM « Envoyée · Au relais · X j ».
+Au retrait : webhook lpc_delivered (ou step 5 au passage suivant) →
+`livre`, `retire_le` = la date du retrait, Terminee, appel de bienvenue.

@@ -9,6 +9,10 @@
 --   GLS        : DELIVEREDPS = depose au point relais. Rien ensuite.
 --   Colissimo  : sur une commande « Point relais », livre = depose au
 --                relais. Rien ensuite.
+--                *** FAUX, CORRIGE PAR LA 031 : chez Colissimo, livre /
+--                lpc_delivered EST LE RETRAIT ; le depot est l'evenement
+--                « vous attend dans votre point de retrait » de la
+--                timeline (colis.relais_depuis). Delai : 14 j, pas 15. ***
 --   Jusqu'ici DELIVEREDPS valait « livre » et Colissimo livre valait
 --   « Terminee » : la commande sortait de Transporteur et l'appel de
 --   bienvenue partait alors que le client n'avait rien recu.

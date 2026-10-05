@@ -91,7 +91,11 @@ SELECT m.numero, m.objet,
                  WHERE table_schema = 'public' AND table_name = 'colis' AND column_name = 'expedie_le')),
     ('030', 'colis.retire_le / retire_par, taches.colis_id, vue_colis etat relais (point relais)', '030-colis-point-relais.sql',
         EXISTS (SELECT 1 FROM information_schema.columns
-                 WHERE table_schema = 'public' AND table_name = 'colis' AND column_name = 'retire_le'))
+                 WHERE table_schema = 'public' AND table_name = 'colis' AND column_name = 'retire_le')),
+    ('031', 'colis.relais_depuis (depot Colissimo lu dans la timeline), vue_colis : livre Colissimo = retire, meta relais LPC, 14 j', '031-colissimo-relais-retrait.sql',
+        EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'colis' AND column_name = 'relais_depuis')
+        AND pg_get_viewdef('public.vue_colis'::regclass) ILIKE '%lpc_forced_shipping_address_on_relay%')
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 

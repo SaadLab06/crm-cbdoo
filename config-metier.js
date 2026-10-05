@@ -62,15 +62,19 @@ export const JOURS_ATTENTE_MAX = { 'on-hold': 2, pending: 2, 'wait-transfert': 5
 // 4 bis. LE POINT RELAIS (lot Transporteur du 05/10/2026, partie B)
 // =====================================================================
 /** Un colis depose au point relais (Chronopost AB, GLS DELIVEREDPS,
- *  Colissimo livre sur une commande Point relais) et pas encore retire :
- *  « depuis X j », en ROUGE au-dela de ce seuil (jours calendaires). C'est
- *  aussi le seuil de la tache « Colis non retiré » de la File du jour
- *  (Chronopost seulement — c'est le seul qui dit le retrait, code RI). */
+ *  Colissimo « vous attend dans votre point de retrait » lu dans la
+ *  timeline) et pas encore retire : « depuis X j », en ROUGE au-dela de ce
+ *  seuil (jours calendaires). C'est aussi le seuil de la tache « Colis non
+ *  retiré » de la File du jour (Chronopost seulement — c'est le seul dont
+ *  le polling dit le retrait, code RI). */
 export const JOURS_RELAIS_ALERTE = 3;
-/** Au-dela, sans retrait connu (RI, ou le clic « Retiré » de Jay), le colis
- *  est tenu pour retire : la commande passe Terminee avec le badge « non
- *  confirmé », l'appel de bienvenue part. */
-export const JOURS_RELAIS_NON_CONFIRME = 15;
+/** Au-dela, sans retrait connu (RI, livre Colissimo, ou le clic « Retiré »
+ *  de Jay), le colis est tenu pour retire : la commande passe Terminee avec
+ *  le badge « non confirmé » ; l'appel de bienvenue ne part pas (livre_le
+ *  trop ancien). 14 jours = le delai de garde reel en relais commercant
+ *  Colissimo (5 j en consigne Pickup — on ne sait pas distinguer les deux).
+ *  Meme valeur dans vue_colis (migration 031). */
+export const JOURS_RELAIS_NON_CONFIRME = 14;
 
 export const ZONE = 'Europe/Paris';
 

@@ -63,6 +63,31 @@ const cas = [
     ['sans numero de step (repli position)', reponse('9M01407584834',
         [A,A,A,A,A].map((s) => ({ status: s }))
           .concat([{ status: A, date: '2026-08-20T10:00:00.000' }]))],
+    // 031 (05/10/2026) : un colis POINT DE RETRAIT, d'apres CG037244638FR
+    // (laposte.fr) : « vous attend dans votre point de retrait » 10:41,
+    // retire (step 5, « livre ») 13:27. Les codes d'evenement sont
+    // SUPPOSES (MD2 / DI1) : ici c'est le libelle qui doit suffire.
+    ['CG037244638FR relais, pas retire', {
+        ...reponse('CG037244638FR', [etape(0, A), etape(1, A, '2026-10-03T09:00:00.000'),
+            etape(2, A), etape(3, A), etape(4, A, '2026-10-05T10:41:00.000'), etape(5, I)]),
+        parcel: { parcelNumber: 'CG037244638FR',
+            step: [etape(0, A), etape(1, A, '2026-10-03T09:00:00.000'), etape(2, A), etape(3, A),
+                   etape(4, A, '2026-10-05T10:41:00.000'), etape(5, I)],
+            event: [
+                { code: 'PC1', date: '2026-10-03T09:00:00.000', label: 'Votre colis est pris en charge' },
+                { code: 'ET1', date: '2026-10-04T06:12:00.000', label: 'Votre colis est en cours d’acheminement' },
+                { code: 'XX9', date: '2026-10-05T10:41:00.000', label: 'Votre Colissimo vous attend dans votre point de retrait' },
+            ] } }],
+    ['CG037247308FR relais, RETIRE', {
+        lang: 'fr_FR', status: [{ code: '0' }],
+        parcel: { parcelNumber: 'CG037247308FR',
+            step: [etape(0, A), etape(1, A, '2026-10-03T09:00:00.000'), etape(2, A), etape(3, A),
+                   etape(4, A, '2026-10-05T14:19:00.000'), etape(5, A, '2026-10-05T15:16:00.000', 'DI1')],
+            event: [
+                { code: 'PC1', date: '2026-10-03T09:00:00.000', label: 'Votre colis est pris en charge' },
+                { code: 'MD2', date: '2026-10-05T14:19:00.000', label: 'Votre Colissimo est mis à disposition dans votre point de retrait' },
+                { code: 'DI1', date: '2026-10-05T15:16:00.000', label: 'Votre Colissimo a été retiré' },
+            ] } }],
     ['erreur terminale 105', { lang:'fr_FR', status:[{code:'105'}], parcel:{} }],
     ['code inattendu 999', { lang:'fr_FR', status:[{code:'999'}], parcel:{} }],
     ['parcel ABSENT (le crash d avant)', { lang:'fr_FR', status:[{code:'0'}] }],
@@ -73,6 +98,8 @@ const entrees = [
     { json: { commande_id: '451238', numero_suivi: '6C21166344180' } },
     { json: { commande_id: '450911', numero_suivi: '6C21165879348' } },
     { json: { commande_id: '450938', numero_suivi: '9M01407584834' } },
+    { json: { commande_id: 'R1',     numero_suivi: 'CG037244638FR', colis_id: 71 } },
+    { json: { commande_id: 'R2',     numero_suivi: 'CG037247308FR', colis_id: 72 } },
     { json: { commande_id: 'C104',   numero_suivi: 'X1' } },
     { json: { commande_id: 'C999',   numero_suivi: 'X2' } },
     { json: { commande_id: 'CVIDE',  numero_suivi: 'X3' } },

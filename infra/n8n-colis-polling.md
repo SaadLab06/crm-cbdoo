@@ -1161,6 +1161,18 @@ Les deux mots se ressemblent, les deux faits sont opposes. En cas de
 doute a l'usage, c'est cette ligne de `CORRESPONDANCE` qu'on change,
 et elle seule.
 
+> **Revu le 05/10/2026 (partie B, point relais).** Le CRM ne suit plus
+> cette lecture : `DELIVEREDPS` (« delivered to ParcelShop ») y vaut
+> DEPOSE au point relais, pas remis — etat `relais` dans vue_colis,
+> jusqu'au clic « Retiré » de Jay ou 14 jours. C'est une hypothese sur le
+> nom du statut, PAS verifiee sur un colis GLS relais reel : ce workflow
+> pose `livre` + `livre_le` a DELIVEREDPS et cesse d'interroger le colis,
+> donc si GLS envoie ensuite `DELIVERED` au retrait, personne ne le voit.
+> A verifier sur un colis relais GLS (portail GLS ou Executions) ; si
+> DELIVERED suit DELIVEREDPS, le noeud « Ecrire le colis » devra laisser
+> la ligne en_cours sur DELIVEREDPS (dernier_code suffit a la vue) pour
+> que le retrait soit lu automatiquement, comme RI chez Chronopost.
+
 **Ce que ce workflow ne fait pas.** Il ne cree aucune tache, ne touche
 pas a `commandes`, n'ecrit rien pour Colissimo, et ne decouvre aucun
 numero. Un colis livre reste sans effet visible pour Jay tant que

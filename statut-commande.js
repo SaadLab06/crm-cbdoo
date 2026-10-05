@@ -182,7 +182,7 @@ export function calculerStatutCrm(c, maintenant = new Date()) {
     }
 
     if (slug === SLUGS_WOO.lpcDelivered || estLivree(c)) {
-        // Tenu pour retire apres 15 jours au relais sans retrait connu.
+        // Tenu pour retire apres JOURS_RELAIS_NON_CONFIRME jours au relais sans retrait connu.
         if (c.colis_non_confirme) badges.push({ texte: 'non confirmé', ton: 'ink' });
         return rendre('terminee');
     }
@@ -357,7 +357,11 @@ export const CODES_COLIS = {
     gls: {
         // DELIVEREDPS = depose au point relais (05/10/2026, partie B) : ce
         // n'est plus « livre » — le client n'a rien recu — mais « au
-        // relais », jusqu'au clic « Retiré » de Jay ou 15 jours.
+        // relais », jusqu'au clic « Retiré » de Jay ou JOURS_RELAIS_NON_CONFIRME
+        // jours. Hypothese sur le nom du statut (« delivered to ParcelShop »),
+        // pas verifiee sur un colis reel : si GLS envoie DELIVERED apres
+        // DELIVEREDPS au retrait, le polling ne le voit pas (il s'arrete a
+        // DELIVEREDPS, ligne livre).
         relais: ['DELIVEREDPS'],
         livre: ['DELIVERED'],
         incident: ['NOTDELIVERED', 'CANCELED', 'FINAL'],
@@ -439,19 +443,34 @@ export function meilleurColis(liste) {
 /**
  * LE POINT RELAIS (05/10/2026, partie B). Situe une ligne `colis` (la
  * TABLE, pas la vue) : depose au relais ? retire ? tenu pour retire ?
- *   Chronopost : AB = depose (date de l'evenement), RI ou D = retire / livre.
- *   GLS        : DELIVEREDPS = depose (livre_le, que le polling pose),
- *                DELIVERED = livre. Pas de retrait connu : le clic de Jay.
- *   Colissimo  : livre sur une commande Point relais (`modeRelais`) =
- *                depose. Pas de retrait connu : le clic de Jay.
- * MEME REGLE QUE vue_colis (migration 030), ecrite deux fois a dessein :
- * le statut CRM lit la table colis (SQL_COLONNES_STATUT_CRM), la tache de
- * livraison n8n lit la vue. Les deux doivent dire la meme chose.
+ *   Chronopost : AB = depose (date de l'evenement), RI = retire, D = livre
+ *                (domicile). Source : l'inventaire des codes du 24/09
+ *                (ci-dessus, CODES_COLIS).
+ *   GLS        : DELIVEREDPS = depose au point relais (livre_le, que le
+ *                polling pose), DELIVERED = remis. Pas de retrait connu
+ *                apres DELIVEREDPS : le clic de Jay. HYPOTHESE sur le nom
+ *                du statut (« delivered to ParcelShop »), pas verifiee sur
+ *                un colis reel — voir infra/n8n-colis-polling.md.
+ *   Colissimo  : livre (ligne, lpc_delivered ou confirmation) EST LE
+ *                RETRAIT — verifie par Karol sur trois colis reels le
+ *                05/10/2026 (laposte.fr : « Votre Colissimo a ete retire »).
+ *                Le depot est l'evenement « vous attend dans votre point
+ *                de retrait », que le rattrapage ecrit dans
+ *                colis.relais_depuis (migration 031). Jamais 'relais' sur
+ *                un colis livre.
+ * MEME REGLE QUE vue_colis (migrations 030 et 031), ecrite deux fois a
+ * dessein : le statut CRM lit la table colis (SQL_COLONNES_STATUT_CRM), la
+ * tache de livraison n8n lit la vue. Les deux doivent dire la meme chose.
  *
- * Rend { etat, relais_depuis, relais_jours, alerte, non_confirme, livre_le }.
+ * Options : modeRelais (commande point relais), statutWoo, livreConfirmeLe,
+ * livreWebhookLe (la date du webhook lpc_delivered : statut_depuis quand
+ * la commande est lpc_delivered), maintenant.
+ * Rend { etat, relais_depuis, relais_jours, alerte, non_confirme, retire_le, livre_le }.
  *   etat : 'relais' | 'livre' | le statut de la ligne (en_cours, anomalie, clos)
+ *   retire_le : le retrait CONNU, toutes sources (clic de Jay, RI, livre
+ *               Colissimo sur une commande relais)
  */
-export function situerColis(k, { modeRelais = false, statutWoo = null, livreConfirmeLe = null, maintenant = new Date() } = {}) {
+export function situerColis(k, { modeRelais = false, statutWoo = null, livreConfirmeLe = null, livreWebhookLe = null, maintenant = new Date() } = {}) {
     const t = k.transporteur;
     const code = codeNormalise(k.dernier_code);
     const statut = k.statut ?? k.etat ?? null;
@@ -461,17 +480,25 @@ export function situerColis(k, { modeRelais = false, statutWoo = null, livreConf
         depose = k.dernier_evenement_le ?? k.maj_le ?? null;
     } else if (t === 'gls' && code !== null && codesDe(t).relais.includes(code)) {
         depose = k.livre_le ?? k.dernier_evenement_le ?? k.maj_le ?? null;
-    } else if (t === 'colissimo' && modeRelais
-               && (statut === 'livre'
-                   || (statut === 'en_cours' && (statutWoo === SLUGS_WOO.lpcDelivered || Boolean(livreConfirmeLe))))) {
-        // La ligne dit livre (rattrapage), ou le plugin le dit sur une ligne
-        // encore en_cours. Jamais une ligne close ni en anomalie.
-        depose = k.livre_le ?? livreConfirmeLe ?? k.maj_le ?? null;
+    } else if (t === 'colissimo') {
+        depose = k.relais_depuis ?? null;
     }
     const base = { relais_depuis: depose, relais_jours: null, alerte: false, non_confirme: false, retire_le: retire };
     if (retire) return { ...base, etat: 'livre', livre_le: retire };
     if (t === 'chronopost' && codeDitLivre(t, code)) {
-        return { ...base, etat: 'livre', livre_le: k.livre_le ?? k.dernier_evenement_le ?? null };
+        const quand = k.livre_le ?? k.dernier_evenement_le ?? null;
+        return { ...base, etat: 'livre', livre_le: quand, retire_le: code === 'RI' ? quand : null };
+    }
+    if (t === 'colissimo'
+        && (statut === 'livre'
+            || (statut === 'en_cours' && (statutWoo === SLUGS_WOO.lpcDelivered || Boolean(livreConfirmeLe))))) {
+        // Livre : la ligne (rattrapage, date de la timeline), ou le plugin
+        // sur une ligne encore en_cours (confirmation, sinon la date du
+        // webhook lpc_delivered — `livreWebhookLe`, comme livre_webhook
+        // dans la vue). Jamais une ligne close ni en anomalie. Sur une
+        // commande relais, c'est le retrait.
+        const quand = k.livre_le ?? livreConfirmeLe ?? livreWebhookLe ?? k.maj_le ?? null;
+        return { ...base, etat: 'livre', livre_le: quand, retire_le: (modeRelais || depose) ? quand : null };
     }
     if (depose) {
         const jours = joursCalendairesDepuis(depose, maintenant) ?? 0;
@@ -500,9 +527,9 @@ export function calculerStatutColis(k, maintenant = new Date()) {
     const codes = codesDe(transporteur);
 
     // 0. Au point relais (partie B) : la vue le dit (etat 'relais', avec
-    //    relais_depuis). « depuis X j », rouge au-dela du seuil. Avant le
-    //    test « livre » : pour Colissimo, lpc_delivered sur une commande
-    //    Point relais EST le depot au relais.
+    //    relais_depuis). « depuis X j », rouge au-dela du seuil. La vue ne
+    //    dit jamais 'relais' sur un colis livre : chez Colissimo, livre /
+    //    lpc_delivered EST le retrait (031).
     if (k.etat === 'relais') {
         const jours = joursCalendairesDepuis(k.relais_depuis, maintenant) ?? 0;
         return rendre('relais', { jours, alerte: jours > JOURS_RELAIS_ALERTE, depuis: k.relais_depuis });

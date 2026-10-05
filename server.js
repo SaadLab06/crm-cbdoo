@@ -4353,10 +4353,20 @@ const SQL_COLONNES_STATUT_CRM = `
                                 'dernier_code', k.dernier_code, 'dernier_label', k.dernier_label,
                                 'dernier_evenement_le', k.dernier_evenement_le,
                                 'numero_suivi', k.numero_suivi, 'maj_le', k.maj_le,
-                                'livre_le', k.livre_le, 'retire_le', k.retire_le)
+                                'livre_le', k.livre_le, 'retire_le', k.retire_le,
+                                'relais_depuis', k.relais_depuis)
                             ORDER BY k.maj_le DESC)
                        FROM colis k WHERE k.commande_id = o.id) AS colis_tous,
                     o.livre_confirme_le,
+                    -- Point relais Colissimo (031) : la meta LPC posee par le
+                    -- plugin quand le client a choisi un point de retrait.
+                    -- Meme test que vue_colis. Vaut false une fois les
+                    -- webhooks purges : poserCrm garde le libelle en repli.
+                    EXISTS (SELECT 1 FROM evenements_woo e
+                             WHERE e.commande_woo = o.id
+                               AND COALESCE(lower(trim(jsonb_path_query_first(e.payload,
+                                       '$.meta_data[*] ? (@.key == "lpc_forced_shipping_address_on_relay").value') #>> '{}')), '')
+                                   NOT IN ('', '0', 'false', 'no', 'null')) AS lpc_relais,
                     (SELECT min(e.recu_le) FROM evenements_woo e
                       WHERE e.commande_woo = o.id
                         AND e.payload->>'status' = o.statut
@@ -4447,13 +4457,20 @@ function poserCrm(o, maintenant) {
     // numeros restent listes (colis_numeros) pour l'ecran.
     // Chaque colis est d'abord SITUE (partie B : au relais, retire, tenu
     // pour retire) — meme regle que vue_colis — puis le meilleur est choisi.
-    const modeRelais = libelleLivraison(o.mode_livraison, o.transporteur).type === 'relais';
+    // Point relais : le libelle du mode de livraison, ou la meta LPC
+    // (lpc_relais, 031) pour Colissimo.
+    const modeRelais = libelleLivraison(o.mode_livraison, o.transporteur).type === 'relais' || o.lpc_relais === true;
     const tous = (Array.isArray(o.colis_tous) ? o.colis_tous : []).map((x) => {
-        const sit = situerColis(x, { modeRelais, statutWoo: o.statut, livreConfirmeLe: o.livre_confirme_le ?? null, maintenant });
+        const sit = situerColis(x, {
+            modeRelais, statutWoo: o.statut, livreConfirmeLe: o.livre_confirme_le ?? null,
+            // La date du webhook lpc_delivered = l'entree dans ce statut.
+            livreWebhookLe: o.statut === SLUGS_WOO.lpcDelivered ? (o.statut_depuis ?? null) : null,
+            maintenant,
+        });
         return { ...x, statut: sit.etat, situation: sit };
     });
     const k = meilleurColis(tous);
-    const { colis_tous: _tous, ...reste } = o;
+    const { colis_tous: _tous, lpc_relais: _lpc, ...reste } = o;
     Object.assign(reste, {
         colis_transporteur: k?.transporteur ?? null,
         colis_etat: k?.statut ?? null,
