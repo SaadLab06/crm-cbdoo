@@ -694,8 +694,10 @@ Ce workflow ne prenait que les lpc_transit, et un seul numero
 'colissimo', `colis.expedie_le`, vue_colis). Puis le workflow : UN COLIS
 PAR NUMERO VU (meta `lpc_outward_parcel_number` de tout l'historique
 evenements_woo + commandes.tracking), chaque ligne interrogee tant qu'elle
-est en_cours, pour les commandes completed / lpc_transit / lpc_delivered /
-lpc_anomaly de moins de 35 jours. La ligne colis recoit le statut, le
+est en_cours, pour les commandes completed / lpc_transit / lpc_anomaly de
+moins de 35 jours et posterieures a la mise en service (les lpc_delivered
+ont leur ligne colis mais ne sont pas interrogees : la vue les dit
+livrees). La ligne colis recoit le statut, le
 dernier evenement, la date de livraison et LA DATE D'EXPEDITION REELLE
 (premier evenement de la timeline). La commande est confirmee
 (livre_confirme_le, comme avant) des qu'un de ses numeros est livre.
@@ -741,6 +743,12 @@ SELECT DISTINCT cmd.id, 'colissimo', n.numero
  -- confirmee), en anomalie. 35 jours : au-dela evenements_woo est purge.
  WHERE cmd.statut IN ('completed', 'lpc_transit', 'lpc_delivered', 'lpc_anomaly')
    AND cmd.date_commande > now() - interval '35 days'
+   -- LA BORNE DE MISE EN SERVICE (b, 05/10/2026), comme colis-decouverte :
+   -- les commandes d'avant n'ont rien a rattraper (Terminee « non
+   -- confirmé » depuis longtemps), inutile de les inserer puis de bruler
+   -- un appel pour chacune. A remplacer a l'import, meme valeur que les
+   -- autres workflows.
+   AND cmd.date_commande >= 'DATE-DE-MISE-EN-SERVICE'
    -- UNE COMMANDE COLISSIMO, et rien d'autre : un numero LPC dans son
    -- historique, ou un mode de livraison Colissimo. Et jamais une
    -- commande qui a deja un colis Chronopost / GLS (commandes.tracking
@@ -775,8 +783,14 @@ SELECT c.id AS colis_id, c.commande_id, c.numero_suivi, cmd.statut AS statut_woo
   JOIN commandes cmd ON cmd.id = c.commande_id
  WHERE c.transporteur = 'colissimo'
    AND c.statut = 'en_cours'
-   AND cmd.statut IN ('completed', 'lpc_transit', 'lpc_delivered', 'lpc_anomaly')
+   -- PAS lpc_delivered (a, 05/10/2026) : quand le plugin dit livre, la vue
+   -- le dit aussi (migration 029) et la tache de livraison la lit. Les
+   -- interroger couterait un appel par livraison du mois et repousserait
+   -- les vraies lignes derriere le plafond.
+   AND cmd.statut IN ('completed', 'lpc_transit', 'lpc_anomaly')
    AND cmd.date_commande > now() - interval '35 days'
+   -- La borne de mise en service (b), meme valeur que le noeud precedent.
+   AND cmd.date_commande >= 'DATE-DE-MISE-EN-SERVICE'
    -- ON N'INTERROGE PAS UN COLIS FRAIS.
    -- lpc_transit : 5 jours apres l'expedition — valeur MESUREE le
    -- 21/08/2026 (p90 = 4 j 02:44), ne pas l'abaisser : le webhook
@@ -785,17 +799,19 @@ SELECT c.id AS colis_id, c.commande_id, c.numero_suivi, cmd.statut AS statut_woo
    -- bascule le statut a l'expedition, il ne basculera peut-etre jamais
    -- (etiquette reimprimee) ; attendre 5 jours, c'est 5 jours de fausse
    -- alerte « Retard expedition ».
-   -- lpc_delivered / lpc_anomaly : tout de suite — le plugin a parle, on
-   -- confirme la ligne colis et on apprend quel numero.
+   -- lpc_anomaly : tout de suite — le plugin a parle, on confirme la
+   -- ligne colis et on apprend quel numero.
    AND (
         (cmd.statut = 'lpc_transit'
          AND COALESCE(c.expedie_le, cmd.date_commande) < now() - interval '5 days')
      OR (cmd.statut = 'completed'
          AND cmd.date_commande < now() - interval '2 days')
-     OR cmd.statut IN ('lpc_delivered', 'lpc_anomaly')
+     OR cmd.statut = 'lpc_anomaly'
    )
- -- Jamais interroge d'abord, puis le plus anciennement verifie.
- ORDER BY c.dernier_check_le NULLS FIRST, c.id
+ -- Jamais interroge d'abord, puis le plus anciennement verifie ; a egalite
+ -- les commandes les plus RECENTES d'abord (c) : si le plafond mord, ce
+ -- sont les vieilles qui attendent, pas celles que Jay regarde.
+ ORDER BY c.dernier_check_le NULLS FIRST, cmd.date_commande DESC, c.id
  -- *** LE PLAFOND DUR. *** Une ligne = un appel. 40 x 2 passages = 80
  -- appels par jour au maximum absolu, quoi qu'il arrive en amont.
  LIMIT 40;
@@ -898,6 +914,13 @@ livre, une ligne clos (105) ou en_cours. (e) « Confirmer la commande » :
 Transporteur, le journal n'a rien a dire. (g) La tache d'appel de
 livraison part au passage suivant du workflow tache-livraison (vue_colis
 etat livre).
+
+**Ajustements du 05/10/2026 au soir (valides par Karol) :** (a) les
+lpc_delivered ne sont plus interrogees — la vue (029) les dit livrees des
+que le plugin le dit ; (b) borne de mise en service dans les deux noeuds ;
+(c) tri par commande la plus recente a egalite de dernier_check_le. Sur le
+releve du 05/10 (36 commandes, 50 numeros), le premier passage fait 35
+appels au lieu de 40 + 10, et aucune commande d'avant le 24/09.
 
 **Cout.** Le nouveau noeud 2 est une requete locale. Le noeud 3 garde le
 plafond de 40 lignes par passage (80 appels Colissimo par jour au plus).
