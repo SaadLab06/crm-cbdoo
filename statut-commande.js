@@ -343,6 +343,21 @@ export const CODES_COLIS = {
         notification: [],
         acheminement: ['INTRANSIT', 'INDELIVERY'],
     },
+    // COLISSIMO (migration 029, 05/10/2026) : la ligne colis est posee par
+    // le rattrapage depuis la timeline (timelineCompany). C'est l'ETAT de
+    // la ligne (livre / anomalie / clos) qui tranche, pas le code : les
+    // codes d'evenement Colissimo ne sont pas inventories dans la base.
+    // dernier_code porte le dernier evenement, pour le survol et pour dire
+    // « scanne ». Les listes restent vides tant qu'un releve prod ne les a
+    // pas remplies — un code absent vaut « en acheminement ».
+    colissimo: {
+        relais: [],
+        livre: [],
+        incident: [],
+        non_scanne: [],
+        notification: [],
+        acheminement: [],
+    },
 };
 const CODES_VIDES = { relais: [], livre: [], incident: [], non_scanne: [], notification: [], acheminement: [] };
 const codesDe = (transporteur) => CODES_COLIS[transporteur] ?? CODES_VIDES;
@@ -431,8 +446,10 @@ export function calculerStatutColis(k, maintenant = new Date()) {
     // 3. Pas encore expedie : connu, mais aucun scan — ou un DC, « en
     //    preparation chez l'expediteur », qui vaut pas de scan. Peut etre
     //    en retard.
+    // Colissimo (029) : le statut lpc_* du plugin, OU un evenement de la
+    // timeline pose par le rattrapage sur la ligne colis (dernier_code).
     const scanne = transporteur === 'colissimo'
-        ? slug.startsWith('lpc_')
+        ? slug.startsWith('lpc_') || Boolean(codeBrut)
         : Boolean(codeBrut) && !codes.non_scanne.includes(codeBrut);
     if (!scanne) {
         const retard = calculerRetardExpedition({

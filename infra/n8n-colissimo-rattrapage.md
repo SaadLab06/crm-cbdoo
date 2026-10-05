@@ -676,3 +676,230 @@ revelerait transitoire) :
 ```sql
 UPDATE commandes SET livre_confirme_erreur = NULL WHERE id = 'ID-COMMANDE';
 ```
+
+
+---
+
+## Correctif du 05/10/2026 — un colis par numero, toutes les commandes Colissimo (partie A)
+
+**Le bug (prod, 457890 et 12 commandes du 30/09).** Le plugin LPC a cree
+une seconde etiquette (6C21250383927, jamais remise a La Poste) et ne
+suit plus qu'elle : la commande reste `completed`, jamais lpc_transit ni
+lpc_delivered, alors que la premiere etiquette (6C21248068683) est livree.
+Ce workflow ne prenait que les lpc_transit, et un seul numero
+(commandes.tracking, le dernier) : il ne voyait rien. Le CRM affichait
+« Retard expedition ».
+
+**Ce qui change.** Migration 029 d'abord (`colis.transporteur` accepte
+'colissimo', `colis.expedie_le`, vue_colis). Puis le workflow : UN COLIS
+PAR NUMERO VU (meta `lpc_outward_parcel_number` de tout l'historique
+evenements_woo + commandes.tracking), chaque ligne interrogee tant qu'elle
+est en_cours, pour les commandes completed / lpc_transit / lpc_delivered /
+lpc_anomaly de moins de 35 jours. La ligne colis recoit le statut, le
+dernier evenement, la date de livraison et LA DATE D'EXPEDITION REELLE
+(premier evenement de la timeline). La commande est confirmee
+(livre_confirme_le, comme avant) des qu'un de ses numeros est livre.
+Un numero en 104/105/107/108 passe `clos` (dernier_code = le code) et
+n'est plus interroge ; les autres numeros de la commande continuent.
+
+**Les noeuds, dans l'ordre (le JSON du depot est a jour, import possible
+tel quel apres rattachement du credential Postgres et du credential
+« Colissimo - suivi ») :**
+
+1. « Deux fois par jour 10h et 16h » — inchange.
+2. **NOUVEAU** Postgres « Numeros Colissimo a connaitre » — Execute Query,
+   option **Always Output Data = ON** (sinon un passage sans nouveau
+   numero arrete le workflow). Requete :
+
+```sql
+-- CORRECTIF DU 05/10/2026 (partie A) : UN COLIS PAR NUMERO COLISSIMO VU.
+-- Le plugin LPC reimprime parfois une etiquette et ne suit plus que la
+-- derniere (457890 : 6C21248068683 livree, 6C21250383927 jamais remise a
+-- La Poste, commande restee `completed`). On garde donc TOUS les numeros
+-- vus — la meta lpc_outward_parcel_number de tout l'historique
+-- evenements_woo, plus commandes.tracking — chacun sur sa ligne `colis`
+-- (migration 029 : transporteur 'colissimo' accepte).
+-- ON CONFLICT DO NOTHING : relancer ne cree jamais un doublon.
+-- RETURNING : les Executions montrent ce qui a ete decouvert ; ce noeud
+-- est en « Always Output Data » pour que la suite tourne meme a vide.
+INSERT INTO colis (commande_id, transporteur, numero_suivi)
+SELECT DISTINCT cmd.id, 'colissimo', n.numero
+  FROM commandes cmd
+  JOIN LATERAL (
+      SELECT nullif(trim(jsonb_path_query_first(
+                 e.payload,
+                 '$.meta_data[*] ? (@.key == "lpc_outward_parcel_number").value'
+             ) #>> '{}'), '') AS numero
+        FROM evenements_woo e
+       WHERE e.commande_woo = cmd.id
+      UNION
+      SELECT cmd.tracking
+  ) n ON n.numero IS NOT NULL
+ -- Les commandes Colissimo en cours de vie : expediees (completed, le
+ -- statut que prend la commande a l'edition de l'etiquette), en transit,
+ -- livrees selon le plugin (pour que la ligne colis existe et soit
+ -- confirmee), en anomalie. 35 jours : au-dela evenements_woo est purge.
+ WHERE cmd.statut IN ('completed', 'lpc_transit', 'lpc_delivered', 'lpc_anomaly')
+   AND cmd.date_commande > now() - interval '35 days'
+   -- UNE COMMANDE COLISSIMO, et rien d'autre : un numero LPC dans son
+   -- historique, ou un mode de livraison Colissimo. Et jamais une
+   -- commande qui a deja un colis Chronopost / GLS (commandes.tracking
+   -- n'est rempli que par la branche Colissimo, mais on ne parie pas
+   -- dessus : une ligne colis du mauvais transporteur serait pollee en
+   -- vain pour toujours).
+   AND (EXISTS (SELECT 1 FROM evenements_woo e2
+                 WHERE e2.commande_woo = cmd.id
+                   AND jsonb_path_exists(e2.payload,
+                           '$.meta_data[*] ? (@.key == "lpc_outward_parcel_number")'))
+        OR cmd.mode_livraison ILIKE '%colissimo%'
+        OR cmd.transporteur ILIKE '%colissimo%')
+   AND NOT EXISTS (SELECT 1 FROM colis c2
+                    WHERE c2.commande_id = cmd.id AND c2.transporteur <> 'colissimo')
+ON CONFLICT (commande_id, transporteur, numero_suivi) DO NOTHING
+RETURNING id, commande_id, numero_suivi;
+```
+
+3. Postgres « Colis colissimo a verifier » — **Execute Once = ON**
+   (une seule selection par passage). Requete REMPLACEE par :
+
+```sql
+-- CORRECTIF DU 05/10/2026 (partie A) : les LIGNES COLIS, pas la vue.
+-- Chaque numero Colissimo connu (noeud precedent) est interroge tant que
+-- sa ligne est en_cours — commande completed, lpc_transit, lpc_delivered
+-- ou lpc_anomaly, de moins de 35 jours. `completed` sans lpc_* est
+-- exactement le cas du plugin bloque sur une etiquette reimprimee.
+-- Ce noeud est en « Execute Once » : une seule selection par passage,
+-- quel que soit le nombre de lignes rendues par le noeud precedent.
+SELECT c.id AS colis_id, c.commande_id, c.numero_suivi, cmd.statut AS statut_woo
+  FROM colis c
+  JOIN commandes cmd ON cmd.id = c.commande_id
+ WHERE c.transporteur = 'colissimo'
+   AND c.statut = 'en_cours'
+   AND cmd.statut IN ('completed', 'lpc_transit', 'lpc_delivered', 'lpc_anomaly')
+   AND cmd.date_commande > now() - interval '35 days'
+   -- ON N'INTERROGE PAS UN COLIS FRAIS.
+   -- lpc_transit : 5 jours apres l'expedition — valeur MESUREE le
+   -- 21/08/2026 (p90 = 4 j 02:44), ne pas l'abaisser : le webhook
+   -- lpc_delivered fera le travail gratuitement.
+   -- completed sans lpc_* : 2 jours apres la commande — le plugin n'a pas
+   -- bascule le statut a l'expedition, il ne basculera peut-etre jamais
+   -- (etiquette reimprimee) ; attendre 5 jours, c'est 5 jours de fausse
+   -- alerte « Retard expedition ».
+   -- lpc_delivered / lpc_anomaly : tout de suite — le plugin a parle, on
+   -- confirme la ligne colis et on apprend quel numero.
+   AND (
+        (cmd.statut = 'lpc_transit'
+         AND COALESCE(c.expedie_le, cmd.date_commande) < now() - interval '5 days')
+     OR (cmd.statut = 'completed'
+         AND cmd.date_commande < now() - interval '2 days')
+     OR cmd.statut IN ('lpc_delivered', 'lpc_anomaly')
+   )
+ -- Jamais interroge d'abord, puis le plus anciennement verifie.
+ ORDER BY c.dernier_check_le NULLS FIRST, c.id
+ -- *** LE PLAFOND DUR. *** Une ligne = un appel. 40 x 2 passages = 80
+ -- appels par jour au maximum absolu, quoi qu'il arrive en amont.
+ LIMIT 40;
+```
+
+4. HTTP Request « Colissimo timelineCompany » — inchange (le corps lit
+   `$json.numero_suivi`, qui existe toujours).
+5. Code « Lire la timeline Colissimo » — REMPLACER TOUT le code par celui
+   du JSON du depot (noeud du meme nom). Ce qui change : la sortie porte
+   `colis_id`, `numero_suivi`, `expedie_le` (premier evenement de
+   `parcel.event`), `dernier_le`, `label`, en plus de `livre_le`, `code`,
+   `erreur`. Le critere de livraison (step 5 actif avec date) ne change
+   pas. **A VERIFIER AU PREMIER PASSAGE** dans les Executions, releve de
+   forme : que `parcel.event` est bien un tableau d'evenements avec
+   `code` et `date` — c'est ce qui alimente expedie_le ; sinon ces champs
+   restent null, rien ne casse, et on ajuste les noms de champs.
+6. Postgres « Ecrire la confirmation » → renomme **« Ecrire le colis »**,
+   Always Output Data = ON. Query Parameters :
+   `{{ $json.colis_id }}, {{ $json.livre_le }}, {{ $json.expedie_le }}, {{ $json.dernier_le }}, {{ $json.code }}, {{ $json.label }}, {{ $json.erreur }}`
+   Requete REMPLACEE par :
+
+```sql
+-- CORRECTIF DU 05/10/2026 : la LIGNE COLIS d'abord (un numero = une
+-- ligne), la commande ensuite (noeud suivant).
+--   $1 colis_id   $2 livre_le   $3 expedie_le   $4 dernier_le
+--   $5 code       $6 label      $7 erreur
+-- Les dates Colissimo N'ONT PAS DE FUSEAU (« 2026-08-18T15:03:09.994 ») :
+-- `::timestamp AT TIME ZONE 'Europe/Paris'`, JAMAIS `::timestamptz`
+-- (la session n8n est en UTC : deux heures de trop en ete).
+UPDATE colis
+   SET statut = CASE
+           WHEN $2::text IS NOT NULL THEN 'livre'
+           -- 104, 105, 107, 108 : ce colis ne repondra jamais. Clos, avec le
+           -- code en dernier_code : plus jamais interroge, visible au survol.
+           WHEN $7::text IS NOT NULL THEN 'clos'
+           ELSE statut
+       END,
+       livre_le = CASE WHEN $2::text IS NOT NULL
+                       THEN $2::timestamp AT TIME ZONE 'Europe/Paris'
+                       ELSE livre_le END,
+       -- Le premier scan, pose une fois, jamais reecrit.
+       expedie_le = COALESCE(expedie_le,
+                             CASE WHEN $3::text IS NOT NULL
+                                  THEN $3::timestamp AT TIME ZONE 'Europe/Paris' END),
+       dernier_evenement_le = CASE WHEN $4::text IS NOT NULL
+                                   THEN $4::timestamp AT TIME ZONE 'Europe/Paris'
+                                   ELSE dernier_evenement_le END,
+       dernier_code  = COALESCE($7::text, $5::text, dernier_code),
+       dernier_label = COALESCE(CASE WHEN $7::text IS NOT NULL THEN 'Colissimo : code ' || $7::text END,
+                                $6::text, dernier_label),
+       -- « J'ai regarde » : pose a chaque reponse, livraison ou non.
+       dernier_check_le = now(),
+       -- maj_le ne bouge que si une donnee metier change.
+       maj_le = CASE WHEN $2::text IS NOT NULL OR $3::text IS NOT NULL OR $5::text IS NOT NULL OR $7::text IS NOT NULL
+                     THEN now() ELSE maj_le END
+ WHERE id = $1
+   -- Une livraison n'est jamais reecrite, un colis clos n'est pas rouvert.
+   AND statut = 'en_cours'
+RETURNING id, commande_id, numero_suivi, statut, livre_le, expedie_le, dernier_code;
+```
+
+7. **NOUVEAU** Postgres « Confirmer la commande » — Execute Query,
+   **Execute Once = ON**, Always Output Data = ON, branche a la suite de
+   « Ecrire le colis ». Requete :
+
+```sql
+-- CORRECTIF DU 05/10/2026 : la commande est confirmee des qu'UN de ses
+-- numeros est livre (le meilleur), quel que soit le statut Woo. Meme
+-- colonne qu'avant (livre_confirme_le, migration 011) : le CRM, la vue
+-- et la tache de livraison la lisent deja. Jamais reecrite.
+-- Ce noeud est en « Execute Once » : une seule requete par passage, elle
+-- balaie toutes les lignes livrees — y compris celles d'un passage
+-- precedent dont la confirmation aurait manque.
+UPDATE commandes cmd
+   SET livre_confirme_le   = c.livre_le,
+       livre_confirme_code = COALESCE(c.dernier_code, cmd.livre_confirme_code),
+       livre_confirme_verifie_le = now(),
+       maj_le = now()
+  FROM (
+      SELECT DISTINCT ON (commande_id) commande_id, livre_le, dernier_code
+        FROM colis
+       WHERE transporteur = 'colissimo' AND statut = 'livre' AND livre_le IS NOT NULL
+       ORDER BY commande_id, livre_le
+  ) c
+ WHERE cmd.id = c.commande_id
+   AND cmd.livre_confirme_le IS NULL
+RETURNING cmd.id, cmd.numero_affiche, cmd.livre_confirme_le;
+```
+
+**Verifier, dans cet ordre.** (a) Migration 029 appliquee
+(`db/etat-migrations.sql` : 029 appliquee = true). (b) Importer / modifier
+le workflow, lancer a la main : « Numeros Colissimo a connaitre » rend une
+ligne par numero nouveau (457890 : deux). (c) « Colis colissimo a
+verifier » rend les lignes en_cours des commandes completed de plus de
+2 jours — les 12 du 30/09 y sont, chacune avec ses numeros. (d) Apres
+« Ecrire le colis » : `SELECT numero_suivi, statut, dernier_code,
+expedie_le, livre_le FROM colis WHERE commande_id = '457890';` → une ligne
+livre, une ligne clos (105) ou en_cours. (e) « Confirmer la commande » :
+457890 a livre_confirme_le. (f) CRM : 457890 est Terminee, hors de
+Transporteur, le journal n'a rien a dire. (g) La tache d'appel de
+livraison part au passage suivant du workflow tache-livraison (vue_colis
+etat livre).
+
+**Cout.** Le nouveau noeud 2 est une requete locale. Le noeud 3 garde le
+plafond de 40 lignes par passage (80 appels Colissimo par jour au plus).
+En regime etabli, les lignes lpc_delivered se confirment au premier
+passage et sortent.

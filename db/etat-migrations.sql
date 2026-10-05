@@ -85,7 +85,10 @@ SELECT m.numero, m.objet,
                  WHERE table_schema = 'public' AND table_name = 'notes_commande' AND column_name = 'genre')),
     ('028', 'renvois.uuid / lignes, retours.lignes / recu_le, mouvements_sav.renvoi_id / retour_id', '028-renvois-retours-stock.sql',
         EXISTS (SELECT 1 FROM information_schema.columns
-                 WHERE table_schema = 'public' AND table_name = 'mouvements_sav' AND column_name = 'renvoi_id'))
+                 WHERE table_schema = 'public' AND table_name = 'mouvements_sav' AND column_name = 'renvoi_id')),
+    ('029', 'colis : transporteur colissimo, expedie_le ; vue_colis (completed avec tracking)', '029-colis-colissimo.sql',
+        EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'colis' AND column_name = 'expedie_le'))
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 
