@@ -73,12 +73,12 @@ verifier('note : ajout seul',
 verifier('note : retrait seul',
     redigerNoteModification([retrait]) === 'Retirer 20 g AMNESIA HAZE.');
 verifier('note : echantillon avec quantite',
-    redigerNoteModification([echantillon]) === 'Échantillon 2 × 1 g GORILLA GLUE.');
+    redigerNoteModification([echantillon]) === 'Échantillon 2 g GORILLA GLUE.');
 verifier('note : echange',
     redigerNoteModification([echange]) === 'Échange 4 g LIFTER USA.');
 verifier('note : les retraits passent apres les ajouts, quel que soit l ordre saisi',
     redigerNoteModification([retrait, ajout, echantillon])
-    === 'Ajouter 10 g WHITE WIDOW V3 ; échantillon 2 × 1 g GORILLA GLUE ; retirer 20 g AMNESIA HAZE.',
+    === 'Ajouter 10 g WHITE WIDOW V3 ; échantillon 2 g GORILLA GLUE ; retirer 20 g AMNESIA HAZE.',
     redigerNoteModification([retrait, ajout, echantillon]));
 verifier('note : un produit sans poids se retire sans grammage',
     redigerNoteModification([grinder]) === 'Retirer Grinder.');
@@ -94,21 +94,35 @@ verifier('note : des espaces seuls valent rien', redigerNoteModification([], '  
 verifier('note : un motif inconnu tombe sur « ajouter », jamais sur un vide',
     redigerNoteModification([{ ...ajout, motif: 'autre' }]) === 'Ajouter 10 g WHITE WIDOW V3.');
 
-// --- 2 bis. LE CONTRAT DU FORMAT (Saad, 30/09/2026) ------------------
+// --- 2 bis. LE CONTRAT DU FORMAT (Saad, 30/09/2026 ; total en grammes
+// confirme par Karol le 07/10/2026) ------------------------------------
 // Exactement : verbe (Ajouter | échantillon | échange | retirer, premiere
-// lettre en capitale sur le premier segment seulement), « 2 × » seulement
-// si quantite > 1, « N g », le nom, « ; » entre les segments. Un poids
-// libre (3 g) passe ; jamais de decimale : redigerNoteModification ne
-// recoit que des entiers (les routes refusent 2,5 avant).
+// lettre en capitale sur le premier segment seulement), « N g » = LE
+// TOTAL en grammes entiers (jamais « 2 × 4 g » : « 8 g »), le nom en
+// majuscules, « ; » entre les segments, « — » avant le commentaire, point
+// final. Un poids libre (3 g) passe ; jamais de decimale :
+// redigerNoteModification ne recoit que des entiers (les routes refusent
+// 2,5 avant).
 verifier('contrat : poids libre « Ajouter 3 g GELATO. »',
     redigerNoteModification([{ ...ajout, variete: 'GELATO', grammage: 3 }]) === 'Ajouter 3 g GELATO.');
-verifier('contrat : pas de « 1 × » pour une quantite de 1',
-    !/×/.test(redigerNoteModification([ajout])));
-verifier('contrat : « 2 × » avec la croix de multiplication et des espaces',
-    redigerNoteModification([{ ...ajout, quantite: 2 }]) === 'Ajouter 2 × 10 g WHITE WIDOW V3.');
+verifier('contrat : jamais de « × » avec un poids',
+    !/×/.test(redigerNoteModification([ajout, { ...ajout, quantite: 2 }, { ...retrait, quantite: 3 }])));
+verifier('contrat : quantite 2 sur 10 g -> le total, « Ajouter 20 g WHITE WIDOW V3. »',
+    redigerNoteModification([{ ...ajout, quantite: 2 }]) === 'Ajouter 20 g WHITE WIDOW V3.');
+verifier('contrat : retirer 3 × 20 g -> « Retirer 60 g AMNESIA HAZE. »',
+    redigerNoteModification([{ ...retrait, quantite: 3 }]) === 'Retirer 60 g AMNESIA HAZE.');
+verifier('contrat : un produit sans poids garde sa quantite (« Retirer 2 × Grinder. »)',
+    redigerNoteModification([{ ...retrait, variete: 'Grinder', grammage: null, quantite: 2 }]) === 'Retirer 2 × Grinder.');
 verifier('contrat : les verbes gardent leur casse (échantillon, échange, retirer en minuscules apres le premier)',
     redigerNoteModification([echantillon, echange, retrait])
-    === 'Échantillon 2 × 1 g GORILLA GLUE ; échange 4 g LIFTER USA ; retirer 20 g AMNESIA HAZE.');
+    === 'Échantillon 2 g GORILLA GLUE ; échange 4 g LIFTER USA ; retirer 20 g AMNESIA HAZE.');
+// Les deux notes reelles du 07/10, telles que le CRM doit les ecrire.
+verifier('reel 458360 : « Ajouter 2 g WHITE WIDOW V3. »',
+    redigerNoteModification([{ ...ajout, grammage: 1, quantite: 2 }]) === 'Ajouter 2 g WHITE WIDOW V3.');
+verifier('reel 458387 : « Échange 8 g LE ROYAL ; retirer 10 g GORILLA GLUE — Remplacement de cadeau. »',
+    redigerNoteModification([{ ...echange, variete: 'LE ROYAL', grammage: 4, quantite: 2 },
+                             { ...retrait, variete: 'GORILLA GLUE', grammage: 10 }], 'Remplacement de cadeau')
+    === 'Échange 8 g LE ROYAL ; retirer 10 g GORILLA GLUE — Remplacement de cadeau.');
 verifier('contrat : un grammage decimal ne fait jamais « 2.5 g » (il est ignore, la route l a refuse avant)',
     !/2\.5|2,5/.test(redigerNoteModification([{ ...ajout, grammage: 2.5 }])));
 // GRAMMES LIBRES (07/10/2026) : le panneau Modifier envoie les grammes
@@ -135,8 +149,15 @@ const refus = (t, motif) => { const r = norm(t); return !r.ok && r.erreurs.some(
 
 verifier('crayon : « ajouter 3g gelato » -> « Ajouter 3 g GELATO. »',
     memeTexte('ajouter 3g gelato', 'Ajouter 3 g GELATO.'), JSON.stringify(norm('ajouter 3g gelato')));
-verifier('crayon : « Ajouter 2x4 g Gorilla Glue » -> « Ajouter 2 × 4 g GORILLA GLUE. »',
-    memeTexte('Ajouter 2x4 g Gorilla Glue', 'Ajouter 2 × 4 g GORILLA GLUE.'));
+verifier('crayon : « Ajouter 2x4 g Gorilla Glue » -> « Ajouter 8 g GORILLA GLUE. » (le total, plus de « × »)',
+    memeTexte('Ajouter 2x4 g Gorilla Glue', 'Ajouter 8 g GORILLA GLUE.'));
+verifier('crayon : une ancienne note « 2 × 1 g » ressort au total (« Ajouter 2 g WHITE WIDOW V3. »)',
+    memeTexte('Ajouter 2 × 1 g WHITE WIDOW V3.', 'Ajouter 2 g WHITE WIDOW V3.'));
+verifier('crayon : 458387 ressort « Échange 8 g LE ROYAL ; retirer 10 g GORILLA GLUE — Remplacement de cadeau. »',
+    memeTexte('Échange 2 × 4 g LE ROYAL ; retirer 10 g GORILLA GLUE — Remplacement de cadeau.',
+        'Échange 8 g LE ROYAL ; retirer 10 g GORILLA GLUE — Remplacement de cadeau.'));
+verifier('crayon : une note manuelle hors format (« Ajouter KDO1: 4g Seed weed; ») est REFUSEE (comportement actuel : elle commence par un verbe, pas de poids lisible)',
+    !norm('Ajouter KDO1: 4g Seed weed;').ok);
 verifier('crayon : verbe sans accent ni casse (« ECHANTILLON 1 gramme white widow v3 »)',
     memeTexte('ECHANTILLON 1 gramme white widow v3', 'Échantillon 1 g WHITE WIDOW V3.'));
 verifier('crayon : plusieurs segments et un commentaire, les retraits en dernier',
@@ -147,7 +168,7 @@ verifier('crayon : un produit hors catalogue garde le nom tape',
 verifier('crayon : « retirer Grinder » passe sans poids',
     memeTexte('retirer Grinder', 'Retirer Grinder.'));
 verifier('crayon : une ligne deja au format ressort identique',
-    memeTexte('Ajouter 3 g GELATO ; échantillon 2 × 1 g GORILLA GLUE.', 'Ajouter 3 g GELATO ; échantillon 2 × 1 g GORILLA GLUE.'));
+    memeTexte('Ajouter 3 g GELATO ; échantillon 2 g GORILLA GLUE.', 'Ajouter 3 g GELATO ; échantillon 2 g GORILLA GLUE.'));
 verifier('crayon : les lignes libres restent telles quelles, seule la ligne produit bouge',
     memeTexte('Sonner deux fois.\nCode porte 1234\najouter 3 g gelato',
         'Sonner deux fois.\nCode porte 1234\nAjouter 3 g GELATO.'));

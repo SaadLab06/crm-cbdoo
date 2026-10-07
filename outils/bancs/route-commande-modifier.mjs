@@ -292,7 +292,7 @@ dit('AUCUNE ligne vers WooCommerce : ni retirer, ni ajouter, ni line_items',
     woo.corps && woo.corps.retirer === undefined && woo.corps.ajouter === undefined
     && woo.corps.line_items === undefined);
 dit('la note : ajouts puis retraits, quantite, commentaire',
-    woo.corps?.note === 'Ajouter 10 g WHITE WIDOW V3 ; échantillon 2 × 10 g LA CRÈME ; retirer 100 g AK-47 CBD ; retirer BOX SIGNATURE — pour l anniversaire.',
+    woo.corps?.note === 'Ajouter 10 g WHITE WIDOW V3 ; échantillon 20 g LA CRÈME ; retirer 100 g AK-47 CBD ; retirer BOX SIGNATURE — pour l anniversaire.',
     woo.corps?.note);
 
 const ecritures = sql.map((x) => x.texte);
@@ -486,7 +486,7 @@ const remplFormat = await appeler('/api/commandes/457118/note-client',
     { texte: 'Sonner deux fois.\najouter 3g white widow v3 ; echantillon 2x1g la crème' }, 'PUT');
 dit('crayon : lignes produit remises au format, nom du catalogue, ligne libre intacte',
     remplFormat.statut === 200
-    && envoisWoo[0]?.corps?.note === 'Sonner deux fois.\nAjouter 3 g WHITE WIDOW V3 ; échantillon 2 × 1 g LA CRÈME.',
+    && envoisWoo[0]?.corps?.note === 'Sonner deux fois.\nAjouter 3 g WHITE WIDOW V3 ; échantillon 2 g LA CRÈME.',
     envoisWoo[0]?.corps?.note);
 const remplFautif = await appeler('/api/commandes/457118/note-client', { texte: 'ajouter gelato\nSonner.' }, 'PUT');
 dit('crayon : ligne fautive -> 400 « Ligne 1 : poids manquant », rien vers Woo, rien de trace',

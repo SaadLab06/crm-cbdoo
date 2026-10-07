@@ -54,9 +54,13 @@ export function nommerProduit(variete, grammes) {
  *   « Ajouter 10 g WHITE WIDOW V3 ; échantillon 1 g AMNESIA ;
  *     échange 4 g LIFTER ; retirer 4 g GORILLA GLUE — pour l'anniversaire. »
  *
- * Une quantite de plus d'un se lit « 2 × 10 g ». Les ajouts d'abord,
- * dans l'ordre saisi, les retraits ensuite. Rend null s'il n'y a ni
- * ligne ni commentaire : rien a ecrire.
+ * TOUJOURS LE TOTAL EN GRAMMES (regle confirmee par Karol le 07/10/2026
+ * sur les notes reelles) : jamais plusieurs sachets, jamais « N × ». Une
+ * quantite de 2 sur 4 g s'ecrit « 8 g », pour tous les verbes (ajouter,
+ * échantillon, échange, retirer). Seul un produit SANS poids (grinder)
+ * garde « 2 × », il n'a rien d'autre a dire. Les ajouts d'abord, dans
+ * l'ordre saisi, les retraits ensuite. Rend null s'il n'y a ni ligne ni
+ * commentaire : rien a ecrire.
  */
 export const VERBES_NOTE = {
     cadeau_ajout: 'ajouter',
@@ -71,8 +75,11 @@ export function redigerNoteModification(lignes, commentaire = '') {
     for (const l of [...(lignes ?? [])].sort((a, b) => ordre(a) - ordre(b))) {
         const verbe = l.action === 'enlever' ? VERBES_NOTE.annulation_export
             : (VERBES_NOTE[l.motif] ?? 'ajouter');
-        const q = Number(l.quantite) > 1 ? `${l.quantite} × ` : '';
-        const poids = Number.isInteger(l.grammage) && l.grammage > 0 ? `${l.grammage} g ` : '';
+        const quantite = Number.isInteger(Number(l.quantite)) && Number(l.quantite) > 1 ? Number(l.quantite) : 1;
+        const avecPoids = Number.isInteger(l.grammage) && l.grammage > 0;
+        // Le total en grammes ; « N × » seulement sans poids.
+        const poids = avecPoids ? `${l.grammage * quantite} g ` : '';
+        const q = !avecPoids && quantite > 1 ? `${quantite} × ` : '';
         bouts.push(`${verbe} ${q}${poids}${String(l.variete ?? '').trim()}`.replace(/\s+/g, ' ').trim());
     }
     const libre = String(commentaire ?? '').trim();
@@ -92,11 +99,12 @@ export function redigerNoteModification(lignes, commentaire = '') {
 // (ajouter, échantillon, échange, retirer — sans egard a la casse ni aux
 // accents). Elle peut porter plusieurs segments separes par « ; », et un
 // commentaire apres « — ». Chaque segment : verbe, quantite facultative
-// (« 2 × », « 2x », « 2 * »), poids en GRAMMES ENTIERS (« 3 g », « 3g »,
-// « 3 grammes ») — facultatif seulement pour « retirer » (un grinder n'a
-// pas de poids) —, puis le nom du produit, remis tel qu'au catalogue s'il
-// y est reconnu. Les autres lignes (livraison, code porte...) restent
-// telles quelles.
+// (« 2 × », « 2x », « 2 * » — elle est MULTIPLIEE dans le poids a la
+// sortie : « 2 × 4 g » ressort « 8 g », 07/10/2026), poids en GRAMMES
+// ENTIERS (« 3 g », « 3g », « 3 grammes ») — facultatif seulement pour
+// « retirer » (un grinder n'a pas de poids) —, puis le nom du produit,
+// remis tel qu'au catalogue s'il y est reconnu. Les autres lignes
+// (livraison, code porte...) restent telles quelles.
 //
 // LA SORTIE PASSE PAR redigerNoteModification : c'est LA garantie que le
 // format est le meme que celui du panneau Modifier, aujourd'hui et le
