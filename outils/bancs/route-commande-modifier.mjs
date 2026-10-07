@@ -426,6 +426,35 @@ const libreInconnue = await appeler('/api/commandes/457118/modifier', {
 });
 dit('poids libre sur une variete inconnue : refuse', libreInconnue.statut === 400, libreInconnue.corps);
 
+// --- 5 a bis. Les grammes libres du panneau Modifier (07/10/2026) --------
+// Jay tape un nombre de grammes, quantite 1. Un palier du site part avec sa
+// variation (libre: false) ; un autre nombre part en poids libre. La note
+// dit « N g NOM » dans les deux cas, jamais « 15 × 1 g ».
+mouvementsBase.clear(); notesBase.length = 0; envoisStock.length = 0; envoisWoo.length = 0;
+const vingt = await appeler('/api/commandes/457118/modifier', {
+    uuid: '77777777-2222-4333-8444-555555555560',
+    lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'WHITE WIDOW V3', grammage: 20, quantite: 1, libre: false }],
+});
+const ligneVingt = [...mouvementsBase.values()][0];
+dit('grammes libres, 20 g = un palier : note « Ajouter 20 g WHITE WIDOW V3. », variation 45384',
+    vingt.statut === 200 && envoisWoo[0]?.corps?.note === 'Ajouter 20 g WHITE WIDOW V3.'
+    && ligneVingt?.variation_id === 45384 && ligneVingt?.grammes === 20, envoisWoo[0]?.corps?.note ?? vingt.corps);
+mouvementsBase.clear(); notesBase.length = 0; envoisStock.length = 0; envoisWoo.length = 0;
+const quinze = await appeler('/api/commandes/457118/modifier', {
+    uuid: '77777777-2222-4333-8444-555555555561',
+    lignes: [{ action: 'ajouter', motif: 'echantillon', variete: 'WHITE WIDOW V3', grammage: 15, quantite: 1, libre: true }],
+});
+const ligneQuinze = [...mouvementsBase.values()][0];
+dit('grammes libres, 15 g : note « Échantillon 15 g WHITE WIDOW V3. », jamais « 15 × 1 g », grammes 15',
+    quinze.statut === 200 && envoisWoo[0]?.corps?.note === 'Échantillon 15 g WHITE WIDOW V3.'
+    && !/×/.test(envoisWoo[0]?.corps?.note ?? '×') && ligneQuinze?.grammes === 15 && ligneQuinze?.variation_id === null,
+    envoisWoo[0]?.corps?.note ?? quinze.corps);
+const zero = await appeler('/api/commandes/457118/modifier', {
+    uuid: '77777777-2222-4333-8444-555555555562',
+    lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'WHITE WIDOW V3', grammage: 0, quantite: 1, libre: true }],
+});
+dit('grammes libres, 0 g : refuse, rien d ecrit', zero.statut === 400 && mouvementsBase.size === 1, zero.corps);
+
 // --- 5 b. Le crayon « Note client » (partie 1.2) -----------------------
 notesBase.length = 0; envoisWoo.length = 0; journalBase.length = 0; modeWoo = 'ok';
 const envoisStockAvantCrayon = envoisStock.length;

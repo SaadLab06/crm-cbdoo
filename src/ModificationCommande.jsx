@@ -58,7 +58,8 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
     const produits = noteSeule ? [] : produitsDeLaCommande(commande.lignes);
     // { [cle]: quantite a enlever } — absent = pas enleve.
     const [retraits, setRetraits] = useState({});
-    // Les ajouts : { id, variete, grammage, quantite, motif, recherche }.
+    // Les ajouts : { id, variete, grammage, quantite (toujours 1 ici),
+    // motif, recherche, libre } — voir ChoixProduits, grammesLibres.
     const [ajouts, setAjouts] = useState([]);
     const [commentaire, setCommentaire] = useState('');
     const [uuid, setUuid] = useState(nouvelUuid);
@@ -153,10 +154,12 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
             })}
 
             {/* Les ajouts, depuis le catalogue (ChoixProduits : le meme
-                composant que Renvoi et Retour). */}
+                composant que Renvoi et Retour), en GRAMMES LIBRES
+                (07/10/2026) : un produit, un nombre de grammes, un motif.
+                « Ajouter 20 g SNOW WHITE », jamais « 15 × 1 g ». */}
             {!noteSeule && (
                 <ChoixProduits catalogue={catalogue} lignes={ajouts} surChanger={setAjouts}
-                    motifs={MOTIFS_AJOUT} motifDefaut="cadeau_ajout" desactive={enCours} />
+                    motifs={MOTIFS_AJOUT} motifDefaut="cadeau_ajout" desactive={enCours} grammesLibres />
             )}
 
             <textarea value={commentaire} rows={1} maxLength={1000} disabled={enCours}

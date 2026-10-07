@@ -111,6 +111,17 @@ verifier('contrat : les verbes gardent leur casse (échantillon, échange, retir
     === 'Échantillon 2 × 1 g GORILLA GLUE ; échange 4 g LIFTER USA ; retirer 20 g AMNESIA HAZE.');
 verifier('contrat : un grammage decimal ne fait jamais « 2.5 g » (il est ignore, la route l a refuse avant)',
     !/2\.5|2,5/.test(redigerNoteModification([{ ...ajout, grammage: 2.5 }])));
+// GRAMMES LIBRES (07/10/2026) : le panneau Modifier envoie les grammes
+// tapes par Jay, quantite 1, palier ou pas. La note dit « N g NOM »,
+// jamais le decoupage en variantes (« 15 × 1 g »).
+verifier('grammes libres : 20 g (un palier) -> « Ajouter 20 g SNOW WHITE. »',
+    redigerNoteModification([{ ...ajout, variete: 'SNOW WHITE', grammage: 20 }]) === 'Ajouter 20 g SNOW WHITE.');
+verifier('grammes libres : 15 g (pas un palier) -> « Ajouter 15 g SNOW WHITE. », jamais « 15 × 1 g »',
+    redigerNoteModification([{ ...ajout, variete: 'SNOW WHITE', grammage: 15 }]) === 'Ajouter 15 g SNOW WHITE.');
+verifier('grammes libres : le verbe suit le motif (« Échantillon 3 g SNOW WHITE. »)',
+    redigerNoteModification([{ ...ajout, motif: 'echantillon', variete: 'SNOW WHITE', grammage: 3 }]) === 'Échantillon 3 g SNOW WHITE.');
+verifier('grammes libres : 0 g ne fait pas « 0 g » (la route le refuse avant)',
+    !/0 g/.test(redigerNoteModification([{ ...ajout, grammage: 0 }])));
 
 // --- 2 ter. LE CRAYON « NOTE CLIENT » : normalisation des lignes produit --
 // normaliserNoteClient remet chaque ligne qui commence par un verbe au

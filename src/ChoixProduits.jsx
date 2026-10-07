@@ -1,8 +1,21 @@
 // Le choix de produits AU CATALOGUE — le meme composant pour le panneau
 // Modifier, le formulaire Renvoi et le formulaire Retour (29/09/2026,
-// parties 1, 3 et 4). Une ligne = une variete (recherche libre), un poids
-// (un palier du site, ou « libre » : les grammes tapes a la main), une
-// quantite, et — si `motifs` est fourni — un motif en pastilles.
+// parties 1, 3 et 4). Une ligne = une variete (recherche libre), un poids,
+// et — si `motifs` est fourni — un motif en pastilles.
+//
+// DEUX FACONS DE DIRE LE POIDS :
+//   - Renvoi, Retour (par defaut) : un palier du site dans une liste, ou
+//     « libre » (les grammes tapes a la main), et une quantite ;
+//   - Modifier (`grammesLibres`, 07/10/2026) : UN SEUL CHAMP, Jay tape un
+//     nombre de grammes. 20 -> « Ajouter 20 g SNOW WHITE », 15 -> « Ajouter
+//     15 g SNOW WHITE » ; jamais « 15 × 1 g », le decoupage en variantes
+//     ne regarde personne. Pas de quantite : le catalogue ne contient que
+//     des produits vendus au poids (catalogue-boutique.js), un grinder ne
+//     s'ajoute pas ici. Grammes entiers, > 0 ; 0, vide, decimale, lettres
+//     sont refuses, la raison s'ecrit a cote d'Enregistrer (blocageLignes).
+//     Si les grammes tapes sont un palier du site, la ligne part avec sa
+//     variation (libre: false) ; sinon en poids libre (libre: true) — la
+//     note est la meme, seul le mouvement de stock est plus precis.
 //
 // L'etat vit chez le parent : `lignes` est un tableau de
 //   { id, variete, recherche, grammage, quantite, motif?, libre }
@@ -43,7 +56,8 @@ export function blocageLignes(lignes) {
     for (const a of lignes) {
         if (!a.variete) return 'Choisissez un produit.';
         if (a.decimale) return `${a.variete} : grammes entiers`;
-        if (!a.grammage) return `${a.variete} : ${a.libre ? 'poids en g' : 'choisissez un poids'}.`;
+        if (a.zero) return `${a.variete} : au moins 1 g`;
+        if (!a.grammage) return `${a.variete} : ${a.libre ? 'combien de g ?' : 'choisissez un poids.'}`;
         if (a.libre && a.grammage > GRAMMES_LIBRES_MAX) return `${a.variete} : au plus ${GRAMMES_LIBRES_MAX} g`;
         if (!Number.isInteger(a.quantite) || a.quantite < 1 || a.quantite > QUANTITE_MAX) return `${a.variete} : 1 à ${QUANTITE_MAX}`;
     }
@@ -61,8 +75,26 @@ export function lignesPretes(lignes) {
 /** Le poids libre — dans la base Stock, une ligne se rattache a sa VARIETE,
  *  pas a une variation : « 3 g GELATO » s'additionne avec le reste du GELATO. */
 export default function ChoixProduits({ catalogue, lignes, surChanger, motifs = null, desactive = false,
-                                        boutonAjouter = '+ Ajouter', motifDefaut = null }) {
+                                        boutonAjouter = '+ Ajouter', motifDefaut = null, grammesLibres = false }) {
     const entreeDe = (nom) => (catalogue ?? []).find((p) => p.variete === nom) ?? null;
+    // Le champ des grammes (mode grammesLibres, et « libre » de la liste).
+    // GRAMMES ENTIERS : « 2,5 » n'est pas arrondi, il est refuse ; « 0 »
+    // aussi (blocageLignes le dit). Champ texte numerique plutot que
+    // type=number : l'ecran voit ce que Jay a tape.
+    const saisirGrammes = (a, brut) => {
+        const v = brut.trim();
+        const entier = /^\d+$/.test(v);
+        const n = entier ? parseInt(v, 10) : null;
+        const paliers = entreeDe(a.variete)?.poids ?? [];
+        maj(a.id, {
+            saisieGrammes: v,
+            grammage: n !== null && n > 0 ? n : null,
+            decimale: v.length > 0 && !entier,
+            zero: entier && n === 0,
+            // Un palier du site : la variation ; sinon poids libre.
+            ...(grammesLibres ? { libre: !(n !== null && paliers.includes(n)) } : {}),
+        });
+    };
     const resultats = (q) => {
         const t = q.trim().toUpperCase();
         if (t.length === 0) return [];
@@ -87,10 +119,11 @@ export default function ChoixProduits({ catalogue, lignes, surChanger, motifs = 
                                         ? <div style={styles.aucun}>—</div>
                                         : resultats(a.recherche).map((p) => (
                                             <button key={p.variete} type="button" style={styles.resultat}
-                                                onClick={() => maj(a.id, {
-                                                    variete: p.variete, recherche: p.variete,
-                                                    grammage: p.poids.length === 1 ? p.poids[0] : null,
-                                                })}>
+                                                onClick={() => maj(a.id, grammesLibres
+                                                    ? { variete: p.variete, recherche: p.variete, grammage: null,
+                                                        libre: true, quantite: 1, saisieGrammes: '', decimale: false, zero: false }
+                                                    : { variete: p.variete, recherche: p.variete,
+                                                        grammage: p.poids.length === 1 ? p.poids[0] : null })}>
                                                 {p.variete}
                                             </button>
                                         ))}
@@ -100,6 +133,15 @@ export default function ChoixProduits({ catalogue, lignes, surChanger, motifs = 
                     ) : (
                         <>
                             <span style={styles.produit}>{a.variete}</span>
+                            {grammesLibres ? (
+                                // Modifier : le nombre de grammes, et rien d'autre.
+                                <input type="text" inputMode="numeric" value={a.saisieGrammes ?? (a.grammage ?? '')}
+                                    disabled={desactive} autoFocus placeholder="g"
+                                    onChange={(e) => saisirGrammes(a, e.target.value)}
+                                    style={{ ...styles.nombre, ...(a.decimale || a.zero ? styles.nombreRefuse : null) }}
+                                    aria-label="Grammes" />
+                            ) : (
+                            <>
                             {/* Un palier du site, ou « libre » : les grammes
                                 tapes a la main (3 g de GELATO). */}
                             <select value={a.libre ? POIDS_LIBRE : (a.grammage ?? '')} disabled={desactive}
@@ -112,23 +154,18 @@ export default function ChoixProduits({ catalogue, lignes, surChanger, motifs = 
                                 <option value={POIDS_LIBRE}>libre</option>
                             </select>
                             {a.libre && (
-                                // GRAMMES ENTIERS : « 2,5 » n'est pas arrondi, il est
-                                // refuse (blocageLignes le dit). Champ texte numerique
-                                // plutot que type=number : l'ecran voit ce que Jay a tape.
                                 <input type="text" inputMode="numeric" value={a.saisieGrammes ?? (a.grammage ?? '')}
                                     disabled={desactive} autoFocus placeholder="g"
-                                    onChange={(e) => {
-                                        const v = e.target.value.trim();
-                                        const entier = /^\d+$/.test(v);
-                                        maj(a.id, { saisieGrammes: v, grammage: entier ? parseInt(v, 10) : null,
-                                                    decimale: v.length > 0 && !entier });
-                                    }}
-                                    style={{ ...styles.nombre, ...(a.decimale ? styles.nombreRefuse : null) }} aria-label="Grammes" />
+                                    onChange={(e) => saisirGrammes(a, e.target.value)}
+                                    style={{ ...styles.nombre, ...(a.decimale || a.zero ? styles.nombreRefuse : null) }}
+                                    aria-label="Grammes" />
                             )}
                             <input type="number" min="1" max={QUANTITE_MAX} step="1" value={a.quantite}
                                 disabled={desactive}
                                 onChange={(e) => maj(a.id, { quantite: parseInt(e.target.value, 10) })}
                                 style={styles.nombre} aria-label="Quantité" />
+                            </>
+                            )}
                             {motifs && (
                                 <span style={styles.motifs} role="radiogroup">
                                     {motifs.map((m) => (
