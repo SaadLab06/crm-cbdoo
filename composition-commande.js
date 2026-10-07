@@ -108,7 +108,8 @@ export function redigerNoteModification(lignes, commentaire = '') {
 //
 // LA SORTIE PASSE PAR redigerNoteModification : c'est LA garantie que le
 // format est le meme que celui du panneau Modifier, aujourd'hui et le
-// jour ou il changera.
+// jour ou il changera. Une ligne que le crayon ne sait pas lire passe
+// telle quelle (07/10/2026) : voir normaliserNoteClient.
 // =====================================================================
 
 /** Une cle de comparaison : minuscules, sans accents, espaces reduits. */
@@ -178,13 +179,20 @@ export function analyserSegment(segment, resoudreProduit = () => null) {
 }
 
 /**
- * Une note client entiere -> { ok: true, texte } (chaque ligne produit
- * remise au format) ou { ok: false, erreurs: ['Ligne 2 : poids manquant'] }.
+ * Une note client entiere -> { ok: true, texte, ignorees }. Chaque ligne
+ * produit RECONNUE (tous ses segments lus) est remise au format ; une
+ * ligne que le crayon ne sait pas lire (« Ajouter KDO1: 4g Seed weed; »,
+ * une note manuelle d'un autre style) PASSE TELLE QUELLE, sans bloquer la
+ * sauvegarde — decision de Karol du 07/10/2026 : le crayon ne normalise
+ * que ce qu'il reconnait, il n'arbitre pas le reste. `ignorees` liste ces
+ * lignes avec la raison (« Ligne 2 : poids manquant »), pour les controles
+ * et le journal ; l'ecran ne l'affiche pas. `ok` est toujours vrai : il
+ * reste pour les appelants qui le testent.
  * Les lignes qui ne commencent pas par un verbe ne sont pas touchees.
  */
 export function normaliserNoteClient(texte, resoudreProduit = () => null) {
     const lignes = String(texte ?? '').split(/\r?\n/);
-    const erreurs = [];
+    const ignorees = [];
     const sortie = lignes.map((ligne, i) => {
         if (!estLigneProduit(ligne)) return ligne;
         // Le commentaire, apres le premier « — » (ou « -- ») ; la fin de
@@ -197,13 +205,13 @@ export function normaliserNoteClient(texte, resoudreProduit = () => null) {
         for (let j = 0; j < segments.length; j += 1) {
             const r = analyserSegment(segments[j], resoudreProduit);
             if (!r.ok) {
-                erreurs.push(`Ligne ${i + 1}${segments.length > 1 ? `, produit ${j + 1}` : ''} : ${r.erreur}`);
-                continue;
+                // Un segment illisible : TOUTE la ligne reste comme tapee.
+                ignorees.push(`Ligne ${i + 1}${segments.length > 1 ? `, produit ${j + 1}` : ''} : ${r.erreur}`);
+                return ligne;
             }
             pretes.push(r.ligne);
         }
         return redigerNoteModification(pretes, commentaire) ?? ligne;
     });
-    if (erreurs.length > 0) return { ok: false, erreurs };
-    return { ok: true, texte: sortie.join('\n') };
+    return { ok: true, texte: sortie.join('\n'), ignorees };
 }

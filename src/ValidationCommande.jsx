@@ -99,7 +99,8 @@ export function NoteClient({ texte, commandeId, catalogue = null, surMiseAJour, 
     // L'APERCU (30/09/2026, Saad) : les lignes produit remises au format
     // exact — meme fonction que le serveur (composition-commande.js), nom
     // du catalogue si l'ecran l'a ; sinon le serveur le pose. Une ligne
-    // incomprehensible bloque Enregistrer et dit laquelle.
+    // que le crayon ne sait pas lire reste telle quelle (07/10/2026) :
+    // rien ne bloque, l'apercu ne la montre pas changee.
     const resoudre = (nom) => (catalogue ?? []).find((p) => cleNom(p.variete) === cleNom(nom))?.variete ?? null;
     const apercu = edition ? normaliserNoteClient(brouillon.trim(), resoudre) : null;
 
@@ -139,7 +140,6 @@ export function NoteClient({ texte, commandeId, catalogue = null, surMiseAJour, 
                     {apercu?.ok && apercu.texte !== brouillon.trim() && (
                         <div style={styles.noteApercu}>{apercu.texte}</div>
                     )}
-                    {apercu && !apercu.ok && apercu.erreurs.map((e, i) => <div key={i} style={styles.erreur}>{e}</div>)}
                     <div style={styles.noteActions}>
                         <button type="submit" disabled={enCours || !apercu?.ok}
                             style={{ ...styles.noteBouton, ...(!apercu?.ok ? styles.noteBoutonInactif : null) }}>

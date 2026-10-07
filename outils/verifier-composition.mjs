@@ -138,14 +138,17 @@ verifier('grammes libres : 0 g ne fait pas « 0 g » (la route le refuse avant)'
     !/0 g/.test(redigerNoteModification([{ ...ajout, grammage: 0 }])));
 
 // --- 2 ter. LE CRAYON « NOTE CLIENT » : normalisation des lignes produit --
-// normaliserNoteClient remet chaque ligne qui commence par un verbe au
-// format exact, via redigerNoteModification ; les autres lignes ne
-// bougent pas ; une ligne incomprehensible bloque, avec son numero.
+// normaliserNoteClient remet chaque ligne qui commence par un verbe ET
+// qu'il sait lire au format exact, via redigerNoteModification ; les
+// autres lignes ne bougent pas. Une ligne illisible PASSE TELLE QUELLE
+// (07/10/2026, Karol), listee dans `ignorees` avec son numero — rien ne
+// bloque la sauvegarde.
 const CATALOGUE_TEST = ['GELATO', 'GORILLA GLUE', 'WHITE WIDOW V3', 'AMNESIA HAZE'];
 const resoudre = (nom) => CATALOGUE_TEST.find((v) => cleNom(v) === cleNom(nom)) ?? null;
 const norm = (t) => normaliserNoteClient(t, resoudre);
 const memeTexte = (t, attendu) => { const r = norm(t); return r.ok && r.texte === attendu; };
-const refus = (t, motif) => { const r = norm(t); return !r.ok && r.erreurs.some((e) => e.includes(motif)); };
+// « Telle quelle » : la note ressort identique, la ligne est dans ignorees.
+const telleQuelle = (t, motif) => { const r = norm(t); return r.ok && r.texte === t && r.ignorees.some((e) => e.includes(motif)); };
 
 verifier('crayon : « ajouter 3g gelato » -> « Ajouter 3 g GELATO. »',
     memeTexte('ajouter 3g gelato', 'Ajouter 3 g GELATO.'), JSON.stringify(norm('ajouter 3g gelato')));
@@ -156,8 +159,8 @@ verifier('crayon : une ancienne note « 2 × 1 g » ressort au total (« Ajouter
 verifier('crayon : 458387 ressort « Échange 8 g LE ROYAL ; retirer 10 g GORILLA GLUE — Remplacement de cadeau. »',
     memeTexte('Échange 2 × 4 g LE ROYAL ; retirer 10 g GORILLA GLUE — Remplacement de cadeau.',
         'Échange 8 g LE ROYAL ; retirer 10 g GORILLA GLUE — Remplacement de cadeau.'));
-verifier('crayon : une note manuelle hors format (« Ajouter KDO1: 4g Seed weed; ») est REFUSEE (comportement actuel : elle commence par un verbe, pas de poids lisible)',
-    !norm('Ajouter KDO1: 4g Seed weed;').ok);
+verifier('crayon : la note manuelle « Ajouter KDO1: 4g Seed weed; » passe telle quelle, sans bloquer (decision du 07/10)',
+    telleQuelle('Ajouter KDO1: 4g Seed weed;', 'Ligne 1'));
 verifier('crayon : verbe sans accent ni casse (« ECHANTILLON 1 gramme white widow v3 »)',
     memeTexte('ECHANTILLON 1 gramme white widow v3', 'Échantillon 1 g WHITE WIDOW V3.'));
 verifier('crayon : plusieurs segments et un commentaire, les retraits en dernier',
@@ -172,18 +175,23 @@ verifier('crayon : une ligne deja au format ressort identique',
 verifier('crayon : les lignes libres restent telles quelles, seule la ligne produit bouge',
     memeTexte('Sonner deux fois.\nCode porte 1234\najouter 3 g gelato',
         'Sonner deux fois.\nCode porte 1234\nAjouter 3 g GELATO.'));
-verifier('crayon : une decimale est refusee (« 2,5 g »), pas arrondie',
-    refus('ajouter 2,5 g gelato', 'grammes entiers'));
+verifier('crayon : une decimale (« 2,5 g ») n est pas arrondie : la ligne passe telle quelle',
+    telleQuelle('ajouter 2,5 g gelato', 'grammes entiers'));
 verifier('crayon : une decimale a point aussi (« 2.5g »)',
-    refus('ajouter 2.5g gelato', 'grammes entiers'));
-verifier('crayon : poids manquant, avec le numero de ligne',
-    refus('Sonner deux fois.\najouter gelato', 'Ligne 2 : poids manquant'));
-verifier('crayon : un nombre sans unite est refuse (« ajouter 3 GELATO »)',
-    refus('ajouter 3 GELATO', 'poids'));
-verifier('crayon : produit manquant',
-    refus('ajouter 3 g', 'produit manquant'));
-verifier('crayon : un segment fautif est designe dans une ligne a plusieurs produits',
-    refus('ajouter 3 g gelato ; échange gorilla glue', 'Ligne 1, produit 2 : poids manquant'));
+    telleQuelle('ajouter 2.5g gelato', 'grammes entiers'));
+verifier('crayon : poids manquant, telle quelle, avec le numero de ligne',
+    telleQuelle('Sonner deux fois.\najouter gelato', 'Ligne 2 : poids manquant'));
+verifier('crayon : un nombre sans unite (« ajouter 3 GELATO ») passe tel quel',
+    telleQuelle('ajouter 3 GELATO', 'poids'));
+verifier('crayon : produit manquant, telle quelle',
+    telleQuelle('ajouter 3 g', 'produit manquant'));
+verifier('crayon : un segment illisible laisse TOUTE la ligne telle quelle (pas de ligne a moitie reecrite)',
+    telleQuelle('ajouter 3 g gelato ; échange gorilla glue', 'Ligne 1, produit 2 : poids manquant'));
+verifier('crayon : une ligne illisible au milieu, les autres lignes produit sont quand meme normalisees',
+    memeTexte('ajouter 3g gelato\nAjouter KDO1: 4g Seed weed;\nechantillon 2x1 g gorilla glue',
+        'Ajouter 3 g GELATO.\nAjouter KDO1: 4g Seed weed;\nÉchantillon 2 g GORILLA GLUE.'));
+verifier('crayon : une note entierement lisible n a rien dans ignorees',
+    norm('ajouter 3 g gelato').ignorees.length === 0);
 verifier('crayon : une note sans ligne produit ressort intacte',
     memeTexte('Livrer avant vendredi.', 'Livrer avant vendredi.'));
 verifier('crayon : un verbe au milieu d une phrase ne fait pas une ligne produit',

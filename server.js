@@ -5521,13 +5521,14 @@ app.put('/api/commandes/:id/note-client', exigerSession, express.json({ limit: '
         const cmd = await lireCommandeEnrichie(commandeId);
         if (!cmd) return res.status(404).json({ erreur: 'commande introuvable' });
         // LE FORMAT DES LIGNES PRODUIT (30/09/2026, Saad) : chaque ligne qui
-        // commence par un verbe est remise au format exact de
-        // redigerNoteModification, nom du catalogue s'il est reconnu ; une
-        // ligne incomprehensible bloque tout, rien ne part vers Woo. Le
-        // catalogue est un confort (le nom exact), pas une condition.
+        // commence par un verbe et que le crayon sait lire est remise au
+        // format exact de redigerNoteModification, nom du catalogue s'il est
+        // reconnu ; une ligne qu'il ne sait pas lire passe TELLE QUELLE
+        // (07/10/2026, Karol — plus de blocage). Le catalogue est un confort
+        // (le nom exact), pas une condition.
         const resoudre = await resolveurCatalogue();
         const norm = normaliserNoteClient(brut, resoudre);
-        if (!norm.ok) return res.status(400).json({ erreur: norm.erreurs.join(' · '), erreurs: norm.erreurs });
+        if (norm.ignorees?.length) console.log('[commandes] note client : lignes laissees telles quelles —', norm.ignorees.join(' · '));
         const texte = norm.texte;
         const avant = (await detailsLivraison([commandeId])).get(commandeId)?.note_client ?? '';
         if (texte === avant) return res.json({ ok: true, deja: true, note: null, commande: cmd });

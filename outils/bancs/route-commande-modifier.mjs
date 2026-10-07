@@ -480,7 +480,8 @@ modeWoo = 'ok';
 const remplMeme = await appeler('/api/commandes/457118/note-client', { texte: 'Sonner deux fois.' }, 'PUT');
 dit('meme texte : deja: true, rien ne part', remplMeme.corps?.deja === true && envoisWoo.length === 2);
 // Le format des lignes produit (Saad, 30/09) : normalise cote serveur,
-// nom du catalogue ; une ligne fautive bloque tout, rien vers Woo.
+// nom du catalogue. Une ligne que le crayon ne sait pas lire passe TELLE
+// QUELLE (07/10/2026, Karol) : plus de 400, la note part vers Woo.
 envoisWoo.length = 0; notesBase.length = 0; journalBase.length = 0;
 const remplFormat = await appeler('/api/commandes/457118/note-client',
     { texte: 'Sonner deux fois.\najouter 3g white widow v3 ; echantillon 2x1g la crème' }, 'PUT');
@@ -488,13 +489,14 @@ dit('crayon : lignes produit remises au format, nom du catalogue, ligne libre in
     remplFormat.statut === 200
     && envoisWoo[0]?.corps?.note === 'Sonner deux fois.\nAjouter 3 g WHITE WIDOW V3 ; échantillon 2 g LA CRÈME.',
     envoisWoo[0]?.corps?.note);
-const remplFautif = await appeler('/api/commandes/457118/note-client', { texte: 'ajouter gelato\nSonner.' }, 'PUT');
-dit('crayon : ligne fautive -> 400 « Ligne 1 : poids manquant », rien vers Woo, rien de trace',
-    remplFautif.statut === 400 && /Ligne 1 : poids manquant/.test(remplFautif.corps?.erreur ?? '')
-    && envoisWoo.length === 1 && notesBase.length === 1, remplFautif.corps);
+const remplManuel = await appeler('/api/commandes/457118/note-client',
+    { texte: 'Ajouter KDO1: 4g Seed weed;\nSonner.' }, 'PUT');
+dit('crayon : une note manuelle hors format (« Ajouter KDO1: 4g Seed weed; ») -> 200, texte identique vers Woo',
+    remplManuel.statut === 200 && envoisWoo[1]?.corps?.note === 'Ajouter KDO1: 4g Seed weed;\nSonner.'
+    && envoisWoo.length === 2 && notesBase.length === 2, remplManuel.corps?.erreur ?? envoisWoo[1]?.corps?.note);
 const remplDecimal = await appeler('/api/commandes/457118/note-client', { texte: 'Ajouter 2,5 g WHITE WIDOW V3' }, 'PUT');
-dit('crayon : decimale -> 400 « grammes entiers »',
-    remplDecimal.statut === 400 && /grammes entiers/.test(remplDecimal.corps?.erreur ?? ''), remplDecimal.corps);
+dit('crayon : une decimale n est pas arrondie, la ligne passe telle quelle (200)',
+    remplDecimal.statut === 200 && envoisWoo[2]?.corps?.note === 'Ajouter 2,5 g WHITE WIDOW V3', remplDecimal.corps?.erreur ?? envoisWoo[2]?.corps?.note);
 
 // --- 5 bis. La regle stock / statut (partie 0, 29/09/2026) ------------
 // Commande en attente (on-hold du jour) : une ligne de produit est
