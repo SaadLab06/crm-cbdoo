@@ -22,6 +22,12 @@ import { AdresseLivraison, NoteClient } from './ValidationCommande.jsx';
 import ModificationCommande from './ModificationCommande.jsx';
 import { libelleAction } from '../statut-commande.js';
 
+// Les photos du double controle (poste d'expedition), demande de Lukas le
+// 14/10/2026 : un sous-dossier Drive par jour, fichiers « <commande>_<bac>.jpg ».
+// La recherche Drive par numero les trouve sans connaitre le jour. Il faut un
+// compte Google qui a acces au dossier.
+const DOSSIER_PHOTOS = 'https://drive.google.com/drive/folders/1ZwHwdQ6TU_k8XQEoeKtIDn-x4Lp_jrcx';
+
 export default function PanneauCommande({ commande, catalogue, surMiseAJour, surFermer, surErreurDonnees }) {
     const [details, setDetails] = useState(null);
     const [echec, setEchec] = useState(false);
@@ -88,6 +94,12 @@ export default function PanneauCommande({ commande, catalogue, surMiseAJour, sur
                     {erreurAction && <span style={styles.erreur}>{erreurAction}</span>}
                 </div>
             )}
+
+            <div style={styles.photos}>
+                <a href={`https://drive.google.com/drive/search?q=${encodeURIComponent(commande.numero_affiche ?? commande.id)}`}
+                    target="_blank" rel="noreferrer" style={styles.lien}>Photos du colis (double contrôle)</a>
+                <a href={DOSSIER_PHOTOS} target="_blank" rel="noreferrer" style={styles.lien}>Toutes les photos</a>
+            </div>
 
             {echec && (
                 <Vide>Détails inaccessibles — réessayez.</Vide>
@@ -173,6 +185,8 @@ const styles = {
     etatTexte: { font: `13.5px ${font}`, color: C.soft },
     probleme: { font: `13.5px ${font}`, color: C.amber, display: 'inline-flex', gap: 6, alignItems: 'center' },
     erreur: { font: `13.5px ${font}`, color: C.red },
+    photos: { display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 12, font: `13.5px ${font}` },
+    lien: { color: C.forest, textUnderlineOffset: 3 },
     colonnes: { display: 'flex', gap: 24, flexWrap: 'wrap', marginBottom: 14 },
     sousTitre: {
         fontSize: 11.5, textTransform: 'uppercase', letterSpacing: '0.06em',
