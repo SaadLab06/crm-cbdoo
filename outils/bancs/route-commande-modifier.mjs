@@ -37,6 +37,7 @@ import pg from 'pg';
 import { hash } from '@node-rs/argon2';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 const PORT = 3987;
 const MOT_DE_PASSE = 'banc-essai-mot-de-passe';
@@ -71,6 +72,8 @@ const CATALOGUE = [
     produit(197722, 'LA CRÈME', [[10, 197726], [20, 197727]]),
     produit(60941, 'SMALL BUD OG', [[10, 60944], [20, 60945]]),
     produit(91992, 'AK-47 CBD', [[10, 91996], [100, 91998]]),
+    // Le produit de 459149 (15/10/2026), ajoute par erreur puis retire.
+    produit(77001, 'LIBANAIS ROUGE', [[2, 77002], [4, 77003]]),
     // Le piege : un cadeau, qui se decoupe parfaitement en « variete »
     // mais ne doit JAMAIS entrer au catalogue.
     produit(156101, '🎁 - GORILLA GLUE', [[10, 156104]]),
@@ -82,17 +85,39 @@ const mouvementsBase = new Map();    // uuid -> ligne mouvements_sav
 const notesBase = [];                // notes_commande
 const journalBase = [];              // journal_actions
 let noteClientWoo = 'Livrer avant vendredi.';   // customer_note du dernier webhook
+// L'heure de ce dernier webhook (null = une minute avant chaque lecture),
+// et l'absence de tout webhook (commande purgee) : pour « Retirer ».
+let webhookRecuLe = null;
+let sansWebhook = false;
 let prochainId = 100;
 
 // Le statut Woo de la commande du banc : processing (A valider), ou
 // on-hold pour la regle stock / statut (partie 0, 29/09/2026).
 let statutWoo = 'processing';
 
+// Ce qu'un ROLLBACK doit defaire (« Retirer » contre-passe AVANT l'appel
+// Woo : un refus de Woo efface la contre-passation). Seules les ecritures
+// de cette route s'y inscrivent.
+let aDefaire = [];
+
 function repondre(texte, params = []) {
     const t = texte.replace(/\s+/g, ' ').trim();
     sql.push({ texte: t.slice(0, 90), params });
+    if (t === 'BEGIN' || t === 'COMMIT') { aDefaire = []; return { rows: [] }; }
+    if (t === 'ROLLBACK') { for (const f of aDefaire.reverse()) f(); aDefaire = []; return { rows: [] }; }
     if (/FROM commandes WHERE id = \$1 FOR UPDATE/.test(t)) {
         return { rows: [{ id: '457118', numero_affiche: '457118', statut: statutWoo, date_commande: new Date() }] };
+    }
+    // La fraicheur de la note client (etatNoteClient, « Retirer »). AVANT
+    // les lectures de notes_commande : la requete en contient.
+    if (/AS webhook_le/.test(t)) {
+        const max = (l) => (l.length ? new Date(Math.max(...l.map((n) => n.cree_le.getTime()))) : null);
+        const deLaCommande = notesBase.filter((n) => n.commande_id === params[0]);
+        return { rows: [{
+            webhook_le: sansWebhook ? null : (webhookRecuLe ?? new Date(Date.now() - 60_000)),
+            remplacement_le: max(deLaCommande.filter((n) => n.genre === 'remplacement' && n.woo_ok === true)),
+            ajout_le: max(deLaCommande.filter((n) => n.genre === 'ajout' && n.woo_ok !== false)),
+        }] };
     }
     // La commande enrichie (lireCommandesEnrichies) : la lecture qui
     // donne le statut CRM avant d'ecrire, et la commande rendue apres.
@@ -103,7 +128,7 @@ function repondre(texte, params = []) {
                           validee_le: null, probleme_motif: null }] };
     }
     if (/FROM mouvements_sav m/.test(t) && /m\.uuid = ANY/.test(t)) {
-        return { rows: (params[0] ?? []).map((u) => mouvementsBase.get(u)).filter(Boolean) };
+        return { rows: (params[0] ?? []).map((u) => mouvementsBase.get(u)).filter(Boolean).map(jointures) };
     }
     if (/FROM notes_commande WHERE commande_id = \$1 AND texte = \$2/.test(t)) {
         return { rows: notesBase.filter((n) => n.commande_id === params[0] && n.texte === params[1]).slice(-1) };
@@ -114,6 +139,7 @@ function repondre(texte, params = []) {
                     auteur: params[3], mouvement: null, statut_crm: params[4], genre: 'remplacement',
                     avant: params[5], woo_ok: true, woo_erreur: null, cree_le: new Date() };
         notesBase.push(n);
+        aDefaire.push(() => notesBase.splice(notesBase.indexOf(n), 1));
         return { rows: [n] };
     }
     if (/INSERT INTO notes_commande/.test(t)) {
@@ -128,12 +154,15 @@ function repondre(texte, params = []) {
         return { rows: r.map((n) => ({ commande_id: n.commande_id, texte: n.texte, cree_le: n.cree_le })) };
     }
     if (/FROM evenements_woo e/.test(t) && /customer_note/.test(t)) {
-        return { rows: [{ commande_id: '457118', recu_le: new Date(Date.now() - 60_000),
+        if (sansWebhook) return { rows: [] };
+        return { rows: [{ commande_id: '457118', recu_le: webhookRecuLe ?? new Date(Date.now() - 60_000),
                           shipping: { address_1: '1 rue du Banc', city: 'Lille', postcode: '59000' },
                           billing: {}, note_client: noteClientWoo }] };
     }
     if (/INSERT INTO journal_actions/.test(t)) {
-        journalBase.push({ action: params[3], motif: params[4], detail: params[5] });
+        const j = { action: params[3], motif: params[4], detail: params[5] };
+        journalBase.push(j);
+        aDefaire.push(() => journalBase.splice(journalBase.indexOf(j), 1));
         return { rows: [] };
     }
     if (/UPDATE notes_commande SET woo_ok/.test(t)) {
@@ -142,6 +171,36 @@ function repondre(texte, params = []) {
         return { rows: [] };
     }
     if (/nextval\('mouvements_sav_id_seq'\)/.test(t)) return { rows: [{ nextval: String(prochainId++) }] };
+    // --- Retirer un ajout (15/10/2026) : la lecture d'un mouvement par id,
+    // les ajouts vivants d'une commande, et la contre-passation.
+    if (/FROM mouvements_sav m/.test(t) && /WHERE m\.id = \$1/.test(t)) {
+        const l = [...mouvementsBase.values()].find((x) => x.id === params[0]);
+        return { rows: l ? [jointures(l)] : [] };
+    }
+    if (/FROM mouvements_sav m/.test(t) && /m\.commande_id = \$1 AND m\.type = ANY/.test(t)) {
+        return { rows: [...mouvementsBase.values()]
+            .filter((l) => l.commande_id === params[0] && params[1].includes(l.type) && !contrePasseur(l))
+            .map(jointures) };
+    }
+    if (/SELECT m\.\* FROM mouvements_sav m/.test(t)) {          // contrePasserSaisie
+        const [renvoiId, retourId, typeCp, mouvementId] = params;
+        return { rows: [...mouvementsBase.values()].filter((l) => l.type !== typeCp && !contrePasseur(l)
+            && ((renvoiId !== null && l.renvoi_id === renvoiId) || (retourId !== null && l.retour_id === retourId)
+                || (mouvementId !== null && l.id === mouvementId))) };
+    }
+    if (/INSERT INTO mouvements_sav/.test(t) && /annule_uuid/.test(t)) {
+        const [type, variete, produit, product_id, variation_id, grammage, quantite, grammes,
+               reference, commande_id, saisi_par, annule_uuid, commentaire] = params;
+        // L'index unique partiel sur annule_uuid + ON CONFLICT DO NOTHING.
+        if ([...mouvementsBase.values()].some((x) => x.annule_uuid === annule_uuid)) return { rows: [] };
+        const l = { id: prochainId++, uuid: randomUUID(), type, variete, produit, product_id, variation_id,
+                    grammage, quantite, grammes, reference, commande_id, saisi_par, commentaire,
+                    cree_le: new Date(), annule_uuid, envoi_statut: 'en_attente', envoi_tentatives: 0,
+                    envoye_le: null, envoi_erreur: null };
+        mouvementsBase.set(l.uuid, l);
+        aDefaire.push(() => mouvementsBase.delete(l.uuid));
+        return { rows: [l] };
+    }
     if (/INSERT INTO mouvements_sav/.test(t)) {
         const [id, uuid, type, variete, produit, product_id, variation_id, grammage, quantite, grammes,
                reference, commande_id, saisi_par, commentaire] = params;
@@ -161,6 +220,15 @@ function repondre(texte, params = []) {
     }
     return { rows: [] };
 }
+
+// La contre-passation qui annule `l`, s'il y en a une ; et la ligne telle
+// que SQL_MOUVEMENTS_SAV la rend (type_annule, annule_par_uuid).
+const contrePasseur = (l) => [...mouvementsBase.values()].find((x) => x.annule_uuid === l.uuid) ?? null;
+const jointures = (l) => ({
+    ...l,
+    type_annule: l.annule_uuid ? (mouvementsBase.get(l.annule_uuid)?.type ?? null) : null,
+    annule_par_uuid: contrePasseur(l)?.uuid ?? null,
+});
 
 pg.Pool.prototype.query = async function (texte, params) { return repondre(texte, params); };
 pg.Pool.prototype.connect = async function () {
@@ -185,6 +253,7 @@ globalThis.fetch = async (url, options = {}) => {
         return { ok: true, status: 200, json: async () => (page === 1 ? CATALOGUE : []) };
     }
     if (u === URL_WEBHOOK) {
+        sql.push({ texte: 'WEBHOOK commande-modifier', params: [] });   // l'ordre Woo / base, pour les controles
         envoisWoo.push({ secret: options.headers?.['x-crm-secret'], corps: JSON.parse(options.body) });
         if (modeWoo === 'panne') throw new Error('injoignable (simule)');
         if (modeWoo === 'refus') return { ok: false, status: 500, json: async () => ({ ok: false, erreur: 'panne cm' }) };
@@ -527,6 +596,222 @@ dit('annulee + retrait : 409 « non validée », aucun mouvement',
     morteLignes.statut === 409 && morteLignes.corps?.erreur === 'Commande non validée : note seule, stock inchangé'
     && mouvementsBase.size === 0, morteLignes.corps);
 statutWoo = 'processing';
+
+// --- 7. Retirer un ajout (15/10/2026, Jay sur 459149) -----------------
+// « 2 g LIBANAIS ROUGE » ajoute par erreur doit partir : son segment sort
+// de customer_note (et lui seul), son mouvement est contre-passe. Jamais
+// de « retirer » ecrit, jamais de ligne ni de total Woo.
+const ajouterLibanais = async (uuid, lignesEnPlus = []) => {
+    const r = await appeler('/api/commandes/457118/modifier', {
+        uuid,
+        lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'LIBANAIS ROUGE', grammage: 2, quantite: 1 },
+                 ...lignesEnPlus],
+    });
+    return { r, mv: [...mouvementsBase.values()].find((l) => l.type === 'cadeau_ajout' && l.variete === 'LIBANAIS ROUGE') };
+};
+const remettreAZero = () => {
+    mouvementsBase.clear(); notesBase.length = 0; journalBase.length = 0;
+    envoisWoo.length = 0; envoisStock.length = 0; sql.length = 0;
+    webhookRecuLe = null; sansWebhook = false;
+};
+// Le webhook WooCommerce revient avec `note` : il est plus recent que les
+// notes deja ecrites (la copie du CRM est a jour).
+const webhookArrive = (note) => {
+    for (const n of notesBase) n.cree_le = new Date(Date.now() - 2_000);
+    webhookRecuLe = new Date(Date.now() - 1_000);
+    noteClientWoo = note;
+};
+const retirerAjout = (mouvement_id, commande = '457118') =>
+    appeler(`/api/commandes/${commande}/retirer-ajout`, { mouvement_id });
+
+// 7 a. Le cas nominal : la ligne du CRM porte l'ajout et un retrait.
+remettreAZero(); modeWoo = 'ok'; modeStock = 'ok';
+const a1 = await ajouterLibanais('88888888-2222-4333-8444-555555555551',
+    [{ action: 'enlever', variete: 'AK-47 CBD', grammage: 100, quantite: 1 }]);
+dit('7 a : l ajout est enregistre, note « Ajouter 2 g LIBANAIS ROUGE ; retirer 100 g AK-47 CBD. »',
+    a1.r.statut === 200 && envoisWoo[0]?.corps?.note === 'Ajouter 2 g LIBANAIS ROUGE ; retirer 100 g AK-47 CBD.'
+    && a1.mv?.grammes === 2, envoisWoo[0]?.corps?.note ?? a1.r.corps);
+// Le webhook WooCommerce qui suit : la ligne du CRM sous celle du client.
+const noteAvecAjout = 'Livrer avant vendredi.\nAjouter 2 g LIBANAIS ROUGE ; retirer 100 g AK-47 CBD.';
+webhookArrive(noteAvecAjout);
+const mvAk = [...mouvementsBase.values()].find((l) => l.type === 'annulation_export');
+const det1 = await appeler('/api/commandes/457118/details', {}, 'GET');
+dit('details : ajouts = l ajout vivant seul (pas le retrait)',
+    det1.statut === 200 && det1.corps?.ajouts?.length === 1 && det1.corps.ajouts[0].id === a1.mv.id
+    && det1.corps.ajouts[0].type_libelle === 'Ajout' && det1.corps.ajouts[0].grammes === 2, det1.corps?.ajouts);
+
+envoisWoo.length = 0; envoisStock.length = 0; journalBase.length = 0; sql.length = 0;
+const r1 = await retirerAjout(a1.mv.id);
+dit('retirer : 200', r1.statut === 200, r1.corps);
+dit('retirer : Woo en mode remplacer, la note perd le segment de l ajout et RIEN d autre',
+    envoisWoo.length === 1 && envoisWoo[0].corps.mode === 'remplacer'
+    && envoisWoo[0].corps.note === 'Livrer avant vendredi.\nRetirer 100 g AK-47 CBD.', envoisWoo[0]?.corps);
+dit('retirer : aucun « retirer ... LIBANAIS ROUGE » n est ecrit', !/libanais/i.test(envoisWoo[0]?.corps?.note ?? 'libanais'));
+dit('retirer : AUCUNE ligne vers WooCommerce (corps : commande_id, mode, note, numero_affiche)',
+    Object.keys(envoisWoo[0]?.corps ?? {}).sort().join(',') === 'commande_id,mode,note,numero_affiche');
+const cp1 = [...mouvementsBase.values()].find((l) => l.annule_uuid === a1.mv.uuid);
+dit('retirer : l ajout est contre-passe (memes grammes, meme commande) et la contre-passation part au stock',
+    cp1?.type === 'contre_passation' && cp1.grammes === 2 && cp1.commande_id === '457118'
+    && envoisStock.length === 1 && envoisStock[0].corps.type === 'contre_passation'
+    && envoisStock[0].corps.annule_uuid === a1.mv.uuid, { cp1, envois: envoisStock.length });
+dit('retirer : le retrait AK-47 n est pas touche',
+    ![...mouvementsBase.values()].some((l) => l.annule_uuid === mvAk.uuid));
+dit('retirer : trace « note client remplacée », avant = la note d avant',
+    notesBase.some((n) => n.genre === 'remplacement' && n.avant === noteAvecAjout
+        && n.texte === 'Livrer avant vendredi.\nRetirer 100 g AK-47 CBD.'), notesBase.at(-1));
+dit('retirer : journal « Ajout retiré : Ajouter 2 g LIBANAIS ROUGE » + la contre-passation',
+    journalBase.some((j) => j.action === 'note' && j.motif === 'ajout_retire' && j.detail === 'Ajout retiré : Ajouter 2 g LIBANAIS ROUGE')
+    && journalBase.some((j) => j.action === 'mouvement_stock' && j.motif === 'contre_passation'), journalBase);
+const rang = (re) => sql.findIndex((x) => re.test(x.texte));
+dit('retirer : verrou, contre-passation, PUIS Woo, PUIS la trace, COMMIT a la fin',
+    rang(/^BEGIN/) > -1 && rang(/FOR UPDATE/) > rang(/^BEGIN/)
+    && rang(/INSERT INTO mouvements_sav/) > rang(/FOR UPDATE/)
+    && rang(/^WEBHOOK commande-modifier$/) > rang(/INSERT INTO mouvements_sav/)
+    && rang(/INSERT INTO notes_commande/) > rang(/^WEBHOOK commande-modifier$/)
+    && rang(/^COMMIT/) > rang(/INSERT INTO notes_commande/), sql.map((x) => x.texte.slice(0, 30)));
+dit('retirer : lignes_commande et commandes ne sont jamais ecrites',
+    !sql.some((x) => /(DELETE FROM|INSERT INTO|UPDATE) (lignes_commande|commandes )/.test(x.texte)));
+dit('retirer : la reponse dit tout (note modifiee, mouvement envoye, note client a jour)',
+    r1.corps?.note?.modifiee === true && r1.corps?.mouvements?.[0]?.envoi_statut === 'envoye'
+    && r1.corps?.mouvements?.[0]?.sens === 1
+    && r1.corps?.commande?.livraison?.note_client === 'Livrer avant vendredi.\nRetirer 100 g AK-47 CBD.', r1.corps);
+const det2 = await appeler('/api/commandes/457118/details', {}, 'GET');
+dit('details : l ajout retire n est plus propose', det2.corps?.ajouts?.length === 0, det2.corps?.ajouts);
+const r1bis = await retirerAjout(a1.mv.id);
+dit('second clic : 409 « déjà retiré », rien ne repart', r1bis.statut === 409
+    && envoisWoo.length === 1 && envoisStock.length === 1, r1bis.corps);
+
+// 7 b. LE CAS 459149 : Jay a deja corrige la note dans WordPress.
+remettreAZero();
+const b = await ajouterLibanais('88888888-2222-4333-8444-555555555552');
+webhookArrive('Livrer avant vendredi.');          // le webhook apres sa correction
+envoisWoo.length = 0; envoisStock.length = 0; journalBase.length = 0;
+const rb = await retirerAjout(b.mv.id);
+dit('deja corrige dans WordPress : 200, RIEN vers Woo, la contre-passation se fait quand meme',
+    rb.statut === 200 && rb.corps?.note?.modifiee === false && envoisWoo.length === 0
+    && envoisStock.length === 1 && envoisStock[0].corps.annule_uuid === b.mv.uuid, rb.corps);
+dit('deja corrige : le journal le dit, aucune trace de remplacement',
+    journalBase.some((j) => j.motif === 'ajout_retire' && /déjà absent de la note client/.test(j.detail))
+    && !notesBase.some((n) => n.genre === 'remplacement'), journalBase);
+
+// 7 c. Woo en panne : rien ne change, l'ajout reste propose ; puis reprise.
+remettreAZero();
+const c = await ajouterLibanais('88888888-2222-4333-8444-555555555553');
+webhookArrive('Ajouter 2 g LIBANAIS ROUGE.');
+envoisWoo.length = 0; envoisStock.length = 0;
+modeWoo = 'panne';
+const rc = await retirerAjout(c.mv.id);
+dit('Woo en panne : 502, la contre-passation est defaite (ROLLBACK), rien vers le stock, aucune trace',
+    rc.statut === 502 && ![...mouvementsBase.values()].some((l) => l.type === 'contre_passation')
+    && envoisStock.length === 0 && !notesBase.some((n) => n.genre === 'remplacement')
+    && !journalBase.some((j) => j.motif === 'ajout_retire' || j.motif === 'contre_passation'), rc.corps);
+modeWoo = 'ok';
+const rc2 = await retirerAjout(c.mv.id);
+dit('reprise : 200, la note client devient vide (trace « (vide) »), l ajout est contre-passe',
+    rc2.statut === 200 && envoisWoo.at(-1)?.corps?.note === '' && envoisWoo.at(-1)?.corps?.mode === 'remplacer'
+    && notesBase.some((n) => n.genre === 'remplacement' && n.texte === '(vide)')
+    && [...mouvementsBase.values()].some((l) => l.annule_uuid === c.mv.uuid), rc2.corps);
+
+// 7 d. L'ajout n'etait jamais arrive au stock : il part d'abord, puis sa
+// contre-passation (la base Stock refuse une contre-passation d'un uuid
+// qu'elle ne connait pas).
+remettreAZero(); modeStock = 'panne';
+const d = await ajouterLibanais('88888888-2222-4333-8444-555555555554');
+modeStock = 'ok';
+webhookArrive('Ajouter 2 g LIBANAIS ROUGE.');
+dit('7 d : l ajout est en echec d envoi', d.mv?.envoi_statut === 'echec', d.mv?.envoi_statut);
+envoisStock.length = 0;
+const rd = await retirerAjout(d.mv.id);
+dit('jamais parti : l ajout part d abord, sa contre-passation ensuite',
+    rd.statut === 200 && envoisStock.length === 2 && envoisStock[0].corps.uuid === d.mv.uuid
+    && envoisStock[1].corps.annule_uuid === d.mv.uuid, envoisStock.map((e) => e.corps.type));
+
+// 7 d bis. Et si l'ajout n'arrive toujours pas : la contre-passation
+// attend (en_attente, « Renvoyer » dans Stock SAV), elle ne part pas vers
+// un refus certain.
+remettreAZero(); modeStock = 'panne';
+const d2 = await ajouterLibanais('88888888-2222-4333-8444-555555555556');
+webhookArrive('Ajouter 2 g LIBANAIS ROUGE.');
+envoisStock.length = 0;
+const rd2 = await retirerAjout(d2.mv.id);
+modeStock = 'ok';
+dit('stock en panne : 200, l ajout retente UNE fois, la contre-passation reste en attente',
+    rd2.statut === 200 && envoisStock.length === 1 && envoisStock[0].corps.uuid === d2.mv.uuid
+    && rd2.corps?.mouvements?.[0]?.envoi_statut === 'en_attente', rd2.corps?.mouvements);
+
+// 7 e. Les garde-fous, cote serveur.
+remettreAZero();
+const e = await ajouterLibanais('88888888-2222-4333-8444-555555555555',
+    [{ action: 'enlever', variete: 'AK-47 CBD', grammage: 100, quantite: 1 }]);
+const mvAkE = [...mouvementsBase.values()].find((l) => l.type === 'annulation_export');
+const garde = async (corps, commande, attendu, statut) => {
+    const r = await appeler(`/api/commandes/${commande}/retirer-ajout`, corps);
+    dit(attendu, r.statut === statut, { statut: r.statut, corps: r.corps });
+};
+await garde({ mouvement_id: mvAkE.id }, '457118', 'un retrait (annulation) n est pas un ajout : 404', 404);
+await garde({ mouvement_id: 999999 }, '457118', 'mouvement inconnu : 404', 404);
+await garde({ mouvement_id: String(e.mv.id) }, '457118', 'mouvement_id pas entier : 400', 400);
+await garde({}, '457118', 'sans mouvement_id : 400', 400);
+await garde({ mouvement_id: e.mv.id }, '999999', 'l ajout d une autre commande : 404', 404);
+dit('garde-fous : rien n est parti, rien n est contre-passe',
+    ![...mouvementsBase.values()].some((l) => l.type === 'contre_passation'));
+
+// 7 e bis. Une saisie MANUELLE de l'onglet Stock SAV (uuid aleatoire, v4,
+// aucune note ecrite) n'est ni proposee ni retirable ici.
+const manuelle = { id: prochainId++, uuid: randomUUID(), type: 'cadeau_ajout', variete: 'GELATO',
+    produit: 'GELATO - 4 grammes', product_id: null, variation_id: null, grammage: 4, quantite: 1, grammes: 4,
+    reference: '457118', commande_id: '457118', saisi_par: 'Jay', commentaire: null, cree_le: new Date(),
+    annule_uuid: null, envoi_statut: 'envoye', envoi_tentatives: 1, envoye_le: new Date(), envoi_erreur: null };
+mouvementsBase.set(manuelle.uuid, manuelle);
+const detE = await appeler('/api/commandes/457118/details', {}, 'GET');
+dit('saisie manuelle Stock SAV : absente des ajouts du panneau',
+    detE.corps?.ajouts?.length === 1 && detE.corps.ajouts[0].id === e.mv.id, detE.corps?.ajouts?.map((a) => a.id));
+await garde({ mouvement_id: manuelle.id }, '457118', 'saisie manuelle Stock SAV : 404 (elle s annule dans Stock SAV)', 404);
+
+// 7 f. LE WEBHOOK N'EST PAS ENCORE REVENU : Jay retire juste apres
+// Enregistrer. La copie du CRM n'a pas la ligne : refus, rien ne bouge.
+remettreAZero();
+webhookArrive('Livrer avant vendredi.');           // le webhook d'AVANT l'ajout
+const f = await ajouterLibanais('88888888-2222-4333-8444-555555555557');
+envoisWoo.length = 0; envoisStock.length = 0;
+const rf = await retirerAjout(f.mv.id);
+dit('webhook pas revenu : 409 « réessayez dans une minute », rien vers Woo ni le stock, rien contre-passe',
+    rf.statut === 409 && /pas encore revenue/.test(rf.corps?.erreur ?? '') && envoisWoo.length === 0
+    && envoisStock.length === 0 && ![...mouvementsBase.values()].some((l) => l.type === 'contre_passation'), rf.corps);
+webhookArrive('Livrer avant vendredi.\nAjouter 2 g LIBANAIS ROUGE.');
+const rf2 = await retirerAjout(f.mv.id);
+dit('webhook revenu : le retrait passe et retrouve la note du client',
+    rf2.statut === 200 && envoisWoo.at(-1)?.corps?.note === 'Livrer avant vendredi.', rf2.corps?.erreur ?? envoisWoo.at(-1)?.corps);
+
+// 7 g. Aucun webhook connu (commande purgee) : refus, avec la marche a suivre.
+remettreAZero();
+const g = await ajouterLibanais('88888888-2222-4333-8444-555555555558');
+sansWebhook = true;
+envoisWoo.length = 0; envoisStock.length = 0;
+const rg = await retirerAjout(g.mv.id);
+sansWebhook = false;
+dit('note client inconnue : 409, WordPress + Stock SAV, rien ne bouge',
+    rg.statut === 409 && /inconnue du CRM/.test(rg.corps?.erreur ?? '') && envoisWoo.length === 0
+    && envoisStock.length === 0, rg.corps);
+
+// 7 h. « Réessayer » d'une saisie dont la note n'etait pas partie, APRES
+// avoir retire son ajout : la note ne repart pas (elle remettrait le
+// sachet dans le colis).
+remettreAZero(); modeWoo = 'refus';
+const h = await ajouterLibanais('88888888-2222-4333-8444-555555555559');
+modeWoo = 'ok';
+dit('7 h : la note n est pas dans Woo', h.r.corps?.note?.woo_ok === false, h.r.corps?.note);
+webhookArrive('Livrer avant vendredi.');
+const rh = await retirerAjout(h.mv.id);
+dit('7 h : le retrait passe sans toucher Woo (le segment n y est pas)',
+    rh.statut === 200 && rh.corps?.note?.modifiee === false && envoisWoo.length === 1, rh.corps);
+const reessai = await appeler('/api/commandes/457118/modifier', {
+    uuid: '88888888-2222-4333-8444-555555555559',
+    lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'LIBANAIS ROUGE', grammage: 2, quantite: 1 }],
+});
+dit('Réessayer apres le retrait : 409 saisie close, AUCUNE note renvoyee vers Woo',
+    reessai.statut === 409 && reessai.corps?.saisie_close === true && envoisWoo.length === 1, reessai.corps);
+noteClientWoo = 'Livrer avant vendredi.'; webhookRecuLe = null;
 
 // --- 6. Sans session, rien ne passe ----------------------------------
 const memoire = cookie;

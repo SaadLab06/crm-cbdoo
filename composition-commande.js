@@ -215,3 +215,80 @@ export function normaliserNoteClient(texte, resoudreProduit = () => null) {
     });
     return { ok: true, texte: sortie.join('\n'), ignorees };
 }
+
+// =====================================================================
+// RETIRER UN AJOUT (15/10/2026, demande de Jay sur 459149) : un produit
+// ajoute par le panneau Modifier (« Ajouter 2 g LIBANAIS ROUGE ») doit
+// pouvoir s'enlever. La note client perd CE SEGMENT-LA et rien d'autre :
+// les autres segments de la ligne, le commentaire de Jay et les lignes du
+// client restent caractere pour caractere. On n'ecrit PAS « retirer » : le
+// poste d'expedition ne retire que des sachets que la commande PAYEE
+// contient, un « retirer » sur un produit ajoute n'y ferait qu'un
+// avertissement.
+// =====================================================================
+
+// Le separateur du commentaire de Jay : le tiret long (U+2014) ou « -- ».
+const SEPARATEUR_COMMENTAIRE = /\s+(?:\u2014|--)\s+/;
+
+const TIRET_LONG = String.fromCharCode(0x2014);
+
+/**
+ * Enleve de `texte` (customer_note) le segment qui demande `ajout` :
+ * { motif, variete, grammes }, soit le mouvement Stock SAV de l'ajout.
+ * Rend { trouve, texte }.
+ *
+ * Un segment correspond s'il a le meme verbe (le motif : ajouter,
+ * échantillon, échange), la meme variete (casse et accents ignores) et le
+ * meme TOTAL en grammes (« 2 × 1 g » d'une ancienne note vaut « 2 g »).
+ * Un segment « retirer » ne correspond jamais. Les lignes sont lues de la
+ * derniere a la premiere (n8n ajoute a la fin) : de deux ajouts identiques,
+ * le plus recent part.
+ *
+ * Le segment parti, son « ; » part avec lui ; s'il ouvrait la ligne, le
+ * suivant prend la capitale. Une ligne qui n'a plus aucun segment garde le
+ * commentaire de Jay s'il y en avait un, DERRIERE SON TIRET (U+2014, « -- »
+ * compris) : sans lui, « retirer le flyer » ouvrirait la ligne et se lirait
+ * comme un produit, ici comme au poste. Sans commentaire, la ligne
+ * disparait. Rien trouve :
+ * le texte est rendu tel quel. Trouve : le texte est rendu sans espaces aux
+ * deux bouts, comme n8n l'ecrit de toute facon.
+ */
+export function retirerAjoutDeLaNote(texte, { motif, variete, grammes }) {
+    const brut = String(texte ?? '');
+    const cible = cleNom(variete);
+    const lignes = brut.split('\n');
+    for (let i = lignes.length - 1; i >= 0; i -= 1) {
+        const cr = lignes[i].endsWith('\r') ? '\r' : '';
+        const ligne = cr ? lignes[i].slice(0, -1) : lignes[i];
+        if (!estLigneProduit(ligne)) continue;
+        // [espaces][corps][point final][espaces]
+        const [, debut, corps, point, fin] = ligne.match(/^(\s*)(.*?)(\.?)(\s*)$/);
+        const sep = corps.match(SEPARATEUR_COMMENTAIRE);
+        const tete = sep ? corps.slice(0, sep.index) : corps;
+        const queue = sep ? corps.slice(sep.index) : '';   // le separateur et le commentaire, intacts
+        // Les segments aux rangs pairs, leurs « ; » aux rangs impairs.
+        const morceaux = tete.split(/(\s*;\s*)/);
+        for (let j = morceaux.length - 1; j >= 0; j -= 2) {
+            const r = analyserSegment(morceaux[j]);
+            if (!r.ok || r.ligne.action !== 'ajouter' || r.ligne.motif !== motif) continue;
+            if (cleNom(r.ligne.variete) !== cible) continue;
+            if ((r.ligne.grammage ?? 0) * r.ligne.quantite !== grammes) continue;
+
+            if (j > 0) morceaux.splice(j - 1, 2);
+            else morceaux.splice(0, Math.min(2, morceaux.length));
+            let reste = morceaux.join('');
+            if (j === 0 && reste.length > 0 && tete.charAt(0) !== tete.charAt(0).toLowerCase()) {
+                reste = reste.charAt(0).toUpperCase() + reste.slice(1);
+            }
+            if (reste.length > 0) {
+                lignes[i] = `${debut}${reste}${queue}${point}${fin}${cr}`;
+            } else if (queue.length > 0) {
+                lignes[i] = `${debut}${TIRET_LONG} ${queue.replace(SEPARATEUR_COMMENTAIRE, '')}${point}${fin}${cr}`;
+            } else {
+                lignes.splice(i, 1);
+            }
+            return { trouve: true, texte: lignes.join('\n').trim() };
+        }
+    }
+    return { trouve: false, texte: brut };
+}

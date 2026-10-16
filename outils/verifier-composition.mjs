@@ -23,6 +23,7 @@
 
 import {
     decouperProduit, nommerProduit, redigerNoteModification, normaliserNoteClient, cleNom,
+    retirerAjoutDeLaNote, estLigneProduit,
 } from '../composition-commande.js';
 import { estCadeau, normaliserNom } from '../catalogue-boutique.js';
 
@@ -196,6 +197,79 @@ verifier('crayon : une note sans ligne produit ressort intacte',
     memeTexte('Livrer avant vendredi.', 'Livrer avant vendredi.'));
 verifier('crayon : un verbe au milieu d une phrase ne fait pas une ligne produit',
     memeTexte('Merci d ajouter un mot', 'Merci d ajouter un mot'));
+
+// --- 2 quater. RETIRER UN AJOUT de la note client (15/10/2026) ----------
+// Jay sur 459149 : « 2 g LIBANAIS ROUGE » ajoute par erreur doit partir. La
+// note perd CE segment et rien d'autre : ni les lignes du client, ni les
+// autres segments, ni le commentaire de Jay. Jamais de « retirer » ecrit.
+// Le tiret du commentaire est ecrit \u2014 ici, c'est le meme caractere.
+const T = '\u2014';
+const LIBANAIS = { motif: 'cadeau_ajout', variete: 'LIBANAIS ROUGE', grammes: 2 };
+const retire = (texte, ajout, attendu) => {
+    const r = retirerAjoutDeLaNote(texte, ajout);
+    return r.trouve === true && r.texte === attendu;
+};
+const intact = (texte, ajout) => {
+    const r = retirerAjoutDeLaNote(texte, ajout);
+    return r.trouve === false && r.texte === texte;
+};
+
+verifier('retrait : la note ne portait que l ajout -> note vide',
+    retire('Ajouter 2 g LIBANAIS ROUGE.', LIBANAIS, ''));
+verifier('retrait : la ligne du CRM part, la note du client reste a l identique',
+    retire('Livrer avant vendredi, code 12A.\nAjouter 2 g LIBANAIS ROUGE.', LIBANAIS, 'Livrer avant vendredi, code 12A.'),
+    JSON.stringify(retirerAjoutDeLaNote('Livrer avant vendredi, code 12A.\nAjouter 2 g LIBANAIS ROUGE.', LIBANAIS)));
+verifier('retrait : une ligne au milieu, les deux autres restent',
+    retire('Sonner deux fois.\nAjouter 2 g LIBANAIS ROUGE.\nMerci !', LIBANAIS, 'Sonner deux fois.\nMerci !'));
+verifier('retrait : premier segment parti, le suivant prend la capitale',
+    retire('Ajouter 2 g LIBANAIS ROUGE ; échantillon 1 g GELATO.', LIBANAIS, 'Échantillon 1 g GELATO.'));
+verifier('retrait : segment du milieu parti, retrait et commentaire de Jay intacts',
+    retire(`Ajouter 10 g WHITE WIDOW V3 ; ajouter 2 g LIBANAIS ROUGE ; retirer 20 g AMNESIA HAZE ${T} pour l anniversaire.`, LIBANAIS,
+        `Ajouter 10 g WHITE WIDOW V3 ; retirer 20 g AMNESIA HAZE ${T} pour l anniversaire.`));
+verifier('retrait : dernier segment parti',
+    retire('Ajouter 10 g WHITE WIDOW V3 ; ajouter 2 g LIBANAIS ROUGE.', LIBANAIS, 'Ajouter 10 g WHITE WIDOW V3.'));
+verifier('retrait : seul segment avec commentaire, le commentaire de Jay reste derriere son tiret',
+    retire(`Ajouter 2 g LIBANAIS ROUGE ${T} pour l anniversaire.`, LIBANAIS, `${T} pour l anniversaire.`));
+verifier('retrait : un commentaire qui commence par un verbe ne devient pas une ligne produit',
+    retire(`Ajouter 2 g LIBANAIS ROUGE ${T} retirer le flyer.`, LIBANAIS, `${T} retirer le flyer.`)
+    && !estLigneProduit(retirerAjoutDeLaNote(`Ajouter 2 g LIBANAIS ROUGE ${T} retirer le flyer.`, LIBANAIS).texte));
+verifier('retrait : « -- » devient le tiret long quand le commentaire reste seul',
+    retire('Ajouter 2 g LIBANAIS ROUGE -- merci.', LIBANAIS, `${T} merci.`));
+verifier('retrait : le verbe doit correspondre (un échantillon ne retire pas un ajout)',
+    intact('Ajouter 2 g LIBANAIS ROUGE.', { ...LIBANAIS, motif: 'echantillon' }));
+verifier('retrait : un échantillon se retire par son verbe',
+    retire('Échantillon 2 g LIBANAIS ROUGE.', { ...LIBANAIS, motif: 'echantillon' }, ''));
+verifier('retrait : un échange aussi, son « retirer » voisin reste',
+    retire(`Échange 4 g LE ROYAL ; retirer 10 g GORILLA GLUE ${T} Remplacement de cadeau.`,
+        { motif: 'echange_envoi', variete: 'LE ROYAL', grammes: 4 },
+        `Retirer 10 g GORILLA GLUE ${T} Remplacement de cadeau.`));
+verifier('retrait : les grammes doivent correspondre (4 g ne retire pas 2 g)',
+    intact('Ajouter 2 g LIBANAIS ROUGE.', { ...LIBANAIS, grammes: 4 }));
+verifier('retrait : une ancienne note « 2 × 1 g » vaut 2 g',
+    retire('Ajouter 2 × 1 g LIBANAIS ROUGE.', LIBANAIS, ''));
+verifier('retrait : casse et accents ignores (ligne tapee a la main)',
+    retire('ajouter 2g libanais rouge', LIBANAIS, ''));
+verifier('retrait : un « retirer 2 g LIBANAIS ROUGE » n est jamais pris pour l ajout',
+    intact('Retirer 2 g LIBANAIS ROUGE.', LIBANAIS));
+verifier('retrait : une autre variete ne bouge pas',
+    intact('Ajouter 2 g LIBANAIS NOIR.', LIBANAIS));
+verifier('retrait : deux ajouts identiques, le plus recent (le dernier) part seul',
+    retire('Ajouter 2 g LIBANAIS ROUGE.\nSonner.\nAjouter 2 g LIBANAIS ROUGE.', LIBANAIS, 'Ajouter 2 g LIBANAIS ROUGE.\nSonner.'));
+verifier('retrait : un verbe dans une phrase du client n est pas une ligne produit',
+    retire('Merci d ajouter 2 g LIBANAIS ROUGE si possible\nAjouter 2 g LIBANAIS ROUGE.', LIBANAIS,
+        'Merci d ajouter 2 g LIBANAIS ROUGE si possible'));
+verifier('retrait : Jay l a deja enleve dans WordPress -> rien trouve, texte intact',
+    intact('Livrer avant vendredi.', LIBANAIS));
+verifier('retrait : note vide ou absente -> rien trouve',
+    intact('', LIBANAIS) && retirerAjoutDeLaNote(null, LIBANAIS).trouve === false);
+verifier('retrait : fins de ligne Windows, la ligne du client garde son texte',
+    retire('Sonner.\r\nAjouter 2 g LIBANAIS ROUGE.\r\nMerci.', LIBANAIS, 'Sonner.\r\nMerci.'));
+verifier('retrait : une ligne illisible pour le crayon reste telle quelle a cote',
+    retire('Ajouter KDO1: 4g Seed weed;\nAjouter 2 g LIBANAIS ROUGE.', LIBANAIS, 'Ajouter KDO1: 4g Seed weed;'));
+verifier('retrait : ce que le panneau Modifier ecrit se retire (aller-retour)',
+    retire(redigerNoteModification([{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'LIBANAIS ROUGE', grammage: 2, quantite: 1 },
+                                    { action: 'ajouter', motif: 'echantillon', variete: 'GELATO', grammage: 1, quantite: 1 }], 'merci'),
+        LIBANAIS, `Échantillon 1 g GELATO ${T} merci.`));
 
 // --- 3. Les cadeaux et les noms de la boutique -----------------------
 // La Store API sert les cadeaux comme n'importe quel produit :

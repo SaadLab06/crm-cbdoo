@@ -62,12 +62,15 @@ export default function Commandes({ surOuvrirFiche, surErreurDonnees, cible }) {
     // signalement...) remplace sa ligne : la colonne statut et le bloc se
     // mettent a jour sans recharger. Les compteurs des pastilles, eux,
     // seront justes au prochain chargement — ils se rechargent quand le
-    // bandeau d'annulation expire.
+    // bandeau d'annulation expire. Une commande rendue AVEC sa livraison (le
+    // crayon, « Retirer » un ajout) la remplace aussi : sinon le bloc de
+    // validation garderait l'ancienne note client, et son crayon partirait
+    // de ce texte perime (15/10/2026).
     const remplacer = useCallback((commande) => {
         setDonnees((d) => d && {
             ...d,
             commandes: d.commandes.map((o) => (o.id === commande.id
-                ? { ...o, ...commande, livraison: o.livraison } : o)),
+                ? { ...o, ...commande, livraison: commande.livraison ?? o.livraison } : o)),
         });
     }, []);
 

@@ -6,7 +6,8 @@
 //     qui n'est plus a valider, c'est ici qu'on les retrouve ;
 //   - LA SAISIE (ModificationCommande) : ajouter / enlever des produits,
 //     un commentaire — une note vers WooCommerce et des mouvements Stock
-//     SAV, jamais les lignes ni le total de la commande ;
+//     SAV, jamais les lignes ni le total de la commande ; et les produits
+//     deja ajoutes (details.ajouts), avec « Retirer » (15/10/2026) ;
 //   - LES NOTES deja ecrites, de la plus recente a la plus ancienne ;
 //   - LE JOURNAL des actions de Jay sur cette commande (C5).
 //
@@ -120,10 +121,18 @@ export default function PanneauCommande({ commande, catalogue, surMiseAJour, sur
                         </div>
                     )}
 
+                    {/* Un ajout retire : la note client de la ligne du
+                        tableau (et sa livraison) suit tout de suite, sans
+                        attendre le webhook. */}
                     <ModificationCommande
                         commande={commande}
                         catalogue={catalogue}
+                        ajoutsEnregistres={details.ajouts ?? []}
                         surEnregistre={(r) => { if (r?.commande) surMiseAJour(r.commande); charger(); }}
+                        surAjoutRetire={(r) => {
+                            if (r?.commande) surMiseAJour({ ...r.commande, note_client: r.commande.livraison?.note_client ?? null });
+                            charger();
+                        }}
                         surErreurDonnees={surErreurDonnees}
                     />
 

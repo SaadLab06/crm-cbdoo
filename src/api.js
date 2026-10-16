@@ -237,6 +237,19 @@ export const remplacerNoteClient = (id, texte) =>
     });
 
 /**
+ * Retirer un produit AJOUTE depuis le panneau Modifier (15/10/2026) :
+ * `mouvementId` est le mouvement Stock SAV de l'ajout (details.ajouts).
+ * La note client perd son segment (Woo d'abord), le mouvement est
+ * contre-passe. Rend { ok, note: { modifiee, texte, avant }, mouvements,
+ * commande } avec la commande enrichie ET sa livraison a jour.
+ */
+export const retirerAjout = (id, mouvementId) =>
+    appelerApi(`/api/commandes/${encodeURIComponent(id)}/retirer-ajout`, {
+        methode: 'POST',
+        corps: { mouvement_id: mouvementId },
+    });
+
+/**
  * Volet gauche des mails : une conversation par FIL Gmail, jamais par client.
  * `filtre` ∈ a_traiter | traites | tous ; `q` cherche sur l'adresse du
  * correspondant et le nom du client rattache — pas le sujet, pas le corps.
