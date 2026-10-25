@@ -460,14 +460,22 @@ export const qualifierTache = (id, { probleme, issue, ressenti, commentaire }) =
 // ---------------------------------------------------------------------
 
 /**
- * Les colis NON LIVRES, tous transporteurs confondus.
+ * Les colis NON LIVRES, tous transporteurs confondus — TOUS, sans plafond
+ * (25/10/2026 : l'ancienne limite de 200 lignes, livrees comprises, en
+ * laissait une vingtaine a l'ecran).
  *
- * Pas de parametre de recherche, et ce n'est pas un oubli : la liste est
- * courte par nature — un colis en sort des qu'il est livre. Un champ de
- * recherche sur dix lignes serait du mobilier.
+ * `q` (2 caracteres au moins) : la RECHERCHE — numero de commande avec ou
+ * sans espaces, nom du client, numero de suivi. Elle porte sur tous les
+ * colis, toutes dates, livres compris, et ignore `avecAnciens` ; une
+ * commande trouvee sans colis sort aussi (statut « Aucun colis »).
  */
-export const lireColis = (avecAnciens = false) =>
-    appelerApi(`/api/colis${avecAnciens ? '?anciens=1' : ''}`);
+export const lireColis = ({ avecAnciens = false, q = '' } = {}) => {
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
+    else if (avecAnciens) params.set('anciens', '1');
+    const chaine = params.toString();
+    return appelerApi(`/api/colis${chaine ? `?${chaine}` : ''}`);
+};
 
 /**
  * Barrer une ligne de l'onglet Transporteur, ou la reactiver.

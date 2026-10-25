@@ -635,7 +635,25 @@ app.post('/api/logout', (req, res) => {
 // l'onglet Telephone. Voir CLAUDE.md, « Regle d'ordre de declaration ».
 // Ici il n'y a aucun fragment de module, donc aucune facon de tomber dedans.
 // ---------------------------------------------------------------------
-const LIMITE_COLIS = 200;
+// LE VOLUME (25/10/2026). Plus de LIMIT : jusqu'ici la requete prenait les
+// 200 lignes les PLUS ANCIENNES de la fenetre, LIVREES COMPRISES, puis le
+// code ecartait les livrees — il restait une vingtaine de colis a l'ecran,
+// et les plus recents n'y etaient jamais (la 457890 ne pouvait pas sortir).
+// Desormais les commandes dont aucun colis de la fenetre n'est en cours sont
+// ecartees EN SQL, avant le tri, et tout le reste est rendu. L'ecran affiche
+// par tranches (« Afficher plus ») : rien n'est cache sans moyen d'y aller.
+//
+// LA RECHERCHE (q, 25/10/2026) : numero de commande (avec ou sans espaces),
+// nom du client, numero de suivi. Elle porte sur TOUS les colis — toutes
+// dates, livres compris, lignes barrees comprises — et ignore la bascule
+// « > 15 jours » et les pastilles. Une commande trouvee SANS AUCUN colis
+// sort aussi (« Aucun colis », ou « Retard expedition ») : chercher un
+// numero et ne rien voir ne doit jamais vouloir dire « pas de commande ».
+const LONGUEUR_RECHERCHE_COLIS_MIN = 2;
+// Un statut d'AFFICHAGE, pour la recherche seulement : une commande trouvee
+// qui n'a aucun colis connu (ni ligne colis, ni numero Colissimo). Il n'entre
+// ni dans les pastilles ni dans les compteurs.
+const STATUT_SANS_COLIS = { code: 'sans_colis', texte: 'Aucun colis', ton: 'gris', ordre: 5 };
 
 app.get('/api/colis', exigerSession, async (req, res) => {
     const maintenant = new Date();
@@ -643,6 +661,34 @@ app.get('/api/colis', exigerSession, async (req, res) => {
         // La bascule « voir aussi les anciens ». Liste blanche implicite :
         // tout ce qui n'est pas exactement '1' laisse le filtre actif.
         const avecAnciens = req.query.anciens === '1';
+        // « 45 78 90 » -> « 457890 » (une saisie faite seulement de chiffres
+        // et d'espaces). Trop courte : pas de recherche, la liste normale.
+        const saisie = numeroSansEspaces(String(req.query.q ?? '').trim()).slice(0, 100);
+        const recherche = saisie.length >= LONGUEUR_RECHERCHE_COLIS_MIN ? saisie : null;
+        // Le numero de suivi se compare sans espaces et en majuscules.
+        const motifNom = recherche ? echapperLike(recherche) : null;
+        const motifSuivi = recherche ? echapperLike(recherche.replace(/\s+/g, '').toUpperCase()) : null;
+
+        // Les commandes trouvees par la recherche : numero (id WooCommerce ou
+        // numero affiche), nom du client, numero de suivi (ligne colis, ou
+        // commandes.tracking pour Colissimo). NULL hors recherche.
+        let trouvees = null;
+        if (recherche) {
+            const { rows } = await pool.query(
+                `SELECT cmd.id
+                   FROM commandes cmd
+                   LEFT JOIN clients cl ON cl.id = cmd.client_id
+                  WHERE cmd.id ILIKE '%' || $1 || '%'
+                     OR cmd.numero_affiche ILIKE '%' || $1 || '%'
+                     OR cl.nom ILIKE '%' || $1 || '%'
+                     OR upper(replace(cmd.tracking, ' ', '')) LIKE '%' || $2 || '%'
+                     OR EXISTS (SELECT 1 FROM colis c
+                                 WHERE c.commande_id = cmd.id
+                                   AND upper(replace(c.numero_suivi, ' ', '')) LIKE '%' || $2 || '%')`,
+                [motifNom, motifSuivi]
+            );
+            trouvees = rows.map((r) => r.id);
+        }
 
         const { rows } = await pool.query(
             // vue_colis porte TOUT ce qui concerne le colis ; les jointures
@@ -658,51 +704,61 @@ app.get('/api/colis', exigerSession, async (req, res) => {
             // decouverte le copie dans commandes.tracking depuis le payload
             // du webhook.
             //
-            // etat <> 'livre' : l'onglet ne montre QUE les colis en cours,
-            // en anomalie ou clos. Un colis livre n'a plus rien a dire ici
-            // — « Livre » sert au passage en Terminee (lot C).
-            `SELECT v.commande_id, v.client_id, cl.nom AS client_nom,
-                    v.numero_affiche, v.transporteur, v.etat, v.pays,
-                    COALESCE(v.numero_suivi, cmd.tracking) AS numero_suivi,
-                    v.expedie_le, v.dernier_evenement_le,
-                    v.dernier_code, v.dernier_label, v.livre_le, v.decouvert_le,
-                    -- Le point relais (migration 030) : depose quand, retire quand.
-                    v.mode_relais, v.relais_depuis, v.retire_le,
-                    -- Le dernier incident vu (migration 024), au survol.
-                    ci.incident_code, ci.incident_label, ci.incident_le,
-                    cmd.suivi_ecarte_le,
-                    cmd.statut, cmd.date_paiement, cmd.date_commande,
-                    cmd.mode_livraison, cmd.transporteur AS livraison_transporteur,
-                    cmd.livre_confirme_le,
-                    (SELECT count(*)::int FROM commandes o
-                      WHERE o.client_id = v.client_id)        AS nb_commandes,
-                    (SELECT bool_or(o.primo) FROM commandes o
-                      WHERE o.client_id = v.client_id)        AS historique_complet
-               FROM vue_colis v
-               JOIN commandes cmd ON cmd.id = v.commande_id
-               LEFT JOIN clients cl ON cl.id = v.client_id
-               -- La ligne colis derriere la vue (Chronopost / GLS) ; la
-               -- branche Colissimo de la vue n'a pas de numero, donc pas
-               -- de ligne : LEFT JOIN, colonnes a NULL.
-               LEFT JOIN colis ci ON ci.commande_id = v.commande_id
-                                 AND ci.numero_suivi = v.numero_suivi
-              -- TOUS les etats, livre compris : c'est APRES, une fois les
-              -- colis d'une meme commande regroupes (partie 5), qu'on ecarte
-              -- les commandes dont le meilleur colis est livre — sinon un
-              -- numero jamais scanne a cote d'un colis livre (etiquette
-              -- reimprimee, 457103) ferait une fausse alerte.
-              WHERE
-                -- LE FILTRE J+15. L'AGE SE CALCULE SUR
-                -- COALESCE(expedie_le, date_commande), jamais sur expedie_le
-                -- seul : il est RECALCULE depuis evenements_woo, purge a 30
-                -- jours, donc NULL sur les plus vieux colis, et « NULL > x »
-                -- vaut UNKNOWN. date_commande est NOT NULL et immuable.
-                ($2::boolean
-                     OR COALESCE(v.expedie_le, cmd.date_commande)
-                        > now() - interval '15 days')
-              ORDER BY COALESCE(v.expedie_le, cmd.date_commande) ASC, v.commande_id
-              LIMIT $1`,
-            [LIMITE_COLIS, avecAnciens]
+            // MATERIALIZED : vue_colis est evaluee UNE fois, puis relue par
+            // le EXISTS qui ecarte les commandes entierement livrees.
+            `WITH lignes AS MATERIALIZED (
+                SELECT v.commande_id, v.client_id, cl.nom AS client_nom,
+                       v.numero_affiche, v.transporteur, v.etat, v.pays,
+                       COALESCE(v.numero_suivi, cmd.tracking) AS numero_suivi,
+                       v.expedie_le, v.dernier_evenement_le,
+                       v.dernier_code, v.dernier_label, v.livre_le, v.decouvert_le,
+                       -- Le point relais (migration 030) : depose quand, retire quand.
+                       v.mode_relais, v.relais_depuis, v.retire_le,
+                       -- Le dernier incident vu (migration 024), au survol.
+                       ci.incident_code, ci.incident_label, ci.incident_le,
+                       cmd.suivi_ecarte_le,
+                       cmd.statut, cmd.date_paiement, cmd.date_commande,
+                       cmd.mode_livraison, cmd.transporteur AS livraison_transporteur,
+                       cmd.livre_confirme_le,
+                       (SELECT count(*)::int FROM commandes o
+                         WHERE o.client_id = v.client_id)        AS nb_commandes,
+                       (SELECT bool_or(o.primo) FROM commandes o
+                         WHERE o.client_id = v.client_id)        AS historique_complet
+                  FROM vue_colis v
+                  JOIN commandes cmd ON cmd.id = v.commande_id
+                  LEFT JOIN clients cl ON cl.id = v.client_id
+                  -- La ligne colis derriere la vue (Chronopost / GLS) ; la
+                  -- branche Colissimo de la vue n'a pas de numero, donc pas
+                  -- de ligne : LEFT JOIN, colonnes a NULL.
+                  LEFT JOIN colis ci ON ci.commande_id = v.commande_id
+                                    AND ci.numero_suivi = v.numero_suivi
+                 WHERE CASE
+                         -- RECHERCHE : les commandes trouvees, toutes dates.
+                         WHEN $1::text[] IS NOT NULL THEN v.commande_id = ANY($1::text[])
+                         -- LE FILTRE J+15. L'AGE SE CALCULE SUR
+                         -- COALESCE(expedie_le, date_commande), jamais sur
+                         -- expedie_le seul : il est RECALCULE depuis
+                         -- evenements_woo, purge a 30 jours, donc NULL sur les
+                         -- plus vieux colis, et « NULL > x » vaut UNKNOWN.
+                         -- date_commande est NOT NULL et immuable.
+                         ELSE ($2::boolean
+                               OR COALESCE(v.expedie_le, cmd.date_commande) > now() - interval '15 days')
+                       END
+             )
+             SELECT l.*
+               FROM lignes l
+              -- TOUS les etats, livre compris, pour chaque commande gardee :
+              -- c'est APRES, une fois les colis d'une meme commande regroupes
+              -- (partie 5), qu'on ecarte celles dont le meilleur colis est
+              -- livre — sinon un numero jamais scanne a cote d'un colis livre
+              -- (etiquette reimprimee, 457103) ferait une fausse alerte. Mais
+              -- une commande dont AUCUN colis n'est en cours ne peut pas
+              -- sortir : elle est ecartee ici (hors recherche).
+              WHERE $1::text[] IS NOT NULL
+                 OR EXISTS (SELECT 1 FROM lignes l2
+                             WHERE l2.commande_id = l.commande_id AND l2.etat <> 'livre')
+              ORDER BY COALESCE(l.expedie_le, l.date_commande) ASC, l.commande_id`,
+            [trouvees, avecAnciens]
         );
 
         // UN SEUL COLIS PAR COMMANDE : LE MEILLEUR (partie 5, 29/09/2026).
@@ -736,6 +792,7 @@ app.get('/api/colis', exigerSession, async (req, res) => {
                     livre_confirme_le, ...visible } = k;
             return {
                 ...visible,
+                date_commande,
                 livraison_court: libelleLivraison(mode_livraison, livraison_transporteur).court,
                 statut_woo: statut,
                 statut_colis: st,
@@ -749,15 +806,18 @@ app.get('/api/colis', exigerSession, async (req, res) => {
             // Livre — ligne colis 'livre', ou le CODE du transporteur (RI, D)
             // alors que la ligne est encore en_cours : l'onglet ne montre
             // que les colis en cours, il n'attend pas que n8n rattrape.
-            .filter((k) => k.etat !== 'livre' && k.statut_colis.code !== 'livre');
+            // LA RECHERCHE GARDE LES LIVRES : chercher un colis livre doit
+            // le montrer « Livré », pas faire croire qu'il n'existe pas.
+            .filter((k) => recherche !== null || (k.etat !== 'livre' && k.statut_colis.code !== 'livre'));
 
-        // LES EXPEDITIONS EN RETARD SANS COLIS (E1, « Retard expedition ») :
-        // une commande payee qui aurait du partir et que le transporteur
-        // n'a pas encore vue — processing, ou completed sans ligne colis
-        // (les notes Woo n'ont pas encore ete lues). Elles n'ont ni numero
-        // de suivi ni evenement ; elles ont un jour prevu depasse, et c'est
-        // ce que Jay doit voir ici aussi.
-        const retards = await pool.query(
+        // LES COMMANDES SANS COLIS. Hors recherche : les EXPEDITIONS EN
+        // RETARD (E1, « Retard expedition ») — une commande payee qui aurait
+        // du partir et que le transporteur n'a pas encore vue : processing,
+        // ou completed sans ligne colis (les notes Woo n'ont pas encore ete
+        // lues). Elles n'ont ni numero de suivi ni evenement ; elles ont un
+        // jour prevu depasse, et c'est ce que Jay doit voir ici aussi.
+        // En recherche : TOUTE commande trouvee sans colis, en retard ou non.
+        const sansColis = await pool.query(
             `SELECT o.id, o.numero_affiche, o.date_commande, o.date_paiement, o.statut,
                     o.paiement, o.transporteur, o.mode_livraison, o.tracking, o.total_cts, o.pays,
                     o.client_id, c.nom AS client_nom, o.suivi_ecarte_le,
@@ -766,23 +826,28 @@ app.get('/api/colis', exigerSession, async (req, res) => {
                FROM commandes o
                LEFT JOIN clients c ON c.id = o.client_id
                ${SQL_JOINTURES_STATUT_CRM}
-              WHERE o.statut IN ('processing', 'completed')
+              WHERE CASE WHEN $1::text[] IS NOT NULL THEN o.id = ANY($1::text[])
+                         ELSE o.statut IN ('processing', 'completed') END
                 AND NOT EXISTS (SELECT 1 FROM vue_colis v WHERE v.commande_id = o.id)
-              ORDER BY o.date_commande ASC`
+              ORDER BY o.date_commande ASC`,
+            [trouvees]
         );
-        for (const o of retards.rows) {
+        for (const o of sansColis.rows) {
             const crm = enrichirCommande(o, maintenant);
-            if (!crm.retard_expedition) continue;
+            if (!crm.retard_expedition && recherche === null) continue;
             colis.push({
                 commande_id: o.id, client_id: o.client_id, client_nom: o.client_nom,
                 numero_affiche: o.numero_affiche, transporteur: crm.transporteur, etat: null,
                 pays: o.pays, numero_suivi: o.tracking, expedie_le: null,
+                date_commande: o.date_commande,
                 dernier_evenement_le: null, dernier_code: null, dernier_label: null, livre_le: null,
                 suivi_ecarte_le: o.suivi_ecarte_le, nb_commandes: null, historique_complet: null,
                 livraison_court: libelleLivraison(o.mode_livraison, o.transporteur).court,
                 statut_woo: o.statut,
-                statut_colis: { ...statutColisParCodeServeur('retard_expedition'),
-                                code_brut: null, detail: { prevu: crm.retard_expedition.prevu } },
+                statut_colis: crm.retard_expedition
+                    ? { ...statutColisParCodeServeur('retard_expedition'),
+                        code_brut: null, detail: { prevu: crm.retard_expedition.prevu } }
+                    : { ...STATUT_SANS_COLIS, code_brut: null, detail: null },
                 source: 'commande',
                 crm_code: crm.code,
             });
@@ -824,16 +889,15 @@ app.get('/api/colis', exigerSession, async (req, res) => {
         res.json({
             colis,
             compteurs,
-            tronque: rows.length >= LIMITE_COLIS,
             anciens_masques: anciens.rows[0].n,
             avec_anciens: avecAnciens,
+            recherche,
         });
     } catch (err) {
         console.error('[colis] liste impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });
-
 
 /**
  * PATCH /api/colis/:commandeId — barrer une ligne de l'onglet Transporteur,

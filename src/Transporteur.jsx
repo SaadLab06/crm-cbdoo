@@ -21,7 +21,21 @@
 //    filtre, tableau. Colissimo n'a pas le detail des scans (le plugin
 //    LPC n'a pas d'API) : son statut vient de commandes.statut (lpc_*),
 //    d'ou « En acheminement » de l'expedition a la livraison.
+//
+// 4. TOUS LES COLIS, AUCUN PLAFOND (25/10/2026). Le serveur rend tout ;
+//    l'ecran affiche par tranches de TRANCHE lignes, avec « Afficher plus »
+//    et « Tout afficher » : rien n'est cache sans moyen d'y aller.
+//
+// 5. LA RECHERCHE (25/10/2026) : numero de commande (avec ou sans
+//    espaces), nom du client, numero de suivi. Cote serveur, sur TOUS les
+//    colis — toutes dates, livres compris — en ignorant la bascule
+//    « > 15 jours » et les pastilles, masquees tant qu'elle est active.
 // =====================================================================
+
+/** Lignes affichees d'un coup ; « Afficher plus » en ajoute autant. */
+const TRANCHE = 100;
+/** En dessous, pas de recherche : la liste normale (meme seuil que le serveur). */
+const LONGUEUR_RECHERCHE_MIN = 2;
 
 import { useCallback, useEffect, useState } from 'react';
 import { filtresMemorises, memoriserFiltres } from './navigation.js';
@@ -42,21 +56,25 @@ const jourCourt = (cle) => (cle ? `${cle.slice(8, 10)}/${cle.slice(5, 7)}` : '')
 export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErreurDonnees }) {
     const [donnees, setDonnees] = useState(null);
     const [echec, setEchec] = useState(false);
-    const [filtres, setFiltres] = useState(() => filtresMemorises('transporteur', { avecAnciens: false, statut: '' }));
+    const [filtres, setFiltres] = useState(() => filtresMemorises('transporteur', { avecAnciens: false, statut: '', q: '' }));
     const [erreurAction, setErreurAction] = useState(null);
+    // Combien de lignes sont affichees (« Afficher plus »).
+    const [affiches, setAffiches] = useState(TRANCHE);
+    const q = filtres.q.trim();
+    const qEffective = q.length >= LONGUEUR_RECHERCHE_MIN ? q : '';
 
     useEffect(() => { memoriserFiltres('transporteur', filtres); }, [filtres]);
 
     const charger = useCallback(async () => {
         try {
-            const d = await lireColis(filtres.avecAnciens);
+            const d = await lireColis({ avecAnciens: filtres.avecAnciens, q: qEffective });
             setDonnees(d);
             setEchec(false);
         } catch (err) {
             if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
             setEchec(true);
         }
-    }, [filtres.avecAnciens, surErreurDonnees]);
+    }, [filtres.avecAnciens, qEffective, surErreurDonnees]);
 
     /**
      * Barrer ou reactiver. PAS D'OPTIMISME — meme regle que la case
@@ -87,11 +105,26 @@ export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErr
         await charger();
     }
 
-    useEffect(() => { charger(); }, [charger]);
+    // Recherche differee de 250 ms sur la frappe, immediate sinon — meme
+    // forme que Commandes. Le drapeau `vivant` ecarte une reponse arrivee
+    // apres une frappe plus recente.
+    useEffect(() => {
+        let vivant = true;
+        const minuteur = setTimeout(() => { if (vivant) charger(); }, qEffective ? 250 : 0);
+        return () => { vivant = false; clearTimeout(minuteur); };
+    }, [charger, qEffective]);
 
     const tous = donnees?.colis ?? [];
-    const colis = filtres.statut ? tous.filter((k) => k.statut_colis.code === filtres.statut) : tous;
+    // En recherche, les pastilles ne filtrent pas : tout ce qui est trouve.
+    const enRecherche = Boolean(donnees?.recherche);
+    const colis = !enRecherche && filtres.statut ? tous.filter((k) => k.statut_colis.code === filtres.statut) : tous;
     const actifs = tous.filter((k) => !k.suivi_ecarte_le).length;
+    // Un autre filtre ou une autre recherche : on repart de la premiere
+    // tranche. PAS au simple rechargement (apres « Barrer », « Retiré ») :
+    // Jay garde sa place dans la liste.
+    useEffect(() => { setAffiches(TRANCHE); }, [filtres.statut, filtres.avecAnciens, qEffective]);
+    const visibles = colis.slice(0, affiches);
+    const restants = colis.length - visibles.length;
 
     return (
         <div style={styles.page}>
@@ -101,16 +134,35 @@ export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErr
                     titre="Colis en cours"
                     droite={
                         <span style={styles.compte}>
-                            {donnees ? `${actifs} colis non livré${actifs > 1 ? 's' : ''}` : null}
+                            {donnees
+                                ? (enRecherche
+                                    ? `${tous.length} résultat${tous.length > 1 ? 's' : ''}`
+                                    : `${actifs} colis non livré${actifs > 1 ? 's' : ''}`)
+                                : null}
                         </span>
                     }
                 />
             </div>
 
+            {/* LA RECHERCHE : tous les colis, toutes dates, livres compris. */}
+            <div style={styles.recherche}>
+                <input
+                    value={filtres.q}
+                    onChange={(e) => setFiltres((f) => ({ ...f, q: e.target.value }))}
+                    placeholder="N° de commande, nom du client ou n° de suivi…"
+                    style={styles.champRecherche}
+                    aria-label="Rechercher un colis"
+                />
+                {filtres.q && (
+                    <BoutonSecondaire onClick={() => setFiltres((f) => ({ ...f, q: '' }))}>Effacer</BoutonSecondaire>
+                )}
+            </div>
+
             {/* LES PASTILLES DE STATUT (E4), avec compteur ; les retards et
                 les incidents en rouge des qu'il y en a. Un clic filtre, un
-                second clic sur la meme pastille ramene tout. */}
-            {donnees && (
+                second clic sur la meme pastille ramene tout. Masquees pendant
+                une recherche, qui les ignore. */}
+            {donnees && !enRecherche && (
                 <div style={styles.pastilles} role="tablist" aria-label="Statut du colis">
                     <button
                         type="button" role="tab" aria-selected={filtres.statut === ''}
@@ -141,7 +193,7 @@ export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErr
 
             {/* LA BASCULE DE L'AGE. Elle ne concerne PAS les lignes barrees,
                 qui restent visibles en permanence, en bas de liste. */}
-            {donnees && (donnees.anciens_masques > 0 || filtres.avecAnciens) && (
+            {donnees && !enRecherche && (donnees.anciens_masques > 0 || filtres.avecAnciens) && (
                 <div style={styles.bascule}>
                     <BoutonSecondaire onClick={() => setFiltres((f) => ({ ...f, avecAnciens: !f.avecAnciens }))}>
                         {filtres.avecAnciens
@@ -160,7 +212,7 @@ export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErr
             {!echec && donnees === null && <Vide>Chargement…</Vide>}
 
             {!echec && donnees !== null && colis.length === 0 && (
-                <Vide>{filtres.statut ? 'Aucun colis.' : 'Aucun colis.'}</Vide>
+                <Vide>{enRecherche ? `Aucun colis ni commande pour « ${donnees.recherche} ».` : 'Aucun colis.'}</Vide>
             )}
 
             {!echec && colis.length > 0 && (
@@ -181,7 +233,7 @@ export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErr
                             </tr>
                         </thead>
                         <tbody>
-                            {colis.map((k) => (
+                            {visibles.map((k) => (
                                 <Ligne
                                     key={`${k.commande_id}-${k.transporteur}-${k.numero_suivi ?? ''}`}
                                     colis={k}
@@ -196,10 +248,15 @@ export default function Transporteur({ surOuvrirFiche, surOuvrirCommande, surErr
                 </div>
             )}
 
-            {donnees?.tronque && (
-                <p style={styles.tronque}>
-                    Liste tronquée : seuls les {tous.length} premiers colis sont affichés.
-                </p>
+            {/* PAR TRANCHES, JAMAIS TRONQUE : la suite est toujours a un clic. */}
+            {!echec && restants > 0 && (
+                <div style={styles.suite}>
+                    <span style={styles.compte}>{visibles.length} sur {colis.length}</span>
+                    <BoutonSecondaire onClick={() => setAffiches((n) => n + TRANCHE)}>
+                        Afficher les {Math.min(TRANCHE, restants)} suivants
+                    </BoutonSecondaire>
+                    <BoutonSecondaire onClick={() => setAffiches(colis.length)}>Tout afficher</BoutonSecondaire>
+                </div>
             )}
         </Carte>
         </div>
@@ -313,8 +370,9 @@ function Ligne({ colis, surOuvrirFiche, surOuvrirCommande, surBasculerEcarte, su
                 relais (GLS, Colissimo), le bouton devient « Retiré » : Jay a
                 verifie, la ligne sort, le journal le dit. Chronopost sort
                 tout seul (RI). */}
+            {/* Livre ou sans colis (trouves par la recherche) : rien a faire ici. */}
             <Td>
-                {colis.retirable && !ecarte
+                {st.code === 'livre' || st.code === 'sans_colis' ? null : colis.retirable && !ecarte
                     ? <BoutonSecondaire
                         onClick={() => surRetirer(colis.commande_id, colis.numero_suivi)}
                         title="Le client a retiré son colis au point relais"
@@ -369,5 +427,11 @@ const styles = {
         background: 'none', border: 0, padding: 0, cursor: 'pointer',
         font: `600 14px ${font}`, color: C.forest, textAlign: 'left',
     },
-    tronque: { margin: '14px 14px 0', font: `400 13px ${font}`, color: C.soft },
+    recherche: { display: 'flex', gap: 10, alignItems: 'center', margin: '0 14px 12px' },
+    champRecherche: {
+        font: `14px ${font}`, color: C.ink, padding: '9px 13px',
+        border: `1px solid ${C.sageLine}`, borderRadius: 9,
+        background: C.card, outlineColor: C.forest, minWidth: 300, flex: '1 1 300px',
+    },
+    suite: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', margin: '14px 14px 0' },
 };
