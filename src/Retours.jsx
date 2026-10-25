@@ -32,7 +32,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { C, font, mono } from './palette.js';
 import {
-    lireRetours, creerRetour, changerStatutRetour, supprimerRetour,
+    lireRetours, creerRetour, changerStatutRetour, supprimerRetour, creerRenvoi,
     rechercherClients, lireFiche, lireClientDeCommande, lireProduits,
 } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire, Numero } from './composants.jsx';
@@ -143,6 +143,70 @@ export default function Retours({ surErreurDonnees }) {
             await chargerListe();
         }
     }
+    // RENVOYER UN RETOUR RECU (25/10/2026, Karol) : un clic, une
+    // confirmation, et le renvoi est cree comme s'il avait ete saisi dans
+    // l'onglet Renvois — meme client, meme commande, meme transporteur,
+    // les produits du retour, la date du jour. UN SEUL renvoi par retour :
+    // son uuid est derive de l'id du retour, un second clic retombe sur le
+    // meme (le serveur repond « deja »), et la liste le montre (renvoi_id).
+    const [aRenvoyer, setARenvoyer] = useState(null);
+    const [renvoiEnCours, setRenvoiEnCours] = useState(false);
+    const [infoRenvoi, setInfoRenvoi] = useState(null);
+
+    async function renvoyer(retour) {
+        if (renvoiEnCours) return;
+        setRenvoiEnCours(true);
+        setErreurAction(null);
+        setInfoRenvoi(null);
+        const uuid = `00000000-0000-4000-8000-${retour.id.toString(16).padStart(12, '0')}`;
+        const lignes = Array.isArray(retour.lignes)
+            ? retour.lignes.filter((l) => l.variete && l.grammage).map((l) => ({
+                variete: l.variete, grammage: l.grammage, quantite: l.quantite ?? 1, libre: l.libre === true }))
+            : [];
+        const texte = retour.produit
+            ?? lignes.map((l) => `${(l.quantite ?? 1) > 1 ? `${l.quantite} × ` : ''}${l.grammage} g ${l.variete}`).join(' ; ');
+        const commun = {
+            client_id: retour.client_id ?? null,
+            client_nom: retour.client_id ? null : (retour.nom_libre ?? null),
+            commande_numero: retour.commande_numero ?? retour.commande_id ?? null,
+            transporteur: retour.transporteur ?? null,
+            cause: `Retour : ${retour.motif}`.slice(0, 500),
+            date_renvoi: aujourdhui(),
+            uuid,
+        };
+        try {
+            let r;
+            if (lignes.length > 0 && commun.commande_numero) {
+                try {
+                    r = await creerRenvoi({ ...commun, lignes });
+                } catch (err) {
+                    // Commande inconnue du CRM ou sans stock (en attente, non
+                    // validee) : le renvoi se note quand meme, en texte, sans
+                    // mouvement — comme dans l'onglet Renvois.
+                    if (err.statut !== 400 && err.statut !== 409) throw err;
+                    r = await creerRenvoi({ ...commun, produits: texte });
+                    r = { ...r, sansStock: true };
+                }
+            } else {
+                r = await creerRenvoi({ ...commun, produits: texte });
+                r = { ...r, sansStock: true };
+            }
+            setARenvoyer(null);
+            setInfoRenvoi(`Renvoi n° ${r.id} ${r.deja ? 'déjà noté' : 'noté dans l’onglet Renvois'}`
+                + (r.sansStock ? ' (sans mouvement de stock)' : '')
+                + (r.sheet_ok === false ? ' — la ligne du Sheet n’a pas pu être écrite' : '') + '.');
+            if ((r.mouvements ?? []).some((m) => m.envoi_statut !== 'envoye')) {
+                setAvertissementStock('Mouvement(s) de stock du renvoi non reçus par la base Stock : voir Stock SAV › Mouvements (bouton Renvoyer).');
+            }
+            await chargerListe();
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setErreurAction(err.message || 'Le renvoi n’a pas pu être noté — réessayez.');
+        } finally {
+            setRenvoiEnCours(false);
+        }
+    }
+
 
     const retours = liste?.retours ?? [];
 
@@ -180,6 +244,7 @@ export default function Retours({ surErreurDonnees }) {
             />
 
             {erreurAction && <div style={styles.erreurAction}>{erreurAction}</div>}
+            {infoRenvoi && <div style={styles.infoRenvoi} role="status">{infoRenvoi}</div>}
             {avertissementStock && <Carte style={styles.echec} role="status">{avertissementStock}</Carte>}
 
             {echec && (
@@ -228,6 +293,13 @@ export default function Retours({ surErreurDonnees }) {
                                             surDemanderSuppression={() => setAConfirmer(r.id)}
                                             surAnnulerSuppression={() => setAConfirmer(null)}
                                             surConfirmerSuppression={() => supprimer(r.id)}
+                                    renvoi={{
+                                        confirmation: aRenvoyer === r.id,
+                                        enCours: renvoiEnCours,
+                                        demander: () => { setInfoRenvoi(null); setARenvoyer(r.id); },
+                                        annuler: () => setARenvoyer(null),
+                                        confirmer: () => renvoyer(r),
+                                    }}
                                         />
                                     ))}
                                 </tbody>
@@ -242,7 +314,7 @@ export default function Retours({ surErreurDonnees }) {
 
 function LigneRetour({
     retour, confirmation, reception, surReception, surConfirmerReception, surChangerStatut,
-    surDemanderSuppression, surAnnulerSuppression, surConfirmerSuppression,
+    surDemanderSuppression, surAnnulerSuppression, surConfirmerSuppression, renvoi,
 }) {
     // Un statut inconnu en base reste choisissable tel quel : sans cette
     // option, le <select> afficherait du vide — l'ecran ne casse jamais.
@@ -321,6 +393,20 @@ function LigneRetour({
                 {retour.date_retour ? dateCourte(retour.date_retour) : '—'}
             </Td>
             <Td>
+                <div style={styles.actionsLigne}>
+                {retour.renvoi_id
+                    ? <Badge ton="sage">Renvoyé · n° {retour.renvoi_id}</Badge>
+                    : retour.statut === STATUT_RECU && (renvoi.confirmation
+                        ? <span style={styles.confirmationRenvoi}>
+                            Renvoyer ?
+                            <button type="button" onClick={renvoi.confirmer} disabled={renvoi.enCours} style={styles.boutonRenvoyer}>
+                                {renvoi.enCours ? 'Renvoi…' : 'Oui'}
+                            </button>
+                            <BoutonSecondaire onClick={renvoi.annuler}>Non</BoutonSecondaire>
+                          </span>
+                        : <button type="button" onClick={renvoi.demander} disabled={renvoi.enCours} style={styles.boutonRenvoyer}>
+                            Renvoyer
+                          </button>)}
                 {/* UN CLIC SEUL N'EFFACE JAMAIS. Le premier bouton ne fait
                     qu'ouvrir la confirmation ; seul « Confirmer » appelle la
                     route DELETE. */}
@@ -335,6 +421,7 @@ function LigneRetour({
                     : <button type="button" onClick={surDemanderSuppression} style={styles.boutonSupprimer}>
                         Supprimer
                       </button>}
+                      </div>
             </Td>
         </tr>
     );
@@ -657,6 +744,13 @@ const styles = {
     etat: { fontSize: 13, color: C.soft, margin: '10px 2px' },
     echec: { padding: '14px 16px', background: C.amberBg, borderColor: '#E8D3AE', color: C.amber, fontSize: 14 },
     erreurAction: { color: C.red, fontSize: 13.5, margin: '0 0 10px' },
+    infoRenvoi: { color: C.forestDark, fontSize: 13.5, fontWeight: 600, margin: '0 0 10px' },
+    actionsLigne: { display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-start' },
+    confirmationRenvoi: { display: 'inline-flex', gap: 8, alignItems: 'center', fontSize: 12.5, color: C.ink, whiteSpace: 'nowrap' },
+    boutonRenvoyer: {
+        font: `600 12.5px ${font}`, color: '#FFFFFF', background: C.forest,
+        border: 'none', borderRadius: 7, padding: '5px 11px', cursor: 'pointer', whiteSpace: 'nowrap',
+    },
     boutonAjout: {
         font: `600 14px ${font}`, color: '#FFFFFF', background: C.forest,
         border: 'none', borderRadius: 8, padding: '9px 16px', cursor: 'pointer',
