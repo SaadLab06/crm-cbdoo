@@ -355,13 +355,15 @@ export const CODES_COLIS = {
         acheminement: ['SC', 'O', 'TA', 'TS', 'RB', 'CL', 'I'],
     },
     gls: {
-        // DELIVEREDPS = depose au point relais (05/10/2026, partie B) : ce
-        // n'est plus « livre » — le client n'a rien recu — mais « au
-        // relais », jusqu'au clic « Retiré » de Jay ou JOURS_RELAIS_NON_CONFIRME
-        // jours. Hypothese sur le nom du statut (« delivered to ParcelShop »),
-        // pas verifiee sur un colis reel : si GLS envoie DELIVERED apres
-        // DELIVEREDPS au retrait, le polling ne le voit pas (il s'arrete a
-        // DELIVEREDPS, ligne livre).
+        // DELIVEREDPS = depose au point relais (05/10/2026, partie B ;
+        // REGLE confirmee le 25/10/2026 : on ne sait pas si c'est le depot
+        // ou le retrait, on le tient pour le depot) : ce n'est plus
+        // « livre » mais « au relais », jusqu'au clic « Retiré » de Jay —
+        // le SEUL retrait GLS connu, et le seul declencheur de l'appel de
+        // bienvenue (migration 032). Apres JOURS_RELAIS_NON_CONFIRME jours
+        // sans clic : « non confirmé », toujours sans date de livraison.
+        // Si GLS envoie DELIVERED apres DELIVEREDPS au retrait, le polling
+        // ne le voit pas (il s'arrete a DELIVEREDPS, ligne livre).
         relais: ['DELIVEREDPS'],
         livre: ['DELIVERED'],
         incident: ['NOTDELIVERED', 'CANCELED', 'FINAL'],
@@ -447,10 +449,14 @@ export function meilleurColis(liste) {
  *                (domicile). Source : l'inventaire des codes du 24/09
  *                (ci-dessus, CODES_COLIS).
  *   GLS        : DELIVEREDPS = depose au point relais (livre_le, que le
- *                polling pose), DELIVERED = remis. Pas de retrait connu
- *                apres DELIVEREDPS : le clic de Jay. HYPOTHESE sur le nom
- *                du statut (« delivered to ParcelShop »), pas verifiee sur
- *                un colis reel — voir infra/n8n-colis-polling.md.
+ *                polling pose), DELIVERED = remis. REGLE du 25/10/2026
+ *                (Karol) : on ne sait pas si DELIVEREDPS est le depot ou le
+ *                retrait, on le tient pour le DEPOT, et le retrait GLS
+ *                n'est connu QUE par le clic « Retiré » de Jay (retire_le).
+ *                Sans clic, aucune date de livraison, meme « tenu pour
+ *                retire » apres JOURS_RELAIS_NON_CONFIRME jours : l'appel
+ *                de bienvenue part au clic, jamais a DELIVEREDPS (migration
+ *                032). Voir infra/n8n-colis-polling.md.
  *   Colissimo  : livre (ligne, lpc_delivered ou confirmation) EST LE
  *                RETRAIT — verifie par Karol sur trois colis reels le
  *                05/10/2026 (laposte.fr : « Votre Colissimo a ete retire »).
@@ -503,7 +509,11 @@ export function situerColis(k, { modeRelais = false, statutWoo = null, livreConf
     if (depose) {
         const jours = joursCalendairesDepuis(depose, maintenant) ?? 0;
         if (jours > JOURS_RELAIS_NON_CONFIRME) {
-            return { ...base, relais_jours: jours, etat: 'livre', non_confirme: true, livre_le: depose };
+            // GLS (25/10/2026, migration 032) : le retrait n'est connu que
+            // par le clic « Retiré » — « tenu pour retire » ne donne AUCUNE
+            // date de livraison, jamais celle du DELIVEREDPS (le depot).
+            return { ...base, relais_jours: jours, etat: 'livre', non_confirme: true,
+                     livre_le: t === 'gls' ? null : depose };
         }
         return { ...base, relais_jours: jours, alerte: jours > JOURS_RELAIS_ALERTE, etat: 'relais', livre_le: null };
     }

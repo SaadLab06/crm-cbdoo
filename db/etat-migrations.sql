@@ -95,7 +95,9 @@ SELECT m.numero, m.objet,
     ('031', 'colis.relais_depuis (depot Colissimo lu dans la timeline), vue_colis : livre Colissimo = retire, meta relais LPC, 14 j', '031-colissimo-relais-retrait.sql',
         EXISTS (SELECT 1 FROM information_schema.columns
                  WHERE table_schema = 'public' AND table_name = 'colis' AND column_name = 'relais_depuis')
-        AND pg_get_viewdef('public.vue_colis'::regclass) ILIKE '%lpc_forced_shipping_address_on_relay%')
+        AND pg_get_viewdef('public.vue_colis'::regclass) ILIKE '%lpc_forced_shipping_address_on_relay%'),
+    ('032', 'vue_colis : GLS DELIVEREDPS = depot, livre_le seulement au clic « Retiré »', '032-gls-relais-retrait-au-clic.sql',
+        obj_description('public.vue_colis'::regclass, 'pg_class') ILIKE '%GLS (032)%')
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 

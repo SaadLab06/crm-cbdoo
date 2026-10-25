@@ -1140,3 +1140,175 @@ relais_depuis, livre_le, dernier_label FROM colis WHERE commande_id =
 en_cours ; `vue_colis.etat` = `relais`, CRM « Envoyée · Au relais · X j ».
 Au retrait : webhook lpc_delivered (ou step 5 au passage suivant) →
 `livre`, `retire_le` = la date du retrait, Terminee, appel de bienvenue.
+
+---
+
+## Correctif du 25/10/2026 — colis au relais : 20 places sur 40 au plus, plus aucun appel 16 jours apres le depot
+
+**Les deux trous.** Le correctif du 05/10 au soir met les colis au relais
+non retires EN TETE de la selection, a chaque passage, sans limite ni fin
+avant la purge a 35 jours :
+
+- **la famine** : avec 40 colis en attente de retrait, ils prennent les 40
+  places et plus rien d'autre n'est verifie — ni les `completed` bloques
+  (etiquette reimprimee), ni les `lpc_transit` domicile, ni les
+  anomalies. Mesure sur un jeu d'essai (PGlite, 30 colis au relais + 30
+  `completed`) : l'ancienne requete rend 30 relais + 10 autres ;
+- **les appels pour rien** : Colissimo renvoie le colis a l'expediteur a
+  14 jours de garde. Un colis jamais retire etait pourtant interroge
+  jusqu'a la purge (35 j), deux fois par jour.
+
+**Ce qui change — noeud 3 « Colis colissimo a verifier » seulement.**
+
+- (d) **20 places au plus sur 40** pour les colis en attente de retrait
+  (`relais_depuis` pose, `retire_le` vide). Les autres prennent le reste,
+  et les 40 si aucun colis n'attend. Au-dela de 20 colis au relais, ils
+  tournent : le moins recemment verifie d'abord (`row_number()` par
+  groupe, dans l'ordre de passage habituel).
+- (e) **Plus aucun appel 16 jours apres `relais_depuis`**, quelle que soit
+  la branche qui aurait retenu le colis (`completed`, `lpc_anomaly`
+  compris) : 14 jours de garde + 2 jours de marge pour un retrait du
+  dernier jour. La vue dit deja « non confirmé » a 14 j
+  (`JOURS_RELAIS_NON_CONFIRME`, `config-metier.js`) ; le 16 est ecrit en
+  dur ici, n8n ne lit pas ce fichier.
+- Les colonnes rendues ne changent pas (`colis_id, commande_id,
+  numero_suivi, statut_woo`) : les noeuds 4 a 7 ne bougent pas.
+
+**Ce qui ne change pas.** Un colis relais **avant** son depot connu
+(`relais_depuis` vide, `lpc_transit`, des 2 jours) n'est pas dans le
+groupe plafonne : il compte avec les autres. Un colis clique « Retiré »
+mais encore `lpc_transit` reste interroge par la branche « lpc_transit
+point relais » jusqu'au webhook `lpc_delivered` ou au 16e jour — c'etait
+deja le cas, ce correctif ne l'aggrave pas.
+
+**Cout.** Un colis jamais retire coute desormais 2 appels par jour du 2e
+jour apres l'expedition au 16e jour apres le depot, soit une trentaine
+d'appels au pire, au lieu de 70. Plafond dur inchange : 40 lignes par
+passage, 80 appels par jour.
+
+**Noeud 3 — requete REMPLACEE par** (meme reglage « Execute Once », meme
+borne `DATE-DE-MISE-EN-SERVICE` a substituer) :
+
+```sql
+-- CORRECTIF DU 05/10/2026 (partie A) : les LIGNES COLIS, pas la vue.
+-- Chaque numero Colissimo connu (noeud precedent) est interroge tant que
+-- sa ligne est en_cours — commande completed, lpc_transit ou
+-- lpc_anomaly, de moins de 35 jours. `completed` sans lpc_* est
+-- exactement le cas du plugin bloque sur une etiquette reimprimee.
+-- Ce noeud est en « Execute Once » : une seule selection par passage,
+-- quel que soit le nombre de lignes rendues par le noeud precedent.
+--
+-- CORRECTIF DU 25/10/2026 — DEUX GARDE-FOUS SUR LES COLIS AU RELAIS :
+--   (d) 20 PLACES SUR 40 AU PLUS pour les colis en attente de retrait
+--       (relais_depuis pose, retire_le vide), interroges a chaque passage :
+--       sans plafond propre, une vingtaine de colis non retires suffisait a
+--       affamer les autres verifications (completed bloques, lpc_transit
+--       domicile, anomalies). Au-dela de 20, ils tournent : le moins
+--       recemment verifie d'abord.
+--   (e) PLUS AUCUN APPEL 16 JOURS APRES relais_depuis : Colissimo renvoie
+--       le colis a l'expediteur a 14 jours de garde, il n'y a plus de
+--       retrait a attraper. La vue dit deja « non confirmé » a 14 j
+--       (JOURS_RELAIS_NON_CONFIRME) ; 16 = 14 + 2 jours de marge pour un
+--       retrait du dernier jour. Ce garde-fou vaut pour TOUTES les
+--       branches ci-dessous (completed, lpc_anomaly compris).
+WITH candidats AS (
+    SELECT c.id AS colis_id, c.commande_id, c.numero_suivi, cmd.statut AS statut_woo,
+           -- EN ATTENTE DE RETRAIT : le groupe plafonne a 20 (d).
+           (c.relais_depuis IS NOT NULL AND c.retire_le IS NULL) AS attente_retrait,
+           c.dernier_check_le, cmd.date_commande
+      FROM colis c
+      JOIN commandes cmd ON cmd.id = c.commande_id
+      -- POINT RELAIS (031, 05/10/2026 au soir) : la meta LPC
+      -- lpc_forced_shipping_address_on_relay (posee par le plugin quand le
+      -- client a choisi un point de retrait), ou le libelle « relais » du mode
+      -- de livraison. Meme test que vue_colis.
+      CROSS JOIN LATERAL (
+          SELECT (cmd.mode_livraison ILIKE '%relais%'
+                  OR EXISTS (SELECT 1 FROM evenements_woo e
+                              WHERE e.commande_woo = cmd.id
+                                AND COALESCE(lower(trim(jsonb_path_query_first(e.payload,
+                                        '$.meta_data[*] ? (@.key == "lpc_forced_shipping_address_on_relay").value') #>> '{}')), '')
+                                    NOT IN ('', '0', 'false', 'no', 'null'))) AS relais
+      ) r
+     WHERE c.transporteur = 'colissimo'
+       AND c.statut = 'en_cours'
+       -- PAS lpc_delivered (a, 05/10/2026) : quand le plugin dit livre, la vue
+       -- le dit aussi (migrations 029 / 031 : chez Colissimo, livre EST le
+       -- retrait, meme en point relais) et la tache de livraison la lit. Les
+       -- interroger couterait un appel par livraison du mois et repousserait
+       -- les vraies lignes derriere le plafond.
+       AND cmd.statut IN ('completed', 'lpc_transit', 'lpc_anomaly')
+       AND cmd.date_commande > now() - interval '35 days'
+       -- La borne de mise en service (b), meme valeur que le noeud precedent.
+       AND cmd.date_commande >= 'DATE-DE-MISE-EN-SERVICE'
+       -- (e) 16 JOURS APRES LE DEPOT AU RELAIS, PLUS JAMAIS : le colis est
+       -- reparti chez l'expediteur (garde de 14 j). Toutes branches.
+       AND (c.relais_depuis IS NULL OR c.relais_depuis > now() - interval '16 days')
+       AND (
+            -- AU POINT DE RETRAIT ET PAS RETIRE (031) : A CHAQUE PASSAGE, pour
+            -- attraper le retrait (step 5 de la timeline). Le webhook
+            -- lpc_delivered le dira aussi, mais pas si le plugin suit une
+            -- autre etiquette. S'arrete au retrait (ligne livre, commande
+            -- lpc_delivered, ou clic « Retiré » de Jay), ou 16 jours apres le
+            -- depot (e).
+            (c.relais_depuis IS NOT NULL AND c.retire_le IS NULL)
+         -- ON N'INTERROGE PAS UN COLIS FRAIS.
+         -- lpc_transit, POINT RELAIS : 2 jours apres l'expedition (031) — c'est
+         -- la seule facon de connaitre la date du depot au relais (l'evenement
+         -- « vous attend dans votre point de retrait »), le plugin ne la dit
+         -- pas. Puis a chaque passage (ligne ci-dessus).
+         OR (cmd.statut = 'lpc_transit' AND r.relais
+             AND COALESCE(c.expedie_le, cmd.date_commande) < now() - interval '2 days')
+         -- lpc_transit, DOMICILE : 5 jours apres l'expedition — valeur MESUREE
+         -- le 21/08/2026 (p90 = 4 j 02:44), ne pas l'abaisser : le webhook
+         -- lpc_delivered fera le travail gratuitement.
+         OR (cmd.statut = 'lpc_transit' AND NOT r.relais
+             AND COALESCE(c.expedie_le, cmd.date_commande) < now() - interval '5 days')
+         -- completed sans lpc_* : 2 jours apres la commande — le plugin n'a pas
+         -- bascule le statut a l'expedition, il ne basculera peut-etre jamais
+         -- (etiquette reimprimee) ; attendre 5 jours, c'est 5 jours de fausse
+         -- alerte « Retard expedition ».
+         OR (cmd.statut = 'completed'
+             AND cmd.date_commande < now() - interval '2 days')
+         -- lpc_anomaly : tout de suite — le plugin a parle, on confirme la
+         -- ligne colis et on apprend quel numero.
+         OR cmd.statut = 'lpc_anomaly'
+       )
+), ranges AS (
+    -- Le rang DANS SON GROUPE (en attente de retrait / le reste), dans
+    -- l'ordre de passage : jamais interroge, puis le plus anciennement
+    -- verifie ; a egalite les commandes les plus RECENTES d'abord (c).
+    SELECT k.*,
+           row_number() OVER (PARTITION BY k.attente_retrait
+                              ORDER BY k.dernier_check_le NULLS FIRST, k.date_commande DESC, k.colis_id) AS rang
+      FROM candidats k
+)
+SELECT colis_id, commande_id, numero_suivi, statut_woo
+  FROM ranges
+ -- (d) *** 20 PLACES AU PLUS POUR LES COLIS EN ATTENTE DE RETRAIT. *** Les
+ -- autres prennent le reste — et les 40 si aucun colis n'attend au relais.
+ WHERE NOT attente_retrait OR rang <= 20
+ -- Les colis au relais d'abord (ils ont ete interroges au passage
+ -- precedent, l'ordre par dernier_check_le les mettrait derniers) — leurs
+ -- 20 places au plus sont deja comptees au-dessus ; puis le reste, dans
+ -- l'ordre de son rang.
+ ORDER BY attente_retrait DESC, rang
+ -- *** LE PLAFOND DUR. *** Une ligne = un appel. 40 x 2 passages = 80
+ -- appels par jour au maximum absolu, quoi qu'il arrive en amont.
+ LIMIT 40;
+```
+
+**Verifier, avant d'activer.** (a) Jouer le SELECT dans DBeaver (borne
+substituee) et compter : `count(*) FILTER (WHERE relais_depuis IS NOT
+NULL AND retire_le IS NULL)` sur les `colis_id` rendus ne depasse jamais
+20. (b) Aucun colis rendu n'a un `relais_depuis` de plus de 16 jours :
+
+```
+SELECT c.numero_suivi, c.relais_depuis
+  FROM colis c
+ WHERE c.id IN (/* les colis_id rendus */)
+   AND c.relais_depuis <= now() - interval '16 days';   -- 0 ligne
+```
+
+(c) Executer une fois le workflow a la main et lire le nombre d'items du
+noeud 3.

@@ -1172,6 +1172,16 @@ et elle seule.
 > DELIVERED suit DELIVEREDPS, le noeud « Ecrire le colis » devra laisser
 > la ligne en_cours sur DELIVEREDPS (dernier_code suffit a la vue) pour
 > que le retrait soit lu automatiquement, comme RI chez Chronopost.
+>
+> **Tranche le 25/10/2026 (Karol), migration 032.** On ne sait toujours
+> pas si `DELIVEREDPS` est le depot ou le retrait : on le TIENT POUR LE
+> DEPOT (`vue_colis.relais_depuis`). Le retrait GLS n'est connu QUE par
+> le clic « Retiré » de Jay ; l'appel de bienvenue d'une commande GLS
+> relais part au clic, jamais a `DELIVEREDPS` — y compris apres 14 jours
+> sans clic, ou la vue dit « non confirmé » SANS date de livraison. Ce
+> workflow ne change pas : il continue de poser `livre` + `livre_le` a
+> `DELIVEREDPS` et d'arreter d'interroger le colis ; c'est la vue qui lit
+> ce code comme un depot. Chronopost inchange (AB = depot, RI = retrait).
 
 **Ce que ce workflow ne fait pas.** Il ne cree aucune tache, ne touche
 pas a `commandes`, n'ecrit rien pour Colissimo, et ne decouvre aucun

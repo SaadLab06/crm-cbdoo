@@ -71,9 +71,14 @@ export const JOURS_RELAIS_ALERTE = 3;
 /** Au-dela, sans retrait connu (RI, livre Colissimo, ou le clic « Retiré »
  *  de Jay), le colis est tenu pour retire : la commande passe Terminee avec
  *  le badge « non confirmé » ; l'appel de bienvenue ne part pas (livre_le
- *  trop ancien). 14 jours = le delai de garde reel en relais commercant
- *  Colissimo (5 j en consigne Pickup — on ne sait pas distinguer les deux).
- *  Meme valeur dans vue_colis (migration 031). */
+ *  trop ancien — et pour GLS, livre_le NULL sans clic, migration 032 : le
+ *  retrait GLS n'est connu que par le clic). 14 jours = le delai de garde
+ *  reel en relais commercant Colissimo (5 j en consigne Pickup — on ne sait
+ *  pas distinguer les deux). Meme valeur dans vue_colis (migrations 031 /
+ *  032). Le rattrapage Colissimo n8n cesse d'interroger un colis 16 jours
+ *  apres son depot (14 + 2 de marge, correctif du 25/10/2026 dans
+ *  infra/n8n-colissimo-rattrapage.md) : valeur ecrite en dur dans son SQL,
+ *  n8n ne lit pas ce fichier. */
 export const JOURS_RELAIS_NON_CONFIRME = 14;
 
 export const ZONE = 'Europe/Paris';
