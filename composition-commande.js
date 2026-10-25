@@ -54,9 +54,13 @@ export function nommerProduit(variete, grammes) {
  *   « Ajouter 10 g WHITE WIDOW V3 ; échantillon 1 g AMNESIA ;
  *     échange 4 g LIFTER ; retirer 4 g GORILLA GLUE — pour l'anniversaire. »
  *
- * Une quantite de plus d'un se lit « 2 × 10 g ». Les ajouts d'abord,
- * dans l'ordre saisi, les retraits ensuite. Rend null s'il n'y a ni
- * ligne ni commentaire : rien a ecrire.
+ * TOUJOURS LE TOTAL EN GRAMMES (regle confirmee par Karol le 07/10/2026
+ * sur les notes reelles) : jamais plusieurs sachets, jamais « N × ». Une
+ * quantite de 2 sur 4 g s'ecrit « 8 g », pour tous les verbes (ajouter,
+ * échantillon, échange, retirer). Seul un produit SANS poids (grinder)
+ * garde « 2 × », il n'a rien d'autre a dire. Les ajouts d'abord, dans
+ * l'ordre saisi, les retraits ensuite. Rend null s'il n'y a ni ligne ni
+ * commentaire : rien a ecrire.
  */
 export const VERBES_NOTE = {
     cadeau_ajout: 'ajouter',
@@ -71,8 +75,11 @@ export function redigerNoteModification(lignes, commentaire = '') {
     for (const l of [...(lignes ?? [])].sort((a, b) => ordre(a) - ordre(b))) {
         const verbe = l.action === 'enlever' ? VERBES_NOTE.annulation_export
             : (VERBES_NOTE[l.motif] ?? 'ajouter');
-        const q = Number(l.quantite) > 1 ? `${l.quantite} × ` : '';
-        const poids = Number.isInteger(l.grammage) && l.grammage > 0 ? `${l.grammage} g ` : '';
+        const quantite = Number.isInteger(Number(l.quantite)) && Number(l.quantite) > 1 ? Number(l.quantite) : 1;
+        const avecPoids = Number.isInteger(l.grammage) && l.grammage > 0;
+        // Le total en grammes ; « N × » seulement sans poids.
+        const poids = avecPoids ? `${l.grammage * quantite} g ` : '';
+        const q = !avecPoids && quantite > 1 ? `${quantite} × ` : '';
         bouts.push(`${verbe} ${q}${poids}${String(l.variete ?? '').trim()}`.replace(/\s+/g, ' ').trim());
     }
     const libre = String(commentaire ?? '').trim();
@@ -92,15 +99,17 @@ export function redigerNoteModification(lignes, commentaire = '') {
 // (ajouter, échantillon, échange, retirer — sans egard a la casse ni aux
 // accents). Elle peut porter plusieurs segments separes par « ; », et un
 // commentaire apres « — ». Chaque segment : verbe, quantite facultative
-// (« 2 × », « 2x », « 2 * »), poids en GRAMMES ENTIERS (« 3 g », « 3g »,
-// « 3 grammes ») — facultatif seulement pour « retirer » (un grinder n'a
-// pas de poids) —, puis le nom du produit, remis tel qu'au catalogue s'il
-// y est reconnu. Les autres lignes (livraison, code porte...) restent
-// telles quelles.
+// (« 2 × », « 2x », « 2 * » — elle est MULTIPLIEE dans le poids a la
+// sortie : « 2 × 4 g » ressort « 8 g », 07/10/2026), poids en GRAMMES
+// ENTIERS (« 3 g », « 3g », « 3 grammes ») — facultatif seulement pour
+// « retirer » (un grinder n'a pas de poids) —, puis le nom du produit,
+// remis tel qu'au catalogue s'il y est reconnu. Les autres lignes
+// (livraison, code porte...) restent telles quelles.
 //
 // LA SORTIE PASSE PAR redigerNoteModification : c'est LA garantie que le
 // format est le meme que celui du panneau Modifier, aujourd'hui et le
-// jour ou il changera.
+// jour ou il changera. Une ligne que le crayon ne sait pas lire passe
+// telle quelle (07/10/2026) : voir normaliserNoteClient.
 // =====================================================================
 
 /** Une cle de comparaison : minuscules, sans accents, espaces reduits. */
@@ -170,13 +179,20 @@ export function analyserSegment(segment, resoudreProduit = () => null) {
 }
 
 /**
- * Une note client entiere -> { ok: true, texte } (chaque ligne produit
- * remise au format) ou { ok: false, erreurs: ['Ligne 2 : poids manquant'] }.
+ * Une note client entiere -> { ok: true, texte, ignorees }. Chaque ligne
+ * produit RECONNUE (tous ses segments lus) est remise au format ; une
+ * ligne que le crayon ne sait pas lire (« Ajouter KDO1: 4g Seed weed; »,
+ * une note manuelle d'un autre style) PASSE TELLE QUELLE, sans bloquer la
+ * sauvegarde — decision de Karol du 07/10/2026 : le crayon ne normalise
+ * que ce qu'il reconnait, il n'arbitre pas le reste. `ignorees` liste ces
+ * lignes avec la raison (« Ligne 2 : poids manquant »), pour les controles
+ * et le journal ; l'ecran ne l'affiche pas. `ok` est toujours vrai : il
+ * reste pour les appelants qui le testent.
  * Les lignes qui ne commencent pas par un verbe ne sont pas touchees.
  */
 export function normaliserNoteClient(texte, resoudreProduit = () => null) {
     const lignes = String(texte ?? '').split(/\r?\n/);
-    const erreurs = [];
+    const ignorees = [];
     const sortie = lignes.map((ligne, i) => {
         if (!estLigneProduit(ligne)) return ligne;
         // Le commentaire, apres le premier « — » (ou « -- ») ; la fin de
@@ -189,13 +205,90 @@ export function normaliserNoteClient(texte, resoudreProduit = () => null) {
         for (let j = 0; j < segments.length; j += 1) {
             const r = analyserSegment(segments[j], resoudreProduit);
             if (!r.ok) {
-                erreurs.push(`Ligne ${i + 1}${segments.length > 1 ? `, produit ${j + 1}` : ''} : ${r.erreur}`);
-                continue;
+                // Un segment illisible : TOUTE la ligne reste comme tapee.
+                ignorees.push(`Ligne ${i + 1}${segments.length > 1 ? `, produit ${j + 1}` : ''} : ${r.erreur}`);
+                return ligne;
             }
             pretes.push(r.ligne);
         }
         return redigerNoteModification(pretes, commentaire) ?? ligne;
     });
-    if (erreurs.length > 0) return { ok: false, erreurs };
-    return { ok: true, texte: sortie.join('\n') };
+    return { ok: true, texte: sortie.join('\n'), ignorees };
+}
+
+// =====================================================================
+// RETIRER UN AJOUT (15/10/2026, demande de Jay sur 459149) : un produit
+// ajoute par le panneau Modifier (« Ajouter 2 g LIBANAIS ROUGE ») doit
+// pouvoir s'enlever. La note client perd CE SEGMENT-LA et rien d'autre :
+// les autres segments de la ligne, le commentaire de Jay et les lignes du
+// client restent caractere pour caractere. On n'ecrit PAS « retirer » : le
+// poste d'expedition ne retire que des sachets que la commande PAYEE
+// contient, un « retirer » sur un produit ajoute n'y ferait qu'un
+// avertissement.
+// =====================================================================
+
+// Le separateur du commentaire de Jay : le tiret long (U+2014) ou « -- ».
+const SEPARATEUR_COMMENTAIRE = /\s+(?:\u2014|--)\s+/;
+
+const TIRET_LONG = String.fromCharCode(0x2014);
+
+/**
+ * Enleve de `texte` (customer_note) le segment qui demande `ajout` :
+ * { motif, variete, grammes }, soit le mouvement Stock SAV de l'ajout.
+ * Rend { trouve, texte }.
+ *
+ * Un segment correspond s'il a le meme verbe (le motif : ajouter,
+ * échantillon, échange), la meme variete (casse et accents ignores) et le
+ * meme TOTAL en grammes (« 2 × 1 g » d'une ancienne note vaut « 2 g »).
+ * Un segment « retirer » ne correspond jamais. Les lignes sont lues de la
+ * derniere a la premiere (n8n ajoute a la fin) : de deux ajouts identiques,
+ * le plus recent part.
+ *
+ * Le segment parti, son « ; » part avec lui ; s'il ouvrait la ligne, le
+ * suivant prend la capitale. Une ligne qui n'a plus aucun segment garde le
+ * commentaire de Jay s'il y en avait un, DERRIERE SON TIRET (U+2014, « -- »
+ * compris) : sans lui, « retirer le flyer » ouvrirait la ligne et se lirait
+ * comme un produit, ici comme au poste. Sans commentaire, la ligne
+ * disparait. Rien trouve :
+ * le texte est rendu tel quel. Trouve : le texte est rendu sans espaces aux
+ * deux bouts, comme n8n l'ecrit de toute facon.
+ */
+export function retirerAjoutDeLaNote(texte, { motif, variete, grammes }) {
+    const brut = String(texte ?? '');
+    const cible = cleNom(variete);
+    const lignes = brut.split('\n');
+    for (let i = lignes.length - 1; i >= 0; i -= 1) {
+        const cr = lignes[i].endsWith('\r') ? '\r' : '';
+        const ligne = cr ? lignes[i].slice(0, -1) : lignes[i];
+        if (!estLigneProduit(ligne)) continue;
+        // [espaces][corps][point final][espaces]
+        const [, debut, corps, point, fin] = ligne.match(/^(\s*)(.*?)(\.?)(\s*)$/);
+        const sep = corps.match(SEPARATEUR_COMMENTAIRE);
+        const tete = sep ? corps.slice(0, sep.index) : corps;
+        const queue = sep ? corps.slice(sep.index) : '';   // le separateur et le commentaire, intacts
+        // Les segments aux rangs pairs, leurs « ; » aux rangs impairs.
+        const morceaux = tete.split(/(\s*;\s*)/);
+        for (let j = morceaux.length - 1; j >= 0; j -= 2) {
+            const r = analyserSegment(morceaux[j]);
+            if (!r.ok || r.ligne.action !== 'ajouter' || r.ligne.motif !== motif) continue;
+            if (cleNom(r.ligne.variete) !== cible) continue;
+            if ((r.ligne.grammage ?? 0) * r.ligne.quantite !== grammes) continue;
+
+            if (j > 0) morceaux.splice(j - 1, 2);
+            else morceaux.splice(0, Math.min(2, morceaux.length));
+            let reste = morceaux.join('');
+            if (j === 0 && reste.length > 0 && tete.charAt(0) !== tete.charAt(0).toLowerCase()) {
+                reste = reste.charAt(0).toUpperCase() + reste.slice(1);
+            }
+            if (reste.length > 0) {
+                lignes[i] = `${debut}${reste}${queue}${point}${fin}${cr}`;
+            } else if (queue.length > 0) {
+                lignes[i] = `${debut}${TIRET_LONG} ${queue.replace(SEPARATEUR_COMMENTAIRE, '')}${point}${fin}${cr}`;
+            } else {
+                lignes.splice(i, 1);
+            }
+            return { trouve: true, texte: lignes.join('\n').trim() };
+        }
+    }
+    return { trouve: false, texte: brut };
 }

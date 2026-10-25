@@ -30,6 +30,7 @@ import { analyser } from './sms-segments.js';
 // le serveur va construire, parce que c'est le meme code.
 import {
     decouperProduit, nommerProduit, redigerNoteModification, normaliserNoteClient, cleNom,
+    retirerAjoutDeLaNote,
 } from './composition-commande.js';
 import { catalogueBoutique, normaliserNom } from './catalogue-boutique.js';
 // Partage avec src/Stock.jsx : les six types de mouvement de stock, leurs
@@ -3103,15 +3104,18 @@ async function ecrireMouvementsSaisie(client, { type, lignes, uuidBase, commande
  * contre-passations inserees. Un mouvement jamais recu par le stock est
  * contre-passe quand meme : les deux lignes restent visibles dans Stock
  * SAV avec leur etat d'envoi, rien n'est cache.
+ * La saisie : un renvoi, un retour, ou UN mouvement par son id (un ajout
+ * retire depuis le panneau Modifier, 15/10/2026).
  */
-async function contrePasserSaisie(client, { renvoiId = null, retourId = null, commentaire }) {
+async function contrePasserSaisie(client, { renvoiId = null, retourId = null, mouvementId = null, commentaire }) {
     const { rows: vivants } = await client.query(
         `SELECT m.* FROM mouvements_sav m
            LEFT JOIN mouvements_sav cp ON cp.annule_uuid = m.uuid
           WHERE m.type <> $3 AND cp.id IS NULL
-            AND (($1::int IS NOT NULL AND m.renvoi_id = $1) OR ($2::int IS NOT NULL AND m.retour_id = $2))
+            AND (($1::int IS NOT NULL AND m.renvoi_id = $1) OR ($2::int IS NOT NULL AND m.retour_id = $2)
+                 OR ($4::int IS NOT NULL AND m.id = $4))
           ORDER BY m.id`,
-        [renvoiId, retourId, TYPE_CONTRE_PASSATION]
+        [renvoiId, retourId, TYPE_CONTRE_PASSATION, mouvementId]
     );
     const ecrites = [];
     for (const orig of vivants) {
@@ -3125,7 +3129,7 @@ async function contrePasserSaisie(client, { renvoiId = null, retourId = null, co
              RETURNING *`,
             [TYPE_CONTRE_PASSATION, orig.variete, orig.produit, orig.product_id, orig.variation_id,
              orig.grammage, orig.quantite, orig.grammes, orig.reference, orig.commande_id,
-             UTILISATEUR_SAV, orig.uuid, commentaire, renvoiId, retourId]
+             UTILISATEUR_SAV, orig.uuid, commentaire, orig.renvoi_id ?? null, orig.retour_id ?? null]
         );
         if (rows[0]) ecrites.push({ ...rows[0], type_annule: orig.type });
     }
@@ -4920,6 +4924,7 @@ app.get('/api/commandes/:id/details', exigerSession, async (req, res) => {
             livraison: details.get(commandeId) ?? null,
             journal: journal.rows,
             notes: await lireNotesCommande(commandeId),
+            ajouts: await lireAjoutsCommande(commandeId),
         });
     } catch (err) {
         console.error('[commandes] details impossibles :', err.message);
@@ -4957,6 +4962,26 @@ async function lireNotesCommande(commandeId) {
         [commandeId]
     );
     return rows.map((n) => ({ ...n, mouvement_libelle: n.mouvement ? libelleType(n.mouvement) : null }));
+}
+
+/**
+ * Les AJOUTS vivants d'une commande (15/10/2026) : ses mouvements Stock SAV
+ * d'ajout, d'echantillon ou d'echange, ni contre-passes ni
+ * contre-passations, nes du panneau (uuid derive, estUuidDerive : une
+ * saisie manuelle de l'onglet Stock SAV n'a ecrit aucune note, elle
+ * s'annule la-bas). Ce que le CRM a mis dans le colis en plus des lignes
+ * payees, et que le panneau Modifier propose de retirer
+ * (POST /api/commandes/:id/retirer-ajout). Un ajout retire est
+ * contre-passe : il sort de cette liste.
+ */
+async function lireAjoutsCommande(commandeId) {
+    const { rows } = await pool.query(
+        `${SQL_MOUVEMENTS_SAV}
+          WHERE m.commande_id = $1 AND m.type = ANY($2::text[]) AND cp.id IS NULL
+          ORDER BY m.cree_le, m.id`,
+        [commandeId, [...MOTIFS_AJOUT]]
+    );
+    return rows.filter((m) => estUuidDerive(m.uuid)).map((m) => presenterMouvement(m));
 }
 
 /**
@@ -5396,6 +5421,16 @@ function uuidDerive(base, rang) {
 }
 
 /**
+ * Une ligne nee d'une saisie du panneau Modifier (ou d'un renvoi, d'un
+ * retour) porte un uuid DERIVE, version 5 (uuidDerive). Une saisie manuelle
+ * de l'onglet Stock SAV laisse la base poser un uuid aleatoire (version 4).
+ * Le chiffre de version est le 15e caractere de la forme texte.
+ */
+function estUuidDerive(uuid) {
+    return String(uuid ?? '').charAt(14) === '5';
+}
+
+/**
  * Une ligne de stock depuis le catalogue : { variete, grammage, quantite,
  * hors_catalogue }. Rend { ok: true, ligne } ou { ok: false, erreur }.
  * Partagee par le panneau « Modifier » et l'onglet Stock SAV : une seule
@@ -5561,6 +5596,14 @@ app.post('/api/commandes/:id/modifier', exigerSession, express.json({ limit: '32
                 [aEcrire.map((l) => l.uuid)]
             );
             if (rows.length > 0) { deja = true; ecrites = rows; }
+            // Une ligne de cette saisie a ete contre-passee depuis (« Retirer »
+            // ou « Annuler » dans Stock SAV, 15/10/2026) : renvoyer sa note
+            // vers Woo remettrait dans le colis ce que Jay vient d'enlever.
+            if (rows.some((r) => r.annule_par_uuid)) {
+                return res.status(409).json({ erreur: 'Une ligne de cette saisie a été retirée depuis : '
+                    + 'saisie close, rien n’est renvoyé (une ligne de stock en échec se renvoie dans Stock SAV).',
+                    saisie_close: true });
+            }
         }
 
         const client = await pool.connect();
@@ -5701,13 +5744,14 @@ app.put('/api/commandes/:id/note-client', exigerSession, express.json({ limit: '
         const cmd = await lireCommandeEnrichie(commandeId);
         if (!cmd) return res.status(404).json({ erreur: 'commande introuvable' });
         // LE FORMAT DES LIGNES PRODUIT (30/09/2026, Saad) : chaque ligne qui
-        // commence par un verbe est remise au format exact de
-        // redigerNoteModification, nom du catalogue s'il est reconnu ; une
-        // ligne incomprehensible bloque tout, rien ne part vers Woo. Le
-        // catalogue est un confort (le nom exact), pas une condition.
+        // commence par un verbe et que le crayon sait lire est remise au
+        // format exact de redigerNoteModification, nom du catalogue s'il est
+        // reconnu ; une ligne qu'il ne sait pas lire passe TELLE QUELLE
+        // (07/10/2026, Karol — plus de blocage). Le catalogue est un confort
+        // (le nom exact), pas une condition.
         const resoudre = await resolveurCatalogue();
         const norm = normaliserNoteClient(brut, resoudre);
-        if (!norm.ok) return res.status(400).json({ erreur: norm.erreurs.join(' · '), erreurs: norm.erreurs });
+        if (norm.ignorees?.length) console.log('[commandes] note client : lignes laissees telles quelles —', norm.ignorees.join(' · '));
         const texte = norm.texte;
         const avant = (await detailsLivraison([commandeId])).get(commandeId)?.note_client ?? '';
         if (texte === avant) return res.json({ ok: true, deja: true, note: null, commande: cmd });
@@ -5751,6 +5795,183 @@ app.put('/api/commandes/:id/note-client', exigerSession, express.json({ limit: '
         res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });
+
+/**
+ * POST /api/commandes/:id/retirer-ajout { mouvement_id } (15/10/2026,
+ * demande de Jay sur 459149) : un produit AJOUTE depuis le panneau Modifier
+ * s'enleve. Deux effets, et toujours rien sur les lignes ni le total Woo :
+ *   - la note client perd le segment qui demandait l'ajout, et lui seul
+ *     (retirerAjoutDeLaNote) : customer_note est REMPLACEE, comme par le
+ *     crayon ;
+ *   - le mouvement d'ajout est CONTRE-PASSE (D4) : le stock reprend ses
+ *     grammes.
+ *
+ * LA NOTE DU CRM DOIT ETRE A JOUR. Le CRM connait customer_note par le
+ * dernier webhook WooCommerce (detailsLivraison). Juste apres un
+ * Enregistrer du panneau, n8n a ajoute la ligne chez Woo mais le webhook
+ * n'est pas encore revenu : la copie du CRM ne la porte pas. Retirer a ce
+ * moment-la ne trouverait pas le segment et laisserait l'ajout dans Woo
+ * (le poste ajouterait le sachet), ou ecraserait la ligne toute neuve.
+ * Donc : une note du panneau plus recente que le dernier webhook (et que
+ * le dernier remplacement) = 409, « réessayez dans une minute ». Aucun
+ * webhook connu (commande purgee a 30 jours) = 409 aussi.
+ *
+ * UN RETRAIT A LA FOIS PAR COMMANDE : la commande est verrouillee (FOR
+ * UPDATE) du debut a la fin, appel Woo compris (20 s au plus). Deux
+ * retraits ne calculent jamais leur note depuis le meme texte.
+ *
+ * DANS LA TRANSACTION, dans cet ordre : la contre-passation (non encore
+ * validee), puis Woo, puis la trace du remplacement et le journal, puis
+ * COMMIT. Woo refuse : ROLLBACK, rien n'a change (502), Jay reessaie. Le
+ * segment n'est plus dans une note A JOUR (Jay l'a deja enleve dans
+ * WordPress, le cas de 459149) : rien ne part vers Woo, la
+ * contre-passation se fait quand meme. Le stock en
+ * dernier, apres COMMIT, jamais de rollback ; l'ajout d'abord s'il n'etait
+ * jamais arrive au stock (la base Stock refuse la contre-passation d'un
+ * uuid qu'elle ne connait pas) ; s'il n'y arrive toujours pas, la
+ * contre-passation attend, « Renvoyer » dans Stock SAV.
+ *
+ * Seuls les ajouts du PANNEAU se retirent ici (uuid derive, estUuidDerive) :
+ * une saisie manuelle de l'onglet Stock SAV n'a ecrit aucune note, elle
+ * s'annule la-bas.
+ *
+ * Rend { ok, note: { modifiee, texte, avant }, mouvements, commande } : la
+ * commande enrichie AVEC sa livraison, comme le crayon.
+ */
+app.post('/api/commandes/:id/retirer-ajout', exigerSession, express.json({ limit: '1kb' }), async (req, res) => {
+    const commandeId = idCommandeDe(req);
+    if (!commandeId) return res.status(400).json({ erreur: 'commande invalide' });
+    const mouvementId = req.body?.mouvement_id;
+    if (!Number.isInteger(mouvementId) || mouvementId <= 0) {
+        return res.status(400).json({ erreur: 'ajout invalide' });
+    }
+    let client = null;
+    let ecritDansWoo = false;
+    let ajout;
+    let cp;
+    let retrait;
+    let avant;
+    try {
+        const cmd = await lireCommandeEnrichie(commandeId);
+        if (!cmd) return res.status(404).json({ erreur: 'commande introuvable' });
+        client = await pool.connect();
+        const refuser = async (statut, erreur) => {
+            await client.query('ROLLBACK');
+            return res.status(statut).json({ erreur });
+        };
+        await client.query('BEGIN');
+        if (!(await verrouillerCommande(client, commandeId))) return await refuser(404, 'commande introuvable');
+
+        // --- L'ajout, relu sous le verrou --------------------------------
+        const { rows } = await client.query(`${SQL_MOUVEMENTS_SAV} WHERE m.id = $1`, [mouvementId]);
+        ajout = rows[0];
+        if (!ajout || ajout.commande_id !== commandeId || !MOTIFS_AJOUT.has(ajout.type) || !estUuidDerive(ajout.uuid)) {
+            return await refuser(404, 'ajout introuvable sur cette commande');
+        }
+        if (ajout.annule_par_uuid) return await refuser(409, 'Cet ajout est déjà retiré.');
+
+        // --- La note client, a jour : le segment de l'ajout, et lui seul ---
+        const etat = await etatNoteClient(commandeId);
+        if (!etat.connue) {
+            return await refuser(409, 'Note client inconnue du CRM (aucun webhook WooCommerce récent) : '
+                + 'corrigez-la dans WordPress, puis « Annuler » la ligne dans Stock SAV.');
+        }
+        if (!etat.aJour) {
+            return await refuser(409, 'La note client n’est pas encore revenue de WooCommerce. Réessayez dans une minute.');
+        }
+        avant = etat.note;
+        retrait = retirerAjoutDeLaNote(avant, { motif: ajout.type, variete: ajout.variete, grammes: ajout.grammes });
+
+        // --- La contre-passation AVANT Woo, dans la transaction : un
+        // « Annuler » simultane dans Stock SAV l'emporte ici, avant que la
+        // note ne bouge ; un refus de Woo l'efface au ROLLBACK.
+        cp = (await contrePasserSaisie(client, { mouvementId, commentaire: 'Ajout retiré (panneau Modifier)' }))[0];
+        if (!cp) return await refuser(409, 'Cet ajout est déjà retiré.');
+
+        if (retrait.trouve) {
+            const woo = await envoyerNoteWoo(cmd, retrait.texte, { mode: 'remplacer' });
+            if (!woo.ok) {
+                console.error('[commandes] ajout non retiré de la note client :', woo.erreur);
+                return await refuser(502, `Ajout non retiré (WooCommerce : ${woo.erreur}). Réessayez.`);
+            }
+            ecritDansWoo = true;
+            // clock_timestamp() et non now() : now() est l'heure du BEGIN,
+            // AVANT l'appel Woo ; un webhook arrive pendant cet appel (il
+            // porte encore l'ancienne note) passerait alors devant la trace
+            // dans detailsLivraison.
+            await client.query(
+                `INSERT INTO notes_commande
+                        (commande_id, commande_numero, texte, auteur, statut_crm, genre, avant, woo_ok, cree_le)
+                 VALUES ($1, $2, $3, $4, $5, 'remplacement', $6, true, clock_timestamp())`,
+                [commandeId, cmd.numero_affiche ?? commandeId, retrait.texte || NOTE_CLIENT_VIDE,
+                 UTILISATEUR_SAV, cmd.crm.code, avant]
+            );
+        }
+
+        // --- Le journal ----------------------------------------------------
+        const segment = redigerNoteModification([{ action: 'ajouter', motif: ajout.type,
+            variete: ajout.variete, grammage: ajout.grammage, quantite: ajout.quantite }]).replace(/\.$/, '');
+        await journaliser(client, {
+            commandeId, commandeNumero: cmd.numero_affiche, action: 'note', motif: 'ajout_retire',
+            detail: `Ajout retiré : ${segment}${retrait.trouve ? '' : ' (déjà absent de la note client)'}`,
+        });
+        await client.query('COMMIT');
+    } catch (err) {
+        if (client) await client.query('ROLLBACK').catch(() => {});
+        console.error('[commandes] retrait d’ajout impossible :', err.message);
+        return res.status(503).json({ erreur: ecritDansWoo
+            ? 'Note client corrigée dans WooCommerce, mais le stock n’a pas pu être corrigé. Réessayez.'
+            : 'L’ajout n’a pas pu être retiré. Réessayez.' });
+    } finally {
+        client?.release();
+    }
+
+    try {
+        // --- Le stock, apres COMMIT ---------------------------------------
+        let envoye = cp;
+        const ajoutRecu = ajout.envoi_statut === 'envoye' || (await envoyerEtNoter(ajout)).envoi_statut === 'envoye';
+        if (ajoutRecu) envoye = await envoyerEtNoter(cp);
+        const commande = await lireCommandeEnrichie(commandeId);
+        commande.livraison = (await detailsLivraison([commandeId])).get(commandeId) ?? null;
+        res.json({
+            ok: true,
+            note: { modifiee: retrait.trouve, texte: retrait.texte, avant },
+            mouvements: [presenterMouvement({ ...envoye, type_annule: ajout.type })],
+            commande,
+        });
+    } catch (err) {
+        // La base est ecrite : le retrait est fait, l'etat du stock n'est pas
+        // connu (l'envoi a pu ne pas partir). L'ecran le dit.
+        console.error('[commandes] retrait d’ajout enregistré, compte rendu impossible :', err.message);
+        res.json({ ok: true, stock_a_verifier: true, note: { modifiee: retrait.trouve, texte: retrait.texte, avant },
+                   mouvements: [], commande: null });
+    }
+});
+
+/**
+ * Ce que le CRM sait de customer_note, et s'il peut s'y fier pour en
+ * retirer un segment. Rend { connue, aJour, note }.
+ *   connue  un webhook WooCommerce existe (evenements_woo, purge a 30 jours).
+ *   aJour   aucune note du panneau (genre 'ajout', woo_ok vrai ou encore
+ *           inconnu) n'est plus recente que le dernier webhook ET que le
+ *           dernier remplacement reussi : sinon n8n a ajoute une ligne que
+ *           la copie du CRM n'a pas encore.
+ */
+async function etatNoteClient(commandeId) {
+    const livraison = (await detailsLivraison([commandeId])).get(commandeId) ?? null;
+    const { rows: [d] } = await pool.query(
+        `SELECT (SELECT max(e.recu_le) FROM evenements_woo e WHERE e.commande_woo = $1) AS webhook_le,
+                (SELECT max(n.cree_le) FROM notes_commande n
+                  WHERE n.commande_id = $1 AND n.genre = 'remplacement' AND n.woo_ok = true) AS remplacement_le,
+                (SELECT max(n.cree_le) FROM notes_commande n
+                  WHERE n.commande_id = $1 AND n.genre = 'ajout' AND n.woo_ok IS DISTINCT FROM false) AS ajout_le`,
+        [commandeId]
+    );
+    const dates = [d?.webhook_le, d?.remplacement_le].filter(Boolean).map((x) => new Date(x).getTime());
+    const reference = dates.length > 0 ? Math.max(...dates) : null;
+    const aJour = !d?.ajout_le || (reference !== null && new Date(d.ajout_le).getTime() <= reference);
+    return { connue: livraison !== null, aJour, note: livraison?.note_client ?? '' };
+}
 
 // =====================================================================
 // STOCK SAV — les mouvements de stock, envoyes a la base stock_cbdoo

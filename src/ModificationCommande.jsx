@@ -8,6 +8,13 @@
 // d'ecran a valider dans l'onglet Stock. Rien ne bouge dans les lignes de
 // la commande : la liste au-dessus reste celle qui a ete payee.
 //
+// UN AJOUT DEJA ENREGISTRE SE RETIRE (15/10/2026) : sous les lignes payees,
+// chaque ajout vivant (`ajoutsEnregistres`, mouvements Stock SAV de la
+// commande, details.ajouts du serveur) a son
+// « Retirer ». Ce n'est PAS un « Enlever » : on n'ecrit pas « retirer » dans
+// la note, on efface le segment de l'ajout et on contre-passe son mouvement
+// (POST /api/commandes/:id/retirer-ajout).
+//
 // UN UUID PAR SAISIE, garde jusqu'au succes complet : « Réessayer » apres
 // un echec (Woo ou stock) repart avec le meme uuid, le serveur ne recree
 // rien et ne refait que ce qui a echoue. Pas de doublon, rien de
@@ -18,7 +25,7 @@
 
 import { useState } from 'react';
 import { C, font, mono } from './palette.js';
-import { modifierCommande } from './api.js';
+import { modifierCommande, retirerAjout } from './api.js';
 import { nomProduitAffiche } from './format.js';
 import { decouperProduit, redigerNoteModification } from '../composition-commande.js';
 import { sansMarqueCadeau } from '../mouvements-stock.js';
@@ -50,7 +57,8 @@ function produitsDeLaCommande(lignes) {
     });
 }
 
-export default function ModificationCommande({ commande, catalogue, surEnregistre, surErreurDonnees }) {
+export default function ModificationCommande({ commande, catalogue, ajoutsEnregistres = [], surEnregistre,
+                                               surAjoutRetire, surErreurDonnees }) {
     // Partie 0 : non validee ou en attente = la note seule. Aucune ligne
     // de produit a l'ecran, le message court a la place ; le serveur
     // refuse de toute facon.
@@ -58,7 +66,8 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
     const produits = noteSeule ? [] : produitsDeLaCommande(commande.lignes);
     // { [cle]: quantite a enlever } — absent = pas enleve.
     const [retraits, setRetraits] = useState({});
-    // Les ajouts : { id, variete, grammage, quantite, motif, recherche }.
+    // Les ajouts : { id, variete, grammage, quantite (toujours 1 ici),
+    // motif, recherche, libre } — voir ChoixProduits, grammesLibres.
     const [ajouts, setAjouts] = useState([]);
     const [commentaire, setCommentaire] = useState('');
     const [uuid, setUuid] = useState(nouvelUuid);
@@ -66,6 +75,15 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
     const [erreur, setErreur] = useState(null);
     // Le resultat du dernier enregistrement : { note, mouvements, deja }.
     const [resultat, setResultat] = useState(null);
+    // Les ajouts deja enregistres (15/10/2026) : l'id du mouvement en
+    // confirmation, ce que le dernier retrait a donne ({ ok, texte }), et
+    // les ids deja retires, caches tout de suite sans attendre le
+    // rechargement du parent (un second clic ferait un 409).
+    const [aRetirer, setARetirer] = useState(null);
+    const [retraitEnCours, setRetraitEnCours] = useState(false);
+    const [retrait, setRetrait] = useState(null);
+    const [retires, setRetires] = useState([]);
+    const ajoutsVisibles = ajoutsEnregistres.filter((a) => !retires.includes(a.id));
 
     // --- Ce qui part au serveur, et la note qu'il redigera ----------------
     const lignes = [];
@@ -116,9 +134,49 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
             }
         } catch (err) {
             if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            if (err.donnees?.saisie_close) {
+                // Une ligne de cette saisie a ete retiree ailleurs (autre
+                // onglet, « Annuler » dans Stock SAV) : elle ne repartira
+                // plus. Formulaire vide, nouvel uuid, sinon chaque essai
+                // retomberait sur le meme refus.
+                setResultat(null);
+                setRetraits({}); setAjouts([]); setCommentaire(''); setUuid(nouvelUuid());
+            }
             setErreur(err.message || 'Non enregistré. Votre saisie est conservée.');
         } finally {
             setEnCours(false);
+        }
+    }
+
+    // RETIRER UN AJOUT (15/10/2026) : le segment part de la note client, le
+    // mouvement est contre-passe. Le parent recharge : la ligne disparait.
+    async function retirer(a) {
+        if (retraitEnCours) return;
+        setRetraitEnCours(true);
+        setRetrait(null);
+        try {
+            const r = await retirerAjout(commande.id, a.id);
+            const cp = r.mouvements?.[0];
+            const produit = `${a.variete} ${a.grammes} g`;
+            setRetires((d) => [...d, a.id]);
+            if (r.stock_a_verifier) {
+                setRetrait({ ok: false, texte: `Retiré : ${produit}, mais l’envoi au stock n’est pas confirmé (voir Stock SAV)` });
+            } else if (cp && cp.envoi_statut !== 'envoye') {
+                // Sans erreur : l'ajout lui-meme n'est jamais arrive au stock,
+                // sa contre-passation attend derriere lui.
+                setRetrait({ ok: false, texte: cp.envoi_erreur
+                    ? `Stock : ${produit}, ${cp.envoi_erreur} (Renvoyer dans Stock SAV)`
+                    : `Stock : ${produit}, l’ajout n’est jamais arrivé au stock. Dans Stock SAV : Renvoyer l’ajout, puis sa contre-passation` });
+            } else {
+                setRetrait({ ok: true, texte: `Retiré : ${produit}${r.note?.modifiee ? '' : ' · déjà absent de la note client'}` });
+            }
+            surAjoutRetire?.(r);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setRetrait({ ok: false, texte: err.message || 'Non retiré. Réessayez.' });
+        } finally {
+            setRetraitEnCours(false);
+            setARetirer(null);
         }
     }
 
@@ -152,11 +210,49 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
                 );
             })}
 
+            {/* LES AJOUTS DEJA ENREGISTRES (15/10/2026, Jay sur 459149) : ce
+                que le CRM a mis dans le colis en plus des lignes payees.
+                « Retirer » enleve leur segment de la note client et
+                contre-passe leur mouvement. Deux temps, comme « Annuler »
+                dans Stock SAV : le geste corrige le stock. Affiches meme en
+                note seule : une commande annulee apres coup doit pouvoir
+                rendre ses grammes. */}
+            {ajoutsVisibles.map((a) => {
+                // Un ajout de la saisie restee en echec juste au-dessus : sa
+                // note n'est peut-etre pas chez Woo, et la retirer fermerait
+                // la saisie pour ses autres lignes. « Réessayer » d'abord.
+                const enSuspens = echecs.length > 0 && (resultat?.mouvements ?? []).some((m) => m.id === a.id);
+                return (
+                    <div key={a.id} style={styles.ligne}>
+                        <span style={styles.produit}>
+                            {a.variete} {a.grammes}g <span style={styles.ajoute}>{a.type_libelle}</span>
+                        </span>
+                        {aRetirer === a.id
+                            ? <span style={styles.confirmation}>
+                                Retirer ?
+                                <button type="button" disabled={retraitEnCours || enCours} onClick={() => retirer(a)}
+                                    style={{ ...styles.pastille, ...styles.pastilleRouge }}>
+                                    {retraitEnCours ? 'Retrait…' : 'Oui'}
+                                </button>
+                                <button type="button" disabled={retraitEnCours} onClick={() => setARetirer(null)}
+                                    style={styles.pastille}>Non</button>
+                              </span>
+                            : <button type="button" disabled={enCours || retraitEnCours || enSuspens}
+                                onClick={() => { setRetrait(null); setARetirer(a.id); }}
+                                style={styles.pastille}>Retirer</button>}
+                        {enSuspens && <span style={styles.raison}>Réessayer d’abord</span>}
+                    </div>
+                );
+            })}
+            {retrait && <div style={retrait.ok ? styles.ok : styles.erreur}>{retrait.texte}</div>}
+
             {/* Les ajouts, depuis le catalogue (ChoixProduits : le meme
-                composant que Renvoi et Retour). */}
+                composant que Renvoi et Retour), en GRAMMES LIBRES
+                (07/10/2026) : un produit, un nombre de grammes, un motif.
+                « Ajouter 20 g SNOW WHITE », jamais « 15 × 1 g ». */}
             {!noteSeule && (
                 <ChoixProduits catalogue={catalogue} lignes={ajouts} surChanger={setAjouts}
-                    motifs={MOTIFS_AJOUT} motifDefaut="cadeau_ajout" desactive={enCours} />
+                    motifs={MOTIFS_AJOUT} motifDefaut="cadeau_ajout" desactive={enCours} grammesLibres />
             )}
 
             <textarea value={commentaire} rows={1} maxLength={1000} disabled={enCours}
@@ -167,8 +263,8 @@ export default function ModificationCommande({ commande, catalogue, surEnregistr
             {note && <div style={styles.note}>{note}</div>}
 
             <div style={styles.actions}>
-                <button type="submit" disabled={!pret || enCours}
-                    style={{ ...styles.bouton, ...(!pret || enCours ? styles.boutonInactif : null) }}>
+                <button type="submit" disabled={!pret || enCours || retraitEnCours}
+                    style={{ ...styles.bouton, ...(!pret || enCours || retraitEnCours ? styles.boutonInactif : null) }}>
                     {enCours ? 'Enregistrement…' : (erreur || echecs.length) ? 'Réessayer' : 'Enregistrer'}
                 </button>
                 {raison && !enCours && <span style={styles.raison}>{raison}</span>}
@@ -197,6 +293,8 @@ const styles = {
         border: `1px solid ${C.sageLine}`, borderRadius: 999, padding: '4px 11px', cursor: 'pointer',
     },
     pastilleRouge: { background: C.red, borderColor: C.red, color: '#FFFFFF' },
+    ajoute: { font: `600 11.5px ${font}`, color: C.amber, background: C.amberBg, borderRadius: 999, padding: '2px 8px', marginLeft: 6 },
+    confirmation: { display: 'inline-flex', gap: 6, alignItems: 'center', font: `600 13px ${font}`, color: C.ink },
     nombre: {
         width: 56, font: `14px ${mono}`, padding: '5px 8px', textAlign: 'right',
         border: `1px solid ${C.sageLine}`, borderRadius: 8, background: C.card,
