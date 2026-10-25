@@ -1312,3 +1312,279 @@ SELECT c.numero_suivi, c.relais_depuis
 
 (c) Executer une fois le workflow a la main et lire le nombre d'items du
 noeud 3.
+
+---
+
+## Correctif du 25/10/2026 au soir — le depot au relais : code AARREL, libelle dans labelLong
+
+**Le releve reel** (Karol, `timelineCompany` sur le colis relais de la
+commande 457916) a montre que le depot au point de retrait n'etait
+JAMAIS lu :
+
+| Champ | Reel | Ce que le code lisait |
+|---|---|---|
+| code du depot | `AARREL` (« Votre Colissimo vous attend dans votre point de retrait... », 2026-10-05T16:16) | `MD2`, suppose de memoire |
+| code du retrait | `LIVCFM` (« Votre colis est livre. », 2026-10-07T18:28) | — (le step 5 decide, inchange) |
+| libelle | `event[].labelLong` | `label`, `eventLabel`, `message` : `label` est toujours null |
+| point de retrait | `parcel.removalPoint` : objet pour un envoi relais, null sinon | non lu |
+
+Autres codes vus : PCHMQT, DEPSIO, PCHTRI, PCHIND, AARCFM, PRELIV. Les
+dates sans fuseau sont l'heure de Paris (18:28 = 18:28 La Poste) : le
+`AT TIME ZONE 'Europe/Paris'` des requetes est juste. Consequence :
+`relais_depuis` n'a jamais ete pose, et `dernier_label` est reste vide.
+
+**Ce qui change, trois noeuds.**
+
+- **Noeud 5 « Lire la timeline Colissimo »** — le code ENTIER est celui du
+  JSON du depot (noeud du meme nom) :
+  - libelle = `labelLong`, puis `label`, `eventLabel`, `message` en repli ;
+  - `CODES_RELAIS = ['AARREL', 'MD2']`. Le CODE decide ; le libelle n'est
+    un filet que si AUCUN evenement ne porte un de ces codes, et il exige
+    « vous attend » ET « retrait » (depuis qu'on lit labelLong, « point de
+    retrait » seul attraperait PRELIV, « sera livre dans votre point de
+    retrait ») ;
+  - `relais_le` = date du PREMIER depot, calculee a chaque reponse, colis
+    retire compris (LIVCFM en dernier) ;
+  - le dernier evenement est choisi PAR SA DATE, plus par sa position :
+    l'ordre du tableau n'est pas documente ;
+  - `parcel.removalPoint` sert de TEMOIN (il ne date rien) : un envoi en
+    point de retrait que Colissimo dit au relais ou retire (step 4 ou 5
+    actif) sans depot reconnu est ecrit dans le journal de l'execution,
+    avec ses codes — c'est la que se lirait un nouveau code de depot.
+- **Noeud 6 « Ecrire le colis »** — deux changements :
+  - **Query Parameters EN TABLEAU** (obligatoire en meme temps que le
+    noeud 5) : `$6` porte maintenant labelLong, qui peut contenir une
+    virgule ; la forme « a, b, c » le couperait et decalerait tous les
+    parametres (meme piege que le libelle NA de Chronopost, voir
+    infra/n8n-colis-polling.md, C.2) ;
+  - un colis DEJA `livre` sans `relais_depuis` le recoit ; sur une telle
+    ligne seuls `relais_depuis`, le dernier evenement et
+    `dernier_check_le` bougent — ni statut, ni `livre_le`, jamais un code
+    d'erreur. `dernier_label` n'est plus jamais NULL apres un passage
+    (`(relu sans libellé)` si la reponse n'en a pas).
+- **Noeud 3 « Colis colissimo a verifier »** — branche (f) : les colis
+  relais retires AVANT ce correctif (`livre`, ou restes `en_cours` d'une
+  commande passee `lpc_delivered`), sans `relais_depuis`, sont relus UNE
+  fois. `dernier_label IS NULL` les designe exactement : le nouveau code
+  ecrit labelLong. Commandes de moins de 35 jours ; ils comptent dans « le
+  reste », pas dans les 20 places des colis en attente de retrait.
+
+**Ce qui ne change pas.** Le critere de livraison (step 5 actif avec
+date), les deux autres noeuds Postgres, le noeud HTTP.
+
+**Noeud 6 — Query Parameters, en Expression :**
+
+```
+{{ [ $json.colis_id, $json.livre_le, $json.expedie_le, $json.dernier_le, $json.code, $json.label, $json.erreur, $json.relais_le ] }}
+```
+
+**Noeud 6 — requete REMPLACEE par :**
+
+```sql
+-- CORRECTIF DU 05/10/2026 : la LIGNE COLIS d'abord (un numero = une
+-- ligne), la commande ensuite (noeud suivant).
+--   $1 colis_id   $2 livre_le   $3 expedie_le   $4 dernier_le
+--   $5 code       $6 label      $7 erreur       $8 relais_le (031)
+-- Query Parameters EN TABLEAU (25/10/2026) : $6 porte desormais labelLong,
+-- qui peut contenir une virgule ; la forme « a, b, c » le couperait et
+-- decalerait tous les parametres.
+-- Les dates Colissimo N'ONT PAS DE FUSEAU (« 2026-08-18T15:03:09.994 ») :
+-- `::timestamp AT TIME ZONE 'Europe/Paris'`, JAMAIS `::timestamptz`
+-- (la session n8n est en UTC : deux heures de trop en ete).
+--
+-- CORRECTIF DU 25/10/2026 : UN COLIS DEJA 'livre' (retire) RECOIT SON
+-- relais_depuis s'il ne l'a pas — avant ce jour, le code de depot AARREL
+-- n'etait pas reconnu. Sur une telle ligne, SEULS relais_depuis, le
+-- dernier evenement (code, libelle, date — jamais un code d'erreur) et
+-- dernier_check_le bougent : ni statut, ni livre_le. `statut` ci-dessous
+-- est la valeur AVANT l'UPDATE.
+UPDATE colis
+   SET statut = CASE
+           WHEN statut <> 'en_cours' THEN statut
+           WHEN $2::text IS NOT NULL THEN 'livre'
+           -- 104, 105, 107, 108 : ce colis ne repondra jamais. Clos, avec le
+           -- code en dernier_code : plus jamais interroge, visible au survol.
+           WHEN $7::text IS NOT NULL THEN 'clos'
+           ELSE statut
+       END,
+       livre_le = CASE WHEN statut = 'en_cours' AND $2::text IS NOT NULL
+                       THEN $2::timestamp AT TIME ZONE 'Europe/Paris'
+                       ELSE livre_le END,
+       -- Le premier scan, pose une fois, jamais reecrit.
+       expedie_le = COALESCE(expedie_le,
+                             CASE WHEN $3::text IS NOT NULL
+                                  THEN $3::timestamp AT TIME ZONE 'Europe/Paris' END),
+       dernier_evenement_le = CASE WHEN $4::text IS NOT NULL
+                                   THEN $4::timestamp AT TIME ZONE 'Europe/Paris'
+                                   ELSE dernier_evenement_le END,
+       -- Le depot au point de retrait (031), pose une fois, jamais reecrit
+       -- — y compris sur un colis deja retire (25/10/2026).
+       relais_depuis = COALESCE(relais_depuis,
+                                CASE WHEN $8::text IS NOT NULL
+                                     THEN $8::timestamp AT TIME ZONE 'Europe/Paris' END),
+       -- Un code d'erreur ne s'ecrit que sur un colis en cours.
+       dernier_code  = COALESCE(CASE WHEN statut = 'en_cours' THEN $7::text END, $5::text, dernier_code),
+       -- Jamais NULL apres un passage (25/10/2026) : dernier_label NULL
+       -- designe un colis lu avec l'ancien code (relecture (f) du noeud
+       -- « Colis colissimo a verifier ») ; une reponse sans libelle laisse
+       -- donc une marque, sinon le colis serait relu a chaque passage.
+       dernier_label = COALESCE(CASE WHEN statut = 'en_cours' AND $7::text IS NOT NULL
+                                     THEN 'Colissimo : code ' || $7::text END,
+                                $6::text, dernier_label, '(relu sans libellé)'),
+       -- « J'ai regarde » : pose a chaque reponse, livraison ou non.
+       dernier_check_le = now(),
+       -- maj_le ne bouge que si une donnee metier change.
+       maj_le = CASE WHEN (statut = 'en_cours'
+                           AND ($2::text IS NOT NULL OR $3::text IS NOT NULL OR $5::text IS NOT NULL OR $7::text IS NOT NULL))
+                       OR ($8::text IS NOT NULL AND relais_depuis IS NULL)
+                     THEN now() ELSE maj_le END
+ WHERE id = $1
+   -- Une livraison n'est jamais reecrite, un colis clos n'est pas rouvert.
+   -- Seule exception : le depot manquant d'un colis retire (25/10/2026).
+   AND (statut = 'en_cours' OR (statut = 'livre' AND relais_depuis IS NULL))
+RETURNING id, commande_id, numero_suivi, statut, livre_le, expedie_le, relais_depuis, dernier_code;
+```
+
+**Noeud 3 — requete REMPLACEE par** (borne `DATE-DE-MISE-EN-SERVICE` a
+substituer, meme valeur qu'avant) :
+
+```sql
+-- CORRECTIF DU 05/10/2026 (partie A) : les LIGNES COLIS, pas la vue.
+-- Chaque numero Colissimo connu (noeud precedent) est interroge tant que
+-- sa ligne est en_cours — commande completed, lpc_transit ou
+-- lpc_anomaly, de moins de 35 jours. `completed` sans lpc_* est
+-- exactement le cas du plugin bloque sur une etiquette reimprimee.
+-- Ce noeud est en « Execute Once » : une seule selection par passage,
+-- quel que soit le nombre de lignes rendues par le noeud precedent.
+--
+-- CORRECTIF DU 25/10/2026 — DEUX GARDE-FOUS SUR LES COLIS AU RELAIS :
+--   (d) 20 PLACES SUR 40 AU PLUS pour les colis en attente de retrait
+--       (relais_depuis pose, retire_le vide), interroges a chaque passage :
+--       sans plafond propre, une vingtaine de colis non retires suffisait a
+--       affamer les autres verifications (completed bloques, lpc_transit
+--       domicile, anomalies). Au-dela de 20, ils tournent : le moins
+--       recemment verifie d'abord.
+--   (e) PLUS AUCUN APPEL 16 JOURS APRES relais_depuis : Colissimo renvoie
+--       le colis a l'expediteur a 14 jours de garde, il n'y a plus de
+--       retrait a attraper. La vue dit deja « non confirmé » a 14 j
+--       (JOURS_RELAIS_NON_CONFIRME) ; 16 = 14 + 2 jours de marge pour un
+--       retrait du dernier jour. Ce garde-fou vaut pour TOUTES les
+--       branches ci-dessous (completed, lpc_anomaly compris).
+--   (f) 25/10/2026 au soir : relecture UNIQUE des colis relais retires
+--       avant que le code de depot AARREL soit reconnu, pour leur
+--       relais_depuis. Ils comptent dans « le reste », pas dans les 20.
+WITH candidats AS (
+    SELECT c.id AS colis_id, c.commande_id, c.numero_suivi, cmd.statut AS statut_woo,
+           -- EN ATTENTE DE RETRAIT : le groupe plafonne a 20 (d).
+           (c.relais_depuis IS NOT NULL AND c.retire_le IS NULL) AS attente_retrait,
+           c.dernier_check_le, cmd.date_commande
+      FROM colis c
+      JOIN commandes cmd ON cmd.id = c.commande_id
+      -- POINT RELAIS (031, 05/10/2026 au soir) : la meta LPC
+      -- lpc_forced_shipping_address_on_relay (posee par le plugin quand le
+      -- client a choisi un point de retrait), ou le libelle « relais » du mode
+      -- de livraison. Meme test que vue_colis.
+      CROSS JOIN LATERAL (
+          SELECT (cmd.mode_livraison ILIKE '%relais%'
+                  OR EXISTS (SELECT 1 FROM evenements_woo e
+                              WHERE e.commande_woo = cmd.id
+                                AND COALESCE(lower(trim(jsonb_path_query_first(e.payload,
+                                        '$.meta_data[*] ? (@.key == "lpc_forced_shipping_address_on_relay").value') #>> '{}')), '')
+                                    NOT IN ('', '0', 'false', 'no', 'null'))) AS relais
+      ) r
+     WHERE c.transporteur = 'colissimo'
+       AND cmd.date_commande > now() - interval '35 days'
+       -- La borne de mise en service (b), meme valeur que le noeud precedent.
+       AND cmd.date_commande >= 'DATE-DE-MISE-EN-SERVICE'
+       -- (e) 16 JOURS APRES LE DEPOT AU RELAIS, PLUS JAMAIS : le colis est
+       -- reparti chez l'expediteur (garde de 14 j). Toutes branches.
+       AND (c.relais_depuis IS NULL OR c.relais_depuis > now() - interval '16 days')
+       AND (
+        (c.statut = 'en_cours'
+         -- PAS lpc_delivered (a, 05/10/2026) : quand le plugin dit livre, la vue
+         -- le dit aussi (migrations 029 / 031 : chez Colissimo, livre EST le
+         -- retrait, meme en point relais) et la tache de livraison la lit. Les
+         -- interroger couterait un appel par livraison du mois et repousserait
+         -- les vraies lignes derriere le plafond.
+         AND cmd.statut IN ('completed', 'lpc_transit', 'lpc_anomaly')
+         AND (
+            -- AU POINT DE RETRAIT ET PAS RETIRE (031) : A CHAQUE PASSAGE, pour
+            -- attraper le retrait (step 5 de la timeline). Le webhook
+            -- lpc_delivered le dira aussi, mais pas si le plugin suit une
+            -- autre etiquette. S'arrete au retrait (ligne livre, commande
+            -- lpc_delivered, ou clic « Retiré » de Jay), ou 16 jours apres le
+            -- depot (e).
+            (c.relais_depuis IS NOT NULL AND c.retire_le IS NULL)
+         -- ON N'INTERROGE PAS UN COLIS FRAIS.
+         -- lpc_transit, POINT RELAIS : 2 jours apres l'expedition (031) — c'est
+         -- la seule facon de connaitre la date du depot au relais (l'evenement
+         -- « vous attend dans votre point de retrait »), le plugin ne la dit
+         -- pas. Puis a chaque passage (ligne ci-dessus).
+         OR (cmd.statut = 'lpc_transit' AND r.relais
+             AND COALESCE(c.expedie_le, cmd.date_commande) < now() - interval '2 days')
+         -- lpc_transit, DOMICILE : 5 jours apres l'expedition — valeur MESUREE
+         -- le 21/08/2026 (p90 = 4 j 02:44), ne pas l'abaisser : le webhook
+         -- lpc_delivered fera le travail gratuitement.
+         OR (cmd.statut = 'lpc_transit' AND NOT r.relais
+             AND COALESCE(c.expedie_le, cmd.date_commande) < now() - interval '5 days')
+         -- completed sans lpc_* : 2 jours apres la commande — le plugin n'a pas
+         -- bascule le statut a l'expedition, il ne basculera peut-etre jamais
+         -- (etiquette reimprimee) ; attendre 5 jours, c'est 5 jours de fausse
+         -- alerte « Retard expedition ».
+         OR (cmd.statut = 'completed'
+             AND cmd.date_commande < now() - interval '2 days')
+         -- lpc_anomaly : tout de suite — le plugin a parle, on confirme la
+         -- ligne colis et on apprend quel numero.
+         OR cmd.statut = 'lpc_anomaly'
+         )
+        )
+        -- (f) LE DEPOT MANQUANT D'UN COLIS RETIRE, RELU UNE FOIS (25/10/2026).
+        -- Jusqu'a ce jour le code de depot AARREL n'etait pas reconnu, et le
+        -- libelle (labelLong) n'etait pas lu : un colis relais retire n'a
+        -- pas de relais_depuis. dernier_label IS NULL designe exactement les
+        -- colis lus avec l'ancien code — le nouveau ecrit labelLong — : une
+        -- seule relecture, puis plus jamais. Deux cas, commande point
+        -- relais seulement : la ligne est 'livre' (retrait lu dans la
+        -- timeline), ou elle est restee en_cours parce que le plugin a dit
+        -- lpc_delivered entre deux passages (la selection ci-dessus ne
+        -- l'interroge plus) — la relecture la passe alors 'livre' avec la
+        -- date du retrait. Commandes de moins de 35 jours, comme le reste.
+        OR (r.relais AND c.relais_depuis IS NULL AND c.dernier_label IS NULL
+            AND (c.statut = 'livre' OR (c.statut = 'en_cours' AND cmd.statut = 'lpc_delivered')))
+       )
+), ranges AS (
+    -- Le rang DANS SON GROUPE (en attente de retrait / le reste), dans
+    -- l'ordre de passage : jamais interroge, puis le plus anciennement
+    -- verifie ; a egalite les commandes les plus RECENTES d'abord (c).
+    SELECT k.*,
+           row_number() OVER (PARTITION BY k.attente_retrait
+                              ORDER BY k.dernier_check_le NULLS FIRST, k.date_commande DESC, k.colis_id) AS rang
+      FROM candidats k
+)
+SELECT colis_id, commande_id, numero_suivi, statut_woo
+  FROM ranges
+ -- (d) *** 20 PLACES AU PLUS POUR LES COLIS EN ATTENTE DE RETRAIT. *** Les
+ -- autres prennent le reste — et les 40 si aucun colis n'attend au relais.
+ WHERE NOT attente_retrait OR rang <= 20
+ -- Les colis au relais d'abord (ils ont ete interroges au passage
+ -- precedent, l'ordre par dernier_check_le les mettrait derniers) — leurs
+ -- 20 places au plus sont deja comptees au-dessus ; puis le reste, dans
+ -- l'ordre de son rang.
+ ORDER BY attente_retrait DESC, rang
+ -- *** LE PLAFOND DUR. *** Une ligne = un appel. 40 x 2 passages = 80
+ -- appels par jour au maximum absolu, quoi qu'il arrive en amont.
+ LIMIT 40;
+```
+
+**Verifier.** Apres le premier passage :
+
+```
+SELECT c.numero_suivi, c.statut, c.relais_depuis, c.livre_le, c.dernier_code, c.dernier_label
+  FROM colis c WHERE c.transporteur = 'colissimo' AND c.relais_depuis IS NOT NULL
+ ORDER BY c.relais_depuis DESC;
+```
+
+Le colis de la 457916 doit avoir `relais_depuis` = 05/10 16:16 (heure de
+Paris) et `livre_le` = 07/10 18:28. Et plus aucun `dernier_label` NULL sur
+les colis interroges depuis :
+`SELECT count(*) FROM colis WHERE transporteur = 'colissimo' AND dernier_label IS NULL AND dernier_check_le > '<heure du collage>';` → 0.

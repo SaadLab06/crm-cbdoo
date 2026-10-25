@@ -52,6 +52,36 @@ const reponse = (numero, steps, ev) => ({
     parcel: { parcelNumber: numero, step: steps, ...(ev ? { event: { code: ev } } : {}) },
 });
 
+// La reponse reelle du 25/10/2026, anonymisee (voir le cas « REEL »).
+function reponseReelle(numero, inverse, { retire = true, sansDepot = false } = {}) {
+    const ev = (code, date, labelLong) => ({ code, date, label: null, labelLong });
+    const evenements = [
+        ev('PCHMQT', '2026-10-03T11:02:00.000', 'Votre colis est en preparation chez l expediteur.'),
+        ev('DEPSIO', '2026-10-03T19:40:00.000', 'Votre colis a ete depose.'),
+        ev('PCHTRI', '2026-10-04T02:15:00.000', 'Votre colis est en cours d acheminement.'),
+        ev('PCHIND', '2026-10-04T23:50:00.000', 'Votre colis est en cours d acheminement.'),
+        ev('AARCFM', '2026-10-05T07:30:00.000', 'Votre colis est arrive sur son site de distribution.'),
+        ev('PRELIV', '2026-10-05T09:10:00.000', 'Votre colis sera livre dans votre point de retrait.'),
+        ...(sansDepot ? [] : [ev('AARREL', '2026-10-05T16:16:00.000',
+            'Votre Colissimo vous attend dans votre point de retrait. Il y est conserve 10 jours.')]),
+        ...(retire ? [ev('LIVCFM', '2026-10-07T18:28:00.000', 'Votre colis est livré.')] : []),
+    ];
+    const pas = (i, status, labelShort, date) => ({ status, labelShort, ...(date ? { date } : {}) });
+    return {
+        lang: 'fr_FR',
+        status: [{ code: '0', message: 'OK' }],
+        parcel: {
+            parcelNumber: numero,
+            removalPoint: { name: 'RELAIS ANONYME', zipCode: '00000' },
+            step: [pas(0, A, 'Votre colis a ete pris en charge'), pas(1, A, 'Votre colis est en preparation', '2026-10-03T11:02:00.000'),
+                   pas(2, A, 'Votre colis est en cours d acheminement'), pas(3, A, 'Votre colis est arrive'),
+                   pas(4, A, 'Votre Colissimo vous attend dans votre point de retrait'),
+                   retire ? pas(5, A, 'Votre Colissimo a ete retire', '2026-10-07T18:28:00.000') : pas(5, I, 'Votre Colissimo a ete retire')],
+            event: inverse ? [...evenements].reverse() : evenements,
+        },
+    };
+}
+
 const cas = [
     ['451238 LIVREE (le cas qui compte)', reponse('6C21166344180', [
         etape(0, A), etape(1, A, '2026-08-16T09:00:00.000'), etape(2, A),
@@ -88,6 +118,18 @@ const cas = [
                 { code: 'MD2', date: '2026-10-05T14:19:00.000', label: 'Votre Colissimo est mis à disposition dans votre point de retrait' },
                 { code: 'DI1', date: '2026-10-05T15:16:00.000', label: 'Votre Colissimo a été retiré' },
             ] } }],
+    // REPONSE REELLE (25/10/2026), ANONYMISEE : colis relais de la commande
+    // 457916. REELS : les codes, AARREL (« vous attend dans votre point de
+    // retrait », 2026-10-05T16:16) et LIVCFM (« Votre colis est livre. »,
+    // 2026-10-07T18:28), le texte dans labelLong et label a null,
+    // removalPoint objet, step[4] sans date et step[5] « retire » date.
+    // INVENTES : le numero, le point de retrait, les dates et libelles des
+    // autres evenements (PCHMQT, DEPSIO, PCHTRI, PCHIND, PRELIV, AARCFM),
+    // et l'ORDRE du tableau — d'ou la meme reponse dans les deux ordres.
+    ['REEL relais retire (ordre chrono)', reponseReelle('9M00000000016', false)],
+    ['REEL relais retire (ordre inverse)', reponseReelle('9M00000000017', true)],
+    ['REEL relais au point, pas retire', reponseReelle('9M00000000018', false, { retire: false })],
+    ['removalPoint, step 4 actif, sans AARREL', reponseReelle('9M00000000019', false, { retire: false, sansDepot: true })],
     ['erreur terminale 105', { lang:'fr_FR', status:[{code:'105'}], parcel:{} }],
     ['code inattendu 999', { lang:'fr_FR', status:[{code:'999'}], parcel:{} }],
     ['parcel ABSENT (le crash d avant)', { lang:'fr_FR', status:[{code:'0'}] }],
@@ -100,6 +142,10 @@ const entrees = [
     { json: { commande_id: '450938', numero_suivi: '9M01407584834' } },
     { json: { commande_id: 'R1',     numero_suivi: 'CG037244638FR', colis_id: 71 } },
     { json: { commande_id: 'R2',     numero_suivi: 'CG037247308FR', colis_id: 72 } },
+    { json: { commande_id: 'R3',     numero_suivi: '9M00000000016', colis_id: 73 } },
+    { json: { commande_id: 'R4',     numero_suivi: '9M00000000017', colis_id: 74 } },
+    { json: { commande_id: 'R5',     numero_suivi: '9M00000000018', colis_id: 75 } },
+    { json: { commande_id: 'R6',     numero_suivi: '9M00000000019', colis_id: 76 } },
     { json: { commande_id: 'C104',   numero_suivi: 'X1' } },
     { json: { commande_id: 'C999',   numero_suivi: 'X2' } },
     { json: { commande_id: 'CVIDE',  numero_suivi: 'X3' } },
@@ -119,3 +165,39 @@ console.log('\n--- SORTIE : ' + sortie.length + ' items pour ' + cas.length + ' 
 sortie.forEach((o, i) => {
     console.log('  ' + cas[i][0].padEnd(38) + ' -> ' + JSON.stringify(o.json));
 });
+
+// --- ASSERTIONS (25/10/2026) -------------------------------------------
+// Jusqu'ici ce banc AFFICHAIT sans rien verifier : il passait meme quand
+// le code ne lisait pas le depot (label au lieu de labelLong, code AARREL
+// inconnu). Desormais il echoue.
+const par = (colisId) => sortie.find((o) => o.json.colis_id === colisId)?.json ?? {};
+const parCommande = (id) => sortie.find((o) => o.json.commande_id === id)?.json ?? {};
+const DEPOT = '2026-10-05T16:16:00.000', RETRAIT = '2026-10-07T18:28:00.000';
+const t = [
+    ['un item par entree', sortie.length === cas.length],
+    ['451238 : livre le 18/08 15:03, pas de relais', parCommande('451238').livre_le === '2026-08-18T15:03:09.994'
+        && parCommande('451238').relais_le === null],
+    ['REEL retire : relais_le = AARREL (depot), meme si LIVCFM est le dernier', par(73).relais_le === DEPOT],
+    ['REEL retire : livre_le = step 5 (retrait)', par(73).livre_le === RETRAIT],
+    ['REEL retire : dernier evenement LIVCFM, libelle lu dans labelLong', par(73).code === 'LIVCFM'
+        && par(73).label === 'Votre colis est livré.'],
+    ['REEL retire : expedie_le = premier evenement', par(73).expedie_le === '2026-10-03T11:02:00.000'],
+    ['REEL ordre inverse : memes depot, retrait, dernier evenement', par(74).relais_le === DEPOT
+        && par(74).livre_le === RETRAIT && par(74).code === 'LIVCFM' && par(74).dernier_le === RETRAIT],
+    ['REEL au point de retrait, pas retire : relais_le pose, pas de livre_le', par(75).relais_le === DEPOT
+        && par(75).livre_le === null && par(75).code === 'AARREL'],
+    ['PRELIV (« ... dans votre point de retrait ») n est jamais pris pour le depot', par(76).relais_le === null],
+    ['removalPoint sans depot reconnu : signale dans le journal',
+        journal.some((l) => String(l).includes('Point de retrait SANS depot reconnu pour 9M00000000019'))],
+    ['removalPoint avec depot reconnu : rien a signaler',
+        !journal.some((l) => /SANS depot reconnu pour 9M0000000001[678]/.test(String(l)))],
+    ['ancien cas relais par libelle (sans code connu) : depot 10:41', parCommande('R1').relais_le === '2026-10-05T10:41:00.000'],
+    ['ancien cas MD2 : depot 14:19, retrait 15:16', parCommande('R2').relais_le === '2026-10-05T14:19:00.000'
+        && parCommande('R2').livre_le === '2026-10-05T15:16:00.000'],
+    ['erreur 105 : erreur posee', parCommande('C104').erreur === '105'],
+];
+console.log('\n--- ASSERTIONS ---');
+let ok = true;
+for (const [nom, vrai] of t) { if (!vrai) ok = false; console.log('  ' + (vrai ? 'OK  ' : 'ECHEC ') + nom); }
+if (ok) console.log('TOUT PASSE');
+process.exit(ok ? 0 : 1);
