@@ -2637,6 +2637,11 @@ app.get('/api/retours', exigerSession, async (req, res) => {
                     r.commande_id, o.numero_affiche AS commande_numero,
                     r.transporteur, r.tracking, r.produit, r.motif, r.statut,
                     r.date_retour, r.cree_le, r.lignes, r.recu_le,
+                    -- Le renvoi cree par « Renvoyer » (25/10/2026) : son uuid
+                    -- est derive de l'id du retour (src/Retours.jsx).
+                    (SELECT rv.id FROM renvois rv
+                      WHERE rv.uuid = ('00000000-0000-4000-8000-' || lpad(to_hex(r.id), 12, '0'))::uuid)
+                        AS renvoi_id,
                     (SELECT count(*)::int FROM mouvements_sav m
                       WHERE m.retour_id = r.id AND m.type <> '${TYPE_CONTRE_PASSATION}'
                         AND NOT EXISTS (SELECT 1 FROM mouvements_sav cp WHERE cp.annule_uuid = m.uuid))
@@ -5103,6 +5108,7 @@ app.get('/api/commandes/a-traiter', exigerSession, async (req, res) => {
                     o.statut, o.primo, o.paiement, o.transporteur, o.mode_livraison,
                     o.tracking, o.total_cts, o.pays,
                     o.client_id, c.nom AS client_nom, c.telephone AS client_telephone,
+                    o.suivi_ecarte_le,
                     COALESCE(
                         (SELECT json_agg(json_build_object('ligne_id', l.id,
                                                            'produit', l.produit,
@@ -5122,8 +5128,12 @@ app.get('/api/commandes/a-traiter', exigerSession, async (req, res) => {
             .filter((o) => o.crm.code === 'a_valider')
             .sort((a, b) => (b.crm.avant_heure_limite ? 1 : 0) - (a.crm.avant_heure_limite ? 1 : 0)
                 || new Date(a.date_paiement ?? a.date_commande) - new Date(b.date_paiement ?? b.date_commande));
+        // Une expedition en retard BARREE dans l'onglet Transporteur (25/10/2026,
+        // Karol) : Jay l'a vue et traitee, elle ne revient plus dans la file.
+        // Debarrer la ligne la fait revenir.
+        const barrees = new Set(rows.filter((o) => o.suivi_ecarte_le).map((o) => o.id));
         const retards = enrichies
-            .filter((o) => o.crm.retard_expedition !== null)
+            .filter((o) => o.crm.retard_expedition !== null && !barrees.has(o.id))
             .sort((a, b) => a.crm.retard_expedition.prevu.localeCompare(b.crm.retard_expedition.prevu)
                 || new Date(a.date_commande) - new Date(b.date_commande));
         const details = await detailsLivraison(aValider.map((o) => o.id));
@@ -5631,9 +5641,11 @@ app.post('/api/commandes/:id/modifier', exigerSession, express.json({ limit: '32
         const avant = await lireCommandeEnrichie(commandeId);
         if (!avant) return res.status(404).json({ erreur: 'commande introuvable' });
         const codeCrm = avant.crm.code;
-        if (!stockAutorise(codeCrm) && lignes.length > 0) {
-            return res.status(409).json({ erreur: messageNoteSeule(codeCrm), note_seule: true, crm: avant.crm });
-        }
+        // 25/10/2026 (Karol) : en attente ou non validee, les produits
+        // ajoutes / enleves vont DANS LA NOTE, sans aucun mouvement de
+        // stock. Quand la commande devient payee, l'alerte « note a
+        // reporter » de Stock SAV dit de reporter les gestes en stock.
+        const noteSeule = !stockAutorise(codeCrm);
 
         // --- Les lignes de stock, depuis le catalogue -------------------
         const catalogue = lignes.some((l) => l.grammage !== null) ? await lireCatalogue() : null;
@@ -5646,7 +5658,7 @@ app.post('/api/commandes/:id/modifier', exigerSession, express.json({ limit: '32
                 hors_catalogue: l.action === 'enlever', libre: l.libre,
             });
             if (!p.ok) return res.status(400).json({ erreur: p.erreur });
-            aEcrire.push({ type: l.motif, uuid: uuidDerive(uuid, aEcrire.length), ...p.ligne });
+            if (!noteSeule) aEcrire.push({ type: l.motif, uuid: uuidDerive(uuid, aEcrire.length), ...p.ligne });
             pourNote.push({ ...l, variete: p.ligne.variete });
         }
         const note = redigerNoteModification(pourNote, commentaire);

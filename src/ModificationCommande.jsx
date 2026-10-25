@@ -63,7 +63,10 @@ export default function ModificationCommande({ commande, catalogue, ajoutsEnregi
     // de produit a l'ecran, le message court a la place ; le serveur
     // refuse de toute facon.
     const noteSeule = !stockAutorise(commande.crm?.code);
-    const produits = noteSeule ? [] : produitsDeLaCommande(commande.lignes);
+    // 25/10/2026 (Karol) : en attente aussi, Jay ajoute / enleve des
+    // produits — dans la note seulement, le serveur n'ecrit aucun
+    // mouvement de stock.
+    const produits = produitsDeLaCommande(commande.lignes);
     // { [cle]: quantite a enlever } — absent = pas enleve.
     const [retraits, setRetraits] = useState({});
     // Les ajouts : { id, variete, grammage, quantite (toujours 1 ici),
@@ -250,7 +253,7 @@ export default function ModificationCommande({ commande, catalogue, ajoutsEnregi
                 composant que Renvoi et Retour), en GRAMMES LIBRES
                 (07/10/2026) : un produit, un nombre de grammes, un motif.
                 « Ajouter 20 g SNOW WHITE », jamais « 15 × 1 g ». */}
-            {!noteSeule && (
+            {(
                 <ChoixProduits catalogue={catalogue} lignes={ajouts} surChanger={setAjouts}
                     motifs={MOTIFS_AJOUT} motifDefaut="cadeau_ajout" desactive={enCours} grammesLibres />
             )}
