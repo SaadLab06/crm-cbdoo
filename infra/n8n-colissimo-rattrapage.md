@@ -1588,3 +1588,153 @@ Le colis de la 457916 doit avoir `relais_depuis` = 05/10 16:16 (heure de
 Paris) et `livre_le` = 07/10 18:28. Et plus aucun `dernier_label` NULL sur
 les colis interroges depuis :
 `SELECT count(*) FROM colis WHERE transporteur = 'colissimo' AND dernier_label IS NULL AND dernier_check_le > '<heure du collage>';` → 0.
+
+---
+
+## Correctif du 25/10/2026 (execution 365176) — une reponse n'est rattachee que par son numero
+
+**L'incident.** Execution 365176 : « Colis colissimo a verifier » rend
+39 colis, le noeud HTTP 40 reponses. La reponse n°27 porte
+6C21248068652 (`customerParcelReference` 457925, LIVCFM le 02/10 09:50),
+un numero que personne n'a demande. Le noeud « Lire la timeline
+Colissimo » ne l'a pas trouve parmi les colis demandes et s'est rabattu
+sur `pairedItem` puis sur la POSITION : il l'a rattachee a l'item n°27,
+9M01443811482 (commande 457973), qui a recu une fausse livraison. Sept
+colis faux, corriges a la main par Karol.
+
+**La regle, desormais.**
+
+- **Noeud 5 « Lire la timeline Colissimo »** (code ENTIER du JSON du
+  depot) : une reponse n'est rattachee que par `parcel.parcelNumber`
+  (espaces retires, majuscules), compare au `numero_suivi` des colis
+  demandes. Plus AUCUN repli : ni `pairedItem`, ni position. Numero absent
+  ou non demande : rien ne sort pour cette reponse, le journal de
+  l'execution dit « Reponse N ignoree : numero rendu ... ». Si
+  `parcel.customerParcelReference` est rempli et differe du
+  `commande_id` du colis : rien, et le journal le dit. Un colis ne recoit
+  qu'une lecture par passage. Le 401/403 arrete toujours tout, AVANT la
+  question d'origine.
+- **Noeud 6 « Ecrire le colis »** (requete ci-dessous ; Query Parameters
+  inchanges, en tableau) : une lecture dont une date (livraison, depot,
+  premier ou dernier evenement) PRECEDE `commandes.date_commande` n'est
+  pas celle de ce colis (mauvais rattachement, ou numero d'etiquette deja
+  servi) : elle est ECARTEE EN ENTIER — seuls `dernier_check_le` et une
+  marque dans `dernier_label` (si vide) s'ecrivent ; la sortie du noeud
+  porte `lecture_ecartee = true`.
+
+**Consequence a connaitre.** Une reponse d'ERREUR (104, 105, 107, 108)
+sans `parcel.parcelNumber` ne peut plus etre rattachee : le colis n'est
+ni clos ni marque « vu » et repasse au passage suivant, en tete de file
+(jamais verifie). A verifier dans une execution reelle : un 105 porte-t-il
+`parcel.parcelNumber` ? Le journal le dit (« aucun parcel.parcelNumber
+(code 105) »).
+
+**Noeud 6 — requete REMPLACEE par :**
+
+```sql
+-- CORRECTIF DU 05/10/2026 : la LIGNE COLIS d'abord (un numero = une
+-- ligne), la commande ensuite (noeud suivant).
+--   $1 colis_id   $2 livre_le   $3 expedie_le   $4 dernier_le
+--   $5 code       $6 label      $7 erreur       $8 relais_le (031)
+-- Query Parameters EN TABLEAU (25/10/2026) : $6 porte desormais labelLong,
+-- qui peut contenir une virgule ; la forme « a, b, c » le couperait et
+-- decalerait tous les parametres.
+-- Les dates Colissimo N'ONT PAS DE FUSEAU (« 2026-08-18T15:03:09.994 ») :
+-- `::timestamp AT TIME ZONE 'Europe/Paris'`, JAMAIS `::timestamptz`
+-- (la session n8n est en UTC : deux heures de trop en ete).
+--
+-- CORRECTIF DU 25/10/2026 : UN COLIS DEJA 'livre' (retire) RECOIT SON
+-- relais_depuis s'il ne l'a pas — avant ce jour, le code de depot AARREL
+-- n'etait pas reconnu. Sur une telle ligne, SEULS relais_depuis, le
+-- dernier evenement (code, libelle, date — jamais un code d'erreur) et
+-- dernier_check_le bougent : ni statut, ni livre_le.
+--
+-- CORRECTIF DU 25/10/2026 (execution 365176) : UNE LECTURE DATEE D'AVANT
+-- LA COMMANDE N'EST PAS CELLE DE CE COLIS. Une livraison, un depot, un
+-- premier ou un dernier evenement anterieur a commandes.date_commande ne
+-- peut pas appartenir a cette commande : reponse rattachee au mauvais
+-- colis (7 colis faux ce jour-la), ou numero d'etiquette deja servi. La
+-- lecture est alors ECARTEE EN ENTIER : ni statut, ni livre_le, ni
+-- relais_depuis, ni expedie_le, ni dernier evenement — seuls
+-- dernier_check_le et une marque dans dernier_label (si vide), et
+-- `lecture_ecartee = true` dans la sortie du noeud.
+WITH lu AS (
+    SELECT c.id,
+           -- Vrai si une date de la lecture precede la commande.
+           (   ($2::text IS NOT NULL AND $2::timestamp AT TIME ZONE 'Europe/Paris' < cmd.date_commande)
+            OR ($3::text IS NOT NULL AND $3::timestamp AT TIME ZONE 'Europe/Paris' < cmd.date_commande)
+            OR ($4::text IS NOT NULL AND $4::timestamp AT TIME ZONE 'Europe/Paris' < cmd.date_commande)
+            OR ($8::text IS NOT NULL AND $8::timestamp AT TIME ZONE 'Europe/Paris' < cmd.date_commande)
+           ) AS ecartee
+      FROM colis c
+      JOIN commandes cmd ON cmd.id = c.commande_id
+     WHERE c.id = $1
+), v AS (
+    -- Les valeurs lues, NULL si la lecture est ecartee.
+    SELECT lu.id, lu.ecartee,
+           CASE WHEN NOT lu.ecartee AND $2::text IS NOT NULL THEN $2::timestamp AT TIME ZONE 'Europe/Paris' END AS livre,
+           CASE WHEN NOT lu.ecartee AND $3::text IS NOT NULL THEN $3::timestamp AT TIME ZONE 'Europe/Paris' END AS expedie,
+           CASE WHEN NOT lu.ecartee AND $4::text IS NOT NULL THEN $4::timestamp AT TIME ZONE 'Europe/Paris' END AS dernier,
+           CASE WHEN NOT lu.ecartee AND $8::text IS NOT NULL THEN $8::timestamp AT TIME ZONE 'Europe/Paris' END AS relais,
+           CASE WHEN NOT lu.ecartee THEN $5::text END AS code,
+           CASE WHEN NOT lu.ecartee THEN $6::text END AS label,
+           $7::text AS erreur
+      FROM lu
+)
+UPDATE colis
+   SET statut = CASE
+           WHEN colis.statut <> 'en_cours' THEN colis.statut
+           WHEN v.livre IS NOT NULL THEN 'livre'
+           -- 104, 105, 107, 108 : ce colis ne repondra jamais. Clos, avec le
+           -- code en dernier_code : plus jamais interroge, visible au survol.
+           WHEN v.erreur IS NOT NULL THEN 'clos'
+           ELSE colis.statut
+       END,
+       livre_le = CASE WHEN colis.statut = 'en_cours' AND v.livre IS NOT NULL
+                       THEN v.livre ELSE colis.livre_le END,
+       -- Le premier scan, pose une fois, jamais reecrit.
+       expedie_le = COALESCE(colis.expedie_le, v.expedie),
+       dernier_evenement_le = COALESCE(v.dernier, colis.dernier_evenement_le),
+       -- Le depot au point de retrait (031), pose une fois, jamais reecrit
+       -- — y compris sur un colis deja retire (25/10/2026).
+       relais_depuis = COALESCE(colis.relais_depuis, v.relais),
+       -- Un code d'erreur ne s'ecrit que sur un colis en cours.
+       dernier_code  = COALESCE(CASE WHEN colis.statut = 'en_cours' THEN v.erreur END, v.code, colis.dernier_code),
+       -- Jamais NULL apres un passage (25/10/2026) : dernier_label NULL
+       -- designe un colis lu avec l'ancien code (relecture (f) du noeud
+       -- « Colis colissimo a verifier ») ; une reponse sans libelle, ou
+       -- ecartee, laisse donc une marque, sinon le colis serait relu a
+       -- chaque passage.
+       dernier_label = COALESCE(CASE WHEN colis.statut = 'en_cours' AND v.erreur IS NOT NULL
+                                     THEN 'Colissimo : code ' || v.erreur END,
+                                v.label, colis.dernier_label,
+                                CASE WHEN v.ecartee THEN '(lecture écartée : dates antérieures à la commande)'
+                                     ELSE '(relu sans libellé)' END),
+       -- « J'ai regarde » : pose a chaque reponse, livraison ou non.
+       dernier_check_le = now(),
+       -- maj_le ne bouge que si une donnee metier change.
+       maj_le = CASE WHEN (colis.statut = 'en_cours'
+                           AND (v.livre IS NOT NULL OR v.expedie IS NOT NULL OR v.code IS NOT NULL OR v.erreur IS NOT NULL))
+                       OR (v.relais IS NOT NULL AND colis.relais_depuis IS NULL)
+                     THEN now() ELSE colis.maj_le END
+  FROM v
+ WHERE colis.id = v.id
+   -- Une livraison n'est jamais reecrite, un colis clos n'est pas rouvert.
+   -- Seule exception : le depot manquant d'un colis retire (25/10/2026).
+   AND (colis.statut = 'en_cours' OR (colis.statut = 'livre' AND colis.relais_depuis IS NULL))
+RETURNING colis.id, colis.commande_id, colis.numero_suivi, colis.statut, colis.livre_le, colis.expedie_le,
+          colis.relais_depuis, colis.dernier_code, v.ecartee AS lecture_ecartee;
+```
+
+**Verifier.** Dans l'execution : la sortie de « Lire la timeline
+Colissimo » a AU PLUS autant d'items que « Colis colissimo a verifier » ;
+le journal liste les reponses ignorees ; la sortie de « Ecrire le colis »
+n'a aucun `lecture_ecartee = true`, sinon lire ce colis. En base, aucune
+date de livraison avant la commande :
+
+```
+SELECT c.numero_suivi, c.commande_id, c.livre_le, c.relais_depuis, cmd.date_commande
+  FROM colis c JOIN commandes cmd ON cmd.id = c.commande_id
+ WHERE c.transporteur = 'colissimo'
+   AND (c.livre_le < cmd.date_commande OR c.relais_depuis < cmd.date_commande);   -- 0 ligne
+```

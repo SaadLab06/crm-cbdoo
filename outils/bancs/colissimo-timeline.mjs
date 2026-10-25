@@ -130,11 +130,34 @@ const cas = [
     ['REEL relais retire (ordre inverse)', reponseReelle('9M00000000017', true)],
     ['REEL relais au point, pas retire', reponseReelle('9M00000000018', false, { retire: false })],
     ['removalPoint, step 4 actif, sans AARREL', reponseReelle('9M00000000019', false, { retire: false, sansDepot: true })],
-    ['erreur terminale 105', { lang:'fr_FR', status:[{code:'105'}], parcel:{} }],
-    ['code inattendu 999', { lang:'fr_FR', status:[{code:'999'}], parcel:{} }],
+    ['erreur terminale 105', { lang:'fr_FR', status:[{code:'105'}], parcel:{ parcelNumber: 'X1' } }],
+    ['code inattendu 999', { lang:'fr_FR', status:[{code:'999'}], parcel:{ parcelNumber: 'X2' } }],
     ['parcel ABSENT (le crash d avant)', { lang:'fr_FR', status:[{code:'0'}] }],
     ['reponse vide', {}],
+    // EXECUTION 365176 (25/10/2026), anonymisee : une reponse de TROP, pour
+    // un numero que personne n'a demande (6C21248068652, commande 457925,
+    // LIVCFM 02/10 09:50), arrivee a la position du colis 9M01443811482
+    // (commande 457973). L'ancien repli par position lui a donne cette
+    // livraison. Ici : meme forme, meme position.
+    ['365176 : numero rendu NON demande', reponseLivree('6C00000000652', '457925', '2026-10-02T09:50:00.000')],
+    ['365176 : la vraie reponse du colis R7', reponseEnRoute('9M00000000482', '457973')],
+    ['reference commande DIFFERENTE', reponseLivree('9M00000000500', '999999', '2026-10-09T10:00:00.000')],
+    ['reference commande egale', reponseLivree('9M00000000501', '458001', '2026-10-09T10:00:00.000')],
+    ['105 SANS numero rendu', { lang:'fr_FR', status:[{code:'105'}], parcel:{} }],
 ];
+
+// Deux formes courtes pour les cas d'origine : livre (step 5 date) ou en
+// route, avec la reference commande que Colissimo renvoie.
+function reponseLivree(numero, reference, date) {
+    return { lang: 'fr_FR', status: [{ code: '0' }], parcel: { parcelNumber: numero, customerParcelReference: reference,
+        step: [etape(0, A), etape(1, A), etape(2, A), etape(3, A), etape(4, A), etape(5, A, date, 'LIVCFM')],
+        event: [{ code: 'LIVCFM', date, label: null, labelLong: 'Votre colis est livré.' }] } };
+}
+function reponseEnRoute(numero, reference) {
+    return { lang: 'fr_FR', status: [{ code: '0' }], parcel: { parcelNumber: numero, customerParcelReference: reference,
+        step: [etape(0, A), etape(1, A), etape(2, A), etape(3, I), etape(4, I), etape(5, I)],
+        event: [{ code: 'PCHTRI', date: '2026-10-09T02:15:00.000', label: null, labelLong: 'Votre colis est en cours d acheminement.' }] } };
+}
 
 const entrees = [
     { json: { commande_id: '451238', numero_suivi: '6C21166344180' } },
@@ -150,6 +173,11 @@ const entrees = [
     { json: { commande_id: 'C999',   numero_suivi: 'X2' } },
     { json: { commande_id: 'CVIDE',  numero_suivi: 'X3' } },
     { json: { commande_id: 'CNUL',   numero_suivi: 'X4' } },
+    // 365176 : R7 est a la MEME POSITION que la reponse de trop.
+    { json: { commande_id: '457973', numero_suivi: '9M00000000482', colis_id: 77 } },
+    { json: { commande_id: '458000', numero_suivi: '9M00000000500', colis_id: 78 } },
+    { json: { commande_id: '458001', numero_suivi: '9M00000000501', colis_id: 79 } },
+    { json: { commande_id: 'C105N',  numero_suivi: 'X5', colis_id: 80 } },
 ];
 
 const $input = { all: () => cas.map(([, r], i) => ({ json: r, pairedItem: { item: i } })) };
@@ -162,8 +190,8 @@ const sortie = new Function('$input', '$', 'console', code)($input, $, console2)
 console.log('--- JOURNAL ---');
 journal.forEach((l) => console.log('  ' + l));
 console.log('\n--- SORTIE : ' + sortie.length + ' items pour ' + cas.length + ' entrees ---');
-sortie.forEach((o, i) => {
-    console.log('  ' + cas[i][0].padEnd(38) + ' -> ' + JSON.stringify(o.json));
+sortie.forEach((o) => {
+    console.log('  ' + String(o.json.commande_id).padEnd(8) + String(o.json.numero_suivi).padEnd(16) + ' -> ' + JSON.stringify(o.json));
 });
 
 // --- ASSERTIONS (25/10/2026) -------------------------------------------
@@ -174,7 +202,23 @@ const par = (colisId) => sortie.find((o) => o.json.colis_id === colisId)?.json ?
 const parCommande = (id) => sortie.find((o) => o.json.commande_id === id)?.json ?? {};
 const DEPOT = '2026-10-05T16:16:00.000', RETRAIT = '2026-10-07T18:28:00.000';
 const t = [
-    ['un item par entree', sortie.length === cas.length],
+    // Une sortie par reponse RATTACHEE A SON NUMERO : 13 cas d'avant moins
+    // les deux sans numero (parcel absent, reponse vide), plus R7 et la
+    // reference egale. Jamais la reponse de trop, la reference differente,
+    // le 105 sans numero.
+    ['une sortie par reponse rattachee a son numero, et rien d autre', sortie.length === 13],
+    ['365176 : le numero non demande ne sort pas', !sortie.some((o) => o.json.numero_suivi === '6C00000000652')],
+    ['365176 : R7 (meme position) ne recoit PAS la livraison du 02/10', par(77).livre_le === null
+        && par(77).code === 'PCHTRI' && sortie.filter((o) => o.json.colis_id === 77).length === 1],
+    ['365176 : le journal nomme la reponse ignoree',
+        journal.some((l) => String(l).includes('ignoree : numero rendu 6C00000000652'))],
+    ['reference commande differente : rien pour le colis, journalise', !sortie.some((o) => o.json.colis_id === 78)
+        && journal.some((l) => String(l).includes('reference commande 999999'))],
+    ['reference commande egale : rattache', par(79).livre_le === '2026-10-09T10:00:00.000'],
+    ['105 sans numero rendu : rien, journalise', !sortie.some((o) => o.json.colis_id === 80)
+        && journal.some((l) => String(l).includes('aucun parcel.parcelNumber (code 105)'))],
+    ['aucun rattachement sans numero (parcel absent, reponse vide)',
+        !sortie.some((o) => ['CVIDE', 'CNUL'].includes(o.json.commande_id))],
     ['451238 : livre le 18/08 15:03, pas de relais', parCommande('451238').livre_le === '2026-08-18T15:03:09.994'
         && parCommande('451238').relais_le === null],
     ['REEL retire : relais_le = AARREL (depot), meme si LIVCFM est le dernier', par(73).relais_le === DEPOT],
