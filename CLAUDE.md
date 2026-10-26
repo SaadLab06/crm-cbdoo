@@ -373,6 +373,18 @@ compris, note inconnue comprise** (`IS DISTINCT FROM`, pas `<>`), **mais
 seulement à partir de `CRM_AVIS_TACHES_DEPUIS`** — sans cette date, la
 première collecte créerait 196 tâches d'un coup.
 
+**`exports_poste` et `exports_poste_commandes` : le poste écrit, le CRM
+n'édite jamais** (migration 033). Une ligne par export du poste
+d'expédition, une ligne par commande de l'export avec son `bac`. Le poste
+les envoie par `POST /api/expedition/exports` (section 5) ; la route est le
+seul écrivain, aucun écran ne les modifie. `commande` est le numéro **tel que
+le poste l'a lu**, en texte, **sans FK** (la commande peut manquer à la table
+locale). **Aucun `DELETE`** : un second envoi du même `id` est un upsert, une
+annulation pose `annule_le` (une seule fois, jamais remise à `NULL`). Le
+numéro d'export du jour n'est pas stocké : il se calcule en sautant les
+exports annulés. `crm_web` : `SELECT, INSERT, UPDATE` sur les deux
+(`db/grants.sql`, section 7 sexies).
+
 **Index d'idempotence.** `uq_interactions_source (source_evenement_id, COALESCE(client_id,0))`
 et son jumeau sur `taches`. Toute réaffectation de `client_id` sur ces tables entre en
 collision avec eux. Sujet reporté, pas d'écran de fusion dans ce lot.
@@ -649,7 +661,9 @@ et Trustpilot arrivent par n8n, spec `infra/n8n-avis-mails.md`.
 - `POST /api/avis/collecter` — le bouton « Relever maintenant ». Rend le
   relevé même quand la collecte a échoué (`ok: false` est une réponse, pas
   une erreur HTTP).
-- `POST /api/avis/ingerer` — **la seule route de l'appli sans session**.
+- `POST /api/avis/ingerer` : **une des deux routes de l'appli sans session**
+  (l'autre est `POST /api/expedition/exports`, voir « Expédition » ; chacune
+  a son propre secret, distinct de tous les autres).
   n8n s'authentifie par `x-crm-secret` (`CRM_SECRET_INGESTION_AVIS`,
   **distinct** de celui des mails : sortant contre entrant), comparaison en
   temps constant. Accepte un avis ou un lot de 50, et **tolère les lignes
@@ -663,6 +677,35 @@ faire passer pour un inventaire complet. Ne repropose pas d'empiler les deux
 découpages pour gratter la différence : deux fois plus d'appels pour un
 ensemble toujours incomplet. Si l'historique complet devient nécessaire,
 c'est l'API privée qu'il faut, avec ses clés.
+
+**Expédition** (migration 033, 20/10/2026). Le poste d'expédition (appli
+Python du portable, hors de ce dépôt) envoie chaque export ; l'onglet
+Commandes en montre le bac et le numéro d'export du jour (colonnes
+« Export n° » et « Bac », lecture seule).
+- `POST /api/expedition/exports` : **la deuxième route sans session**. Le
+  poste s'authentifie par `x-crm-secret` (`CRM_SECRET_EXPORT_POSTE`,
+  32 caractères au moins, **distinct** des autres secrets : l'appli refuse
+  de démarrer sinon), comparaison en temps constant. Un corps par clic,
+  `type` ∈ `export` | `annulation`, `id` = l'heure du clic à Paris (clé
+  d'idempotence). Le contrat est celui que le poste parle déjà, ne le
+  change pas seul : 200 accepté (**y compris un second envoi du même id**,
+  sans doublon), 200 `inconnu: true` pour l'annulation d'un id jamais reçu,
+  401 secret faux, 400 jamais acceptable (le poste l'écarte), 503 base
+  indisponible (le poste réessaie). Une ligne fautive de `commandes` est
+  écartée et rendue dans `ignorees`, comme les avis ; 400 seulement s'il ne
+  reste rien. Export et lignes en une transaction. Une erreur de la base
+  de classe SQLSTATE 22 (donnée invalide, ex. `2026-02-30`) ou 23
+  (contrainte) répond **400**, jamais 503 : elle échouerait à chaque essai,
+  et le poste, qui sert sa file dans l'ordre, bloquerait tous les exports
+  suivants. **Déploiement : migration 032 et rejeu de `grants.sql` AVANT le
+  nouveau code** (le nouveau code lit ces tables dans une quinzaine de
+  routes, l'ancien les ignore).
+- `GET /api/commandes` (et la commande rendue par les routes d'écriture et
+  par `/api/commandes/:id/details`) porte `export_poste` : `{ bac, numero,
+  quand }` du dernier export **non annulé** contenant la commande (cherchée
+  sur `id` ou `numero_affiche`), ou `null`. `numero` est le rang de cet
+  export parmi les exports non annulés de la même journée de Paris, **calculé
+  à la lecture**, jamais stocké. Banc : `outils/bancs/route-exports-poste.mjs`.
 
 **Actualisation** — `GET /api/pouls` : compteurs et dates **uniquement**, aucune
 donnée métier, regroupés par écran. Les écrans ne se rafraîchissent pas seuls :

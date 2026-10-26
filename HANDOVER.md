@@ -104,7 +104,7 @@ node outils/generer-hash-argon2.js   # reads a password, prints the CRM_PASSWORD
 ```
 Notes:
 - `server.js` does **not** load a `.env` file (there is no dotenv). The variables must be in the process environment.
-- The server refuses to start if any mandatory `CRM_*` variable from §8 is missing or malformed: webhook URLs and `CRM_BOUTIQUE_URL` must start with `https://`; `CRM_SESSION_SECRET` and `CRM_SECRET_INGESTION_AVIS` need at least 32 characters; `CRM_PASSWORD_HASH` must start with `$argon2id$`; `CRM_AVIS_TACHES_DEPUIS` must be a `YYYY-MM-DD` date. `outils/verifier-chargement.mjs` (lines 54 to 81) sets a complete set of fake values that pass these checks; you can copy it as a starting point for a local environment (webhook calls will then fail, which is expected).
+- The server refuses to start if any mandatory `CRM_*` variable from §8 is missing or malformed: webhook URLs and `CRM_BOUTIQUE_URL` must start with `https://`; `CRM_SESSION_SECRET`, `CRM_SECRET_INGESTION_AVIS` and `CRM_SECRET_EXPORT_POSTE` need at least 32 characters (and `CRM_SECRET_EXPORT_POSTE` must differ from the other secrets); `CRM_PASSWORD_HASH` must start with `$argon2id$`; `CRM_AVIS_TACHES_DEPUIS` must be a `YYYY-MM-DD` date. `outils/verifier-chargement.mjs` (lines 54 to 81) sets a complete set of fake values that pass these checks; you can copy it as a starting point for a local environment (webhook calls will then fail, which is expected).
 - In `.env.example`, the `$` signs in `CRM_PASSWORD_HASH` are doubled for Docker Compose. When you set the variable directly, without Compose, each `$` must appear once (`.env.example` lines 59 to 72).
 - Without `NODE_ENV=production` the session cookie is sent without the `Secure` flag, which is what lets the login work over plain http on localhost (`server.js` line 63).
 - It was developed on a Mac (ARM) and deploys to x86 Linux. Read the lockfile platform check in `infra/build-et-deploiement.md` §1.
@@ -153,6 +153,7 @@ Database backups: daily `pg_dump -Fc` of `crm_cbdoo` to `/root/backups` by a scr
 | CRM_AVIS_GARANTIS_CLE | Public key of the Avis Garantis API (mandatory, not secret per `.env.example`) | none (VPS env) |
 | CRM_AVIS_GARANTIS_SCOPE | Avis Garantis scope, default `site` (optional) | none (VPS env) |
 | CRM_SECRET_INGESTION_AVIS | Secret n8n uses to call `POST /api/avis/ingerer` (inbound), at least 32 characters (mandatory) | none (VPS env) |
+| CRM_SECRET_EXPORT_POSTE | Secret the expedition station uses to call `POST /api/expedition/exports` (inbound, migration 033), at least 32 characters and different from the other CRM secrets (mandatory). The same value is set in the station's configuration. | none (VPS env) |
 | CRM_AVIS_TACHES_DEPUIS | Start date for creating tasks from reviews, YYYY-MM-DD (mandatory) | none (VPS env) |
 | CRM_STOCK_DATABASE_URL | Read-only Postgres URL, role `stock_lecture`, database `stock_cbdoo` (mandatory) | none (VPS env) |
 | CRM_WEBHOOK_STOCK_MOUVEMENT | n8n webhook that inserts a stock movement (mandatory, https) | none (VPS env) |

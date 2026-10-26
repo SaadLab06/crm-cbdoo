@@ -78,6 +78,9 @@ process.env.CRM_BOUTIQUE_URL ??= 'https://controle.invalid';
 // sa minuterie est unref(), le processus sort avant.
 process.env.CRM_AVIS_GARANTIS_CLE ??= 'cle-factice-de-controle';
 process.env.CRM_SECRET_INGESTION_AVIS ??= 'controle-ingestion-avis-sans-valeur-secrete';
+// Le poste d'expedition (migration 033) : 32 caracteres au moins, et
+// DIFFERENT des autres secrets, sinon server.js sort en 1.
+process.env.CRM_SECRET_EXPORT_POSTE ??= 'controle-export-poste-sans-valeur-secrete';
 process.env.CRM_AVIS_TACHES_DEPUIS ??= '2026-01-01';
 process.env.CRM_PORT = '0';
 

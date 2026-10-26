@@ -284,6 +284,7 @@ process.env.CRM_STOCK_DATABASE_URL = 'postgres://banc@127.0.0.1:1/stock';
 process.env.CRM_BOUTIQUE_URL = URL_BOUTIQUE;
 process.env.CRM_AVIS_GARANTIS_CLE = 'cle-factice-de-banc';
 process.env.CRM_SECRET_INGESTION_AVIS = 'banc-ingestion-avis-sans-valeur-reelle';
+process.env.CRM_SECRET_EXPORT_POSTE = 'banc-export-poste-sans-valeur-reelle-32c';
 process.env.CRM_AVIS_TACHES_DEPUIS = '2026-01-01';
 process.env.CRM_PORT = String(PORT);
 
@@ -568,33 +569,38 @@ dit('crayon : une decimale n est pas arrondie, la ligne passe telle quelle (200)
     remplDecimal.statut === 200 && envoisWoo[2]?.corps?.note === 'Ajouter 2,5 g WHITE WIDOW V3', remplDecimal.corps?.erreur ?? envoisWoo[2]?.corps?.note);
 
 // --- 5 bis. La regle stock / statut (partie 0, 29/09/2026) ------------
-// Commande en attente (on-hold du jour) : une ligne de produit est
-// refusee (409, message court), la note seule passe et porte le code CRM.
+// Regle de Karol du 25/10/2026 (7ee104d) : en attente ou non validee, les
+// produits ajoutes / enleves vont DANS LA NOTE (200), sans aucun mouvement
+// de stock ni envoi vers Stock SAV. Avant, c'etait un refus 409 « note
+// seule » ; les trois controles suivent la nouvelle regle.
 statutWoo = 'on-hold';
 mouvementsBase.clear(); notesBase.length = 0; envoisStock.length = 0; envoisWoo.length = 0;
 const attenteLignes = await appeler('/api/commandes/457118/modifier', {
     uuid: '55555555-2222-4333-8444-555555555555',
     lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'WHITE WIDOW V3', grammage: 10, quantite: 1 }],
 });
-dit('en attente + ligne : 409, note seule, aucun mouvement, rien vers Woo ni le stock',
-    attenteLignes.statut === 409 && attenteLignes.corps?.note_seule === true
-    && attenteLignes.corps?.erreur === 'Commande en attente : note seule, stock inchangé'
-    && mouvementsBase.size === 0 && envoisWoo.length === 0 && envoisStock.length === 0,
+dit('en attente + ligne : 200, le produit dans la note, aucun mouvement, rien vers le stock',
+    attenteLignes.statut === 200 && /Ajouter 10 g WHITE WIDOW V3/.test(attenteLignes.corps?.note?.texte ?? '')
+    && (attenteLignes.corps?.mouvements ?? []).length === 0
+    && mouvementsBase.size === 0 && envoisStock.length === 0 && envoisWoo.length === 1
+    && notesBase[0]?.statut_crm === 'en_attente',
     attenteLignes.corps);
+notesBase.length = 0; envoisWoo.length = 0;
 const attenteNote = await appeler('/api/commandes/457118/modifier', {
-    uuid: '55555555-2222-4333-8444-555555555555', lignes: [], commentaire: 'ajouter 2 g quand payee',
+    uuid: '57575757-2222-4333-8444-555555555555', lignes: [], commentaire: 'ajouter 2 g quand payee',
 });
 dit('en attente + note seule : 200, note vers Woo, statut_crm = en_attente sur la note',
     attenteNote.statut === 200 && envoisWoo.length === 1 && notesBase[0]?.statut_crm === 'en_attente',
-    { statut: attenteNote.statut, note: notesBase[0]?.statut_crm });
+    { statut: attenteNote.statut, woo: envoisWoo.length, note: notesBase[0]?.statut_crm });
 statutWoo = 'cancelled';
 const morteLignes = await appeler('/api/commandes/457118/modifier', {
     uuid: '66666666-2222-4333-8444-555555555555',
     lignes: [{ action: 'enlever', variete: 'AK-47 CBD', grammage: 100, quantite: 1 }],
 });
-dit('annulee + retrait : 409 « non validée », aucun mouvement',
-    morteLignes.statut === 409 && morteLignes.corps?.erreur === 'Commande non validée : note seule, stock inchangé'
-    && mouvementsBase.size === 0, morteLignes.corps);
+dit('annulee + retrait : 200, le retrait dans la note, aucun mouvement',
+    morteLignes.statut === 200 && /Retirer 100 g AK-47 CBD/.test(morteLignes.corps?.note?.texte ?? '')
+    && (morteLignes.corps?.mouvements ?? []).length === 0
+    && mouvementsBase.size === 0 && envoisStock.length === 0, morteLignes.corps);
 statutWoo = 'processing';
 
 // --- 7. Retirer un ajout (15/10/2026, Jay sur 459149) -----------------

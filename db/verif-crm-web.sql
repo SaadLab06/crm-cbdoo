@@ -107,7 +107,13 @@ WITH attendu (objet, priv) AS (
     -- Migration 017 (Stock SAV) : le carnet des saisies. INSERT et
     -- UPDATE (l'etat d'envoi), jamais DELETE — une erreur se contre-passe.
         ('mouvements_sav','SELECT'), ('mouvements_sav','INSERT'),
-        ('mouvements_sav','UPDATE')
+        ('mouvements_sav','UPDATE'),
+    -- Migration 033 (poste d'expedition) : INSERT pour un export recu,
+    -- UPDATE pour son second envoi (upsert) et son annulation (annule_le).
+    -- Jamais DELETE.
+        ('exports_poste','SELECT'), ('exports_poste','INSERT'), ('exports_poste','UPDATE'),
+        ('exports_poste_commandes','SELECT'), ('exports_poste_commandes','INSERT'),
+        ('exports_poste_commandes','UPDATE')
 ),
 reel (objet, priv) AS (
     SELECT c.relname::text, p.priv

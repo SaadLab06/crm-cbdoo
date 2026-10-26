@@ -97,7 +97,9 @@ SELECT m.numero, m.objet,
                  WHERE table_schema = 'public' AND table_name = 'colis' AND column_name = 'relais_depuis')
         AND pg_get_viewdef('public.vue_colis'::regclass) ILIKE '%lpc_forced_shipping_address_on_relay%'),
     ('032', 'vue_colis : GLS DELIVEREDPS = depot, livre_le seulement au clic « Retiré »', '032-gls-relais-retrait-au-clic.sql',
-        obj_description('public.vue_colis'::regclass, 'pg_class') ILIKE '%GLS (032)%')
+        obj_description('public.vue_colis'::regclass, 'pg_class') ILIKE '%GLS (032)%'),
+    ('033', 'tables exports_poste + exports_poste_commandes (bac et numero d''export du poste)', '033-exports-poste.sql',
+        to_regclass('public.exports_poste') IS NOT NULL)
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 

@@ -214,7 +214,12 @@ GRANT SELECT ON TABLE
     public.journal_actions,
     -- notes_commande (migration 020, lot D) : les notes de commande
     -- ecrites depuis le CRM, avec l'etat de leur reflet WooCommerce.
-    public.notes_commande
+    public.notes_commande,
+    -- exports_poste et exports_poste_commandes (migration 033) : les
+    -- exports du poste d'expedition et le bac de chaque commande. Ecrites
+    -- par l'appli seule (section 7 sexies).
+    public.exports_poste,
+    public.exports_poste_commandes
 TO crm_web;
 
 
@@ -421,6 +426,27 @@ GRANT INSERT         ON TABLE public.journal_actions TO crm_web;
 --    deja chez WooCommerce, et un journal s'allonge.
 -- ---------------------------------------------------------------------
 GRANT INSERT, UPDATE ON TABLE public.notes_commande TO crm_web;
+
+
+-- ---------------------------------------------------------------------
+-- 7 sexies. exports_poste, exports_poste_commandes : INSERT, UPDATE. Pas de DELETE.
+--    Migration 033 (20/10/2026). Le poste d'expedition POSTe chaque export
+--    sur /api/expedition/exports ; l'appli est le SEUL ecrivain, n8n n'y
+--    touche pas.
+--    INSERT pour un export recu et ses commandes. UPDATE pour deux gestes
+--    seulement : le second envoi du meme export (la file du poste
+--    reessaie jusqu'au 200), qui est un ON CONFLICT DO UPDATE et jamais un
+--    doublon, et l'annulation, qui pose annule_le.
+--    AUCUN DELETE : une annulation se garde (annule_le), elle ne s'efface
+--    pas, et le numero d'export du jour se calcule en sautant les exports
+--    annules. Effacer une ligne ferait mentir ce calcul sans laisser de
+--    trace. La regle ne recoit aucune exception.
+--    Aucune sequence : les deux cles sont du texte donne par le poste.
+-- ---------------------------------------------------------------------
+GRANT INSERT, UPDATE ON TABLE
+    public.exports_poste,
+    public.exports_poste_commandes
+TO crm_web;
 
 
 -- ---------------------------------------------------------------------

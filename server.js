@@ -19,9 +19,10 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cookieSession from 'cookie-session';
 import { verify as verifierArgon2 } from '@node-rs/argon2';
-// Comparaison en temps constant du secret d'ingestion des avis. Une egalite
+// Comparaison en temps constant des secrets des deux routes sans session
+// (ingestion des avis, exports du poste d'expedition). Une egalite
 // ordinaire s'arrete au premier caractere different : la duree de la reponse
-// renseigne alors sur le prefixe juste, et la seule route sans session de
+// renseigne alors sur le prefixe juste, et une route sans session de
 // l'appli se devine caractere par caractere.
 import { createHash, timingSafeEqual } from 'node:crypto';
 import pg from 'pg';
@@ -170,10 +171,20 @@ const CLE_AVIS_GARANTIS = process.env.CRM_AVIS_GARANTIS_CLE;
 const SCOPE_AVIS_GARANTIS = process.env.CRM_AVIS_GARANTIS_SCOPE || 'site';
 // Le secret que n8n presente en en-tete x-crm-secret sur /api/avis/ingerer.
 // DISTINCT de CRM_SECRET_WEBHOOK_MAIL, et c'est deliberé : celui-la protege
-// des appels SORTANTS du CRM vers n8n, celui-ci une porte ENTRANTE, la seule
-// route de l'appli qui ne demande pas de session. Deux directions, deux
+// des appels SORTANTS du CRM vers n8n, celui-ci une porte ENTRANTE, une des
+// deux routes de l'appli qui ne demandent pas de session. Deux directions, deux
 // secrets — une fuite de l'un ne doit pas ouvrir l'autre.
 const SECRET_INGESTION_AVIS = process.env.CRM_SECRET_INGESTION_AVIS;
+// --- POSTE D'EXPEDITION ----------------------------------------------
+// Le secret que le poste d'expedition (l'appli Python du portable, hors de
+// ce depot) presente en en-tete x-crm-secret sur POST /api/expedition/exports,
+// la deuxieme route sans session. DISTINCT de tous les autres secrets : de
+// CRM_SECRET_WEBHOOK_MAIL (appels sortants vers n8n), de
+// CRM_SECRET_INGESTION_AVIS (la porte entrante de n8n) et de ceux que le
+// poste detient pour ses propres services. Une porte, un ecrivain, un
+// secret : une fuite du portable n'ouvre que cette route, et cette route
+// n'ecrit que dans exports_poste et exports_poste_commandes.
+const SECRET_EXPORT_POSTE = process.env.CRM_SECRET_EXPORT_POSTE;
 // La DATE DE MISE EN SERVICE des taches d'avis, AAAA-MM-JJ. Obligatoire.
 // Voir le commentaire de creerTachesAvis() : sans elle, la premiere collecte
 // creerait une tache pour chacun des 196 avis historiques non-5.
@@ -369,10 +380,35 @@ if (!SECRET_INGESTION_AVIS || SECRET_INGESTION_AVIS.length < LONGUEUR_SECRET_MIN
         `CRM_SECRET_INGESTION_AVIS est absente, vide, ou fait moins de ${LONGUEUR_SECRET_MINIMALE} caracteres.\n` +
         "         C'est le secret que n8n presente en en-tete x-crm-secret pour\n" +
         "         deposer les avis Google et Trustpilot sur POST /api/avis/ingerer.\n" +
-        "         C'est la SEULE route de l'appli qui ne demande pas de session :\n" +
+        "         C'est une des deux routes de l'appli qui ne demandent pas de session :\n" +
         "         son secret doit etre aleatoire, jamais choisi a la main.\n" +
         "             openssl rand -hex 32\n" +
         "         Sa valeur ne doit etre affichee nulle part."
+    );
+}
+
+if (!SECRET_EXPORT_POSTE || SECRET_EXPORT_POSTE.length < LONGUEUR_SECRET_MINIMALE) {
+    refuser(
+        `CRM_SECRET_EXPORT_POSTE est absente, vide, ou fait moins de ${LONGUEUR_SECRET_MINIMALE} caracteres.\n` +
+        "         C'est le secret que le poste d'expedition presente en en-tete\n" +
+        "         x-crm-secret pour deposer ses exports (bac et numero d'export)\n" +
+        "         sur POST /api/expedition/exports. C'est une des deux routes de\n" +
+        "         l'appli qui ne demandent pas de session : son secret doit etre\n" +
+        "         aleatoire, jamais choisi a la main.\n" +
+        "             openssl rand -hex 32\n" +
+        "         Sa valeur ne doit etre affichee nulle part."
+    );
+}
+
+// Le meme secret sur deux portes reviendrait a n'en avoir qu'une : une fuite
+// de l'un ouvrirait l'autre. On le refuse ici plutot que de le promettre.
+if ([SECRET_INGESTION_AVIS, SECRET_WEBHOOK_MAIL, SECRET_SESSION].includes(SECRET_EXPORT_POSTE)) {
+    refuser(
+        "CRM_SECRET_EXPORT_POSTE a la meme valeur qu'un autre secret de l'appli\n" +
+        "         (CRM_SECRET_INGESTION_AVIS, CRM_SECRET_WEBHOOK_MAIL ou CRM_SESSION_SECRET).\n" +
+        "         Il doit etre DISTINCT. En produire un nouveau :\n" +
+        "             openssl rand -hex 32\n" +
+        "         et poser la meme valeur dans la configuration du poste d'expedition."
     );
 }
 
@@ -4289,7 +4325,8 @@ app.post('/api/avis/collecter', exigerSession, async (req, res) => {
 });
 
 /**
- * POST /api/avis/ingerer — LA SEULE ROUTE DE L'APPLI SANS SESSION.
+ * POST /api/avis/ingerer : UNE DES DEUX ROUTES DE L'APPLI SANS SESSION
+ * (l'autre est POST /api/expedition/exports, avec son propre secret).
  *
  * C'est n8n qui appelle, pas un navigateur : il lit les mails de
  * notification Google Business Profile et Trustpilot, en extrait ce qu'il
@@ -4364,6 +4401,266 @@ app.post('/api/avis/ingerer', express.json({ limit: '256kb' }), async (req, res)
     } catch (err) {
         console.error('[avis] ingestion impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+
+// =====================================================================
+// POSTE D'EXPEDITION : les exports, le bac et le numero d'export du jour
+// (migration 032, 20/10/2026)
+// =====================================================================
+//
+// Le poste d'expedition (appli Python du portable, hors de ce depot) POSTe
+// chaque clic "Exporter" ici, par une file qui reessaie jusqu'au 200, dans
+// l'ordre (une annulation arrive toujours apres son export). Le CRM est le
+// SEUL ecrivain de exports_poste et exports_poste_commandes, et il n'efface
+// rien : un second envoi est un UPSERT, une annulation pose annule_le.
+//
+// LE CONTRAT EST CELUI QUE LE POSTE PARLE DEJA. Ne pas le changer ici sans
+// changer le poste :
+//   200 { ok: true, ... }               accepte, Y COMPRIS un second envoi
+//                                       du meme id (idempotent)
+//   200 { ok: true, inconnu: true }     annulation d'un id jamais recu :
+//                                       le poste passe au suivant
+//   401                                 secret absent ou faux : le poste reessaie
+//   400 { ok: false, erreur }           jamais acceptable : le poste l'ecarte.
+//                                       Les lignes fautives de `commandes`
+//                                       sont ECARTEES une a une (`ignorees`),
+//                                       400 seulement s'il n'en reste aucune.
+//                                       Aussi une erreur de la base de classe
+//                                       22 ou 23 (estRefusDeLaBase)
+//   503                                 base indisponible : le poste reessaie
+
+const TYPES_ENVOI_POSTE = new Set(['export', 'annulation']);
+// L'heure du clic, heure de Paris, a la seconde ; a la minute pour les plus
+// anciens exports du poste ("2026-09-30 10:55").
+const FORME_ID_EXPORT_POSTE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/;
+// `quand` en ISO AVEC son decalage (+02:00, ou Z). Sans decalage, l'heure
+// serait lue dans le fuseau du conteneur (UTC) : l'export glisserait d'une
+// ou deux heures, parfois sur la journee d'avant, et son numero serait faux.
+const FORME_QUAND_EXPORT_POSTE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+const LIMITE_COMMANDES_EXPORT_POSTE = 500;
+const LONGUEUR_BAC_MAX = 8;
+const LONGUEUR_INFO_POSTE_MAX = 200;   // fichier, verification_site : pour information
+
+// Une erreur de PostgreSQL qui vient du CORPS de l'envoi et non d'une panne :
+// classe SQLSTATE 22 (donnee invalide : une date impossible comme
+// 2026-02-30T10:00+02:00, qui passe la forme et Date.parse mais que la base
+// refuse en 22008 ; un octet NUL, 22021) ou 23 (contrainte). Le meme envoi
+// echouerait a l'identique a chaque essai : il repond 400, que le poste
+// ecarte. En 503, le poste le reessaierait sans fin, et sa file, servie dans
+// l'ordre, bloquerait tous les exports suivants. Tout le reste (connexion,
+// droits, table absente) reste un 503 : ca se repare, le poste reessaie.
+const estRefusDeLaBase = (err) => /^2[23]/.test(String(err?.code ?? ''));
+
+/**
+ * LE BAC ET LE NUMERO D'EXPORT d'une commande, pour l'onglet Commandes.
+ * A ajouter au SELECT (colonne) et au FROM (jointure) de toute requete qui
+ * rend des commandes ; attend l'alias `o` sur commandes. Declares AVANT la
+ * premiere route qui les interpole, comme SQL_COLONNES_STATUT_CRM, et ils
+ * n'interpolent eux-memes aucune autre constante.
+ *
+ * export_poste = { bac, numero, quand } du DERNIER export NON annule qui
+ * contient la commande, ou NULL. La commande est cherchee sur son id ET sur
+ * son numero_affiche : le poste donne le numero qu'il a lu.
+ * `numero` = rang de cet export parmi les exports NON annules de la meme
+ * journee de Paris, par heure (1 = premier export du jour). Il se calcule a
+ * la lecture : une annulation renumerote les exports suivants d'elle-meme.
+ * La borne basse (minuit de Paris du jour de l'export) passe par l'index
+ * ix_exports_poste_quand. Le controle SQL autonome de la migration 033
+ * reprend la MEME expression : si l'une change, l'autre aussi.
+ */
+const SQL_COLONNES_EXPORT_POSTE = `
+                    CASE WHEN xp.quand IS NULL THEN NULL
+                         ELSE json_build_object('bac', xp.bac, 'numero', xp.numero, 'quand', xp.quand)
+                    END AS export_poste`;
+const SQL_JOINTURE_EXPORT_POSTE = `
+               LEFT JOIN LATERAL (
+                    SELECT epc.bac, ep.quand,
+                           (SELECT count(*)::int
+                              FROM exports_poste ep2
+                             WHERE ep2.annule_le IS NULL
+                               AND ep2.quand >= date_trunc('day', ep.quand AT TIME ZONE 'Europe/Paris')
+                                                AT TIME ZONE 'Europe/Paris'
+                               AND (ep2.quand, ep2.id) <= (ep.quand, ep.id)) AS numero
+                      FROM exports_poste_commandes epc
+                      JOIN exports_poste ep ON ep.id = epc.export_id AND ep.annule_le IS NULL
+                     WHERE epc.commande IN (o.id, o.numero_affiche)
+                     ORDER BY ep.quand DESC, ep.id DESC
+                     LIMIT 1
+               ) xp ON true`;
+
+/**
+ * Une ligne de `commandes` telle que le poste l'envoie, normalisee :
+ * { ligne: { commande, bac } } ou { erreur }. Le numero est fait de
+ * chiffres seuls (1 a 20) ; le bac est NULL ou un texte court, sans
+ * espaces autour, en majuscules ("c41" devient "C41").
+ */
+function normaliserLigneExportPoste(brut) {
+    if (!brut || typeof brut !== 'object' || Array.isArray(brut)) return { erreur: 'ligne illisible' };
+    const commande = typeof brut.commande === 'number' && Number.isInteger(brut.commande)
+        ? String(brut.commande)
+        : typeof brut.commande === 'string' ? brut.commande.trim() : '';
+    if (!/^\d{1,20}$/.test(commande)) return { erreur: 'numero de commande invalide' };
+    let bac = null;
+    if (brut.bac !== null && brut.bac !== undefined) {
+        if (typeof brut.bac !== 'string') return { erreur: 'bac invalide' };
+        bac = brut.bac.trim().toUpperCase() || null;
+        if (bac !== null && bac.length > LONGUEUR_BAC_MAX) return { erreur: 'bac trop long' };
+    }
+    return { ligne: { commande, bac } };
+}
+
+/** Un champ d'information du poste (fichier, verification_site), ou NULL. */
+const infoPoste = (v) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, LONGUEUR_INFO_POSTE_MAX) : null);
+
+/**
+ * POST /api/expedition/exports : LA DEUXIEME ROUTE SANS SESSION.
+ *
+ * Authentification : x-crm-secret contre CRM_SECRET_EXPORT_POSTE, en temps
+ * constant, comme /api/avis/ingerer. Le secret n'apparait NULLE PART
+ * ailleurs : ni journal, ni message d'erreur, ni reponse.
+ *
+ * Corps, un par clic au poste :
+ *   { id, type: 'export', quand, fichier?, verification_site?,
+ *     commandes: [{ commande, bac }] }
+ *   { id, type: 'annulation', quand }
+ *
+ * L'export et ses lignes s'ecrivent en UNE transaction : un export a moitie
+ * ecrit montrerait des bacs a Jay sans les autres. Une ligne absente d'un
+ * second envoi reste en base (aucun DELETE) ; le poste renvoie de toute
+ * facon le meme contenu. Un second envoi ne touche JAMAIS annule_le : une
+ * annulation recue reste acquise.
+ * Une ligne de journal par appel, sans le secret.
+ */
+app.post('/api/expedition/exports', express.json({ limit: '256kb' }), async (req, res) => {
+    const presente = req.get('x-crm-secret') ?? '';
+    const octetsPresente = Buffer.from(presente);
+    const octetsAttendu = Buffer.from(SECRET_EXPORT_POSTE);
+    const autorise = octetsPresente.length === octetsAttendu.length
+        && timingSafeEqual(octetsPresente, octetsAttendu);
+    if (!autorise) {
+        console.warn('[poste] envoi refuse : secret absent ou faux');
+        return res.status(401).json({ ok: false, erreur: 'non autorise' });
+    }
+
+    // `detail` va au journal seulement (le message de PostgreSQL, par exemple).
+    const refuserEnvoi = (erreur, extra = {}, detail = '') => {
+        console.warn(`[poste] envoi refuse (400) : ${erreur}${detail ? ` (${detail})` : ''}`);
+        return res.status(400).json({ ok: false, erreur, ...extra });
+    };
+    const corps = req.body;
+    if (!corps || typeof corps !== 'object' || Array.isArray(corps)) return refuserEnvoi('corps illisible');
+    const id = typeof corps.id === 'string' ? corps.id : '';
+    if (!FORME_ID_EXPORT_POSTE.test(id)) return refuserEnvoi('id invalide');
+    if (!TYPES_ENVOI_POSTE.has(corps.type)) return refuserEnvoi('type inconnu');
+    const quand = typeof corps.quand === 'string' ? corps.quand.trim() : '';
+    if (!FORME_QUAND_EXPORT_POSTE.test(quand) || Number.isNaN(Date.parse(quand))) {
+        return refuserEnvoi('quand invalide (ISO avec decalage attendu)');
+    }
+
+    // --- Annulation : annule_le, une fois, jamais de DELETE --------------
+    // Le CTE lit l'etat d'AVANT l'UPDATE : `connu` dit si l'id existe, que
+    // l'annulation vienne d'etre posee ou l'ait ete deja.
+    if (corps.type === 'annulation') {
+        try {
+            const { rows } = await pool.query(
+                `WITH maj AS (
+                     UPDATE exports_poste SET annule_le = now()
+                      WHERE id = $1 AND annule_le IS NULL
+                  RETURNING id)
+                 SELECT EXISTS (SELECT 1 FROM maj) AS annule,
+                        EXISTS (SELECT 1 FROM exports_poste WHERE id = $1) AS connu`,
+                [id]
+            );
+            const { annule, connu } = rows[0];
+            if (!connu) {
+                console.log(`[poste] annulation ${id} : export inconnu, rien a annuler`);
+                return res.json({ ok: true, id, inconnu: true });
+            }
+            console.log(`[poste] annulation ${id} : ${annule ? 'posee' : 'deja posee'}`);
+            return res.json({ ok: true, id, deja_annule: !annule });
+        } catch (err) {
+            // pool.query rend lui-meme sa connexion au pool, et la detruit
+            // si l'erreur la concerne : rien a liberer ici.
+            if (estRefusDeLaBase(err)) {
+                return refuserEnvoi(`annulation refusee par la base (${err.code})`, {}, err.message);
+            }
+            console.error(`[poste] annulation ${id} impossible :`, err.message);
+            return res.status(503).json({ ok: false, erreur: 'donnees indisponibles' });
+        }
+    }
+
+    // --- Export : les lignes, triees une a une ---------------------------
+    if (!Array.isArray(corps.commandes)) return refuserEnvoi('commandes absentes');
+    if (corps.commandes.length > LIMITE_COMMANDES_EXPORT_POSTE) {
+        return refuserEnvoi(`plus de ${LIMITE_COMMANDES_EXPORT_POSTE} commandes`);
+    }
+    const lignes = [];
+    const ignorees = [];
+    const vues = new Set();
+    corps.commandes.forEach((brut, index) => {
+        const { erreur, ligne } = normaliserLigneExportPoste(brut);
+        const lu = ['string', 'number'].includes(typeof brut?.commande) ? String(brut.commande).slice(0, 40) : null;
+        if (erreur) { ignorees.push({ index, commande: lu, motif: erreur }); return; }
+        // La cle (export, commande) est unique : un doublon dans le meme
+        // envoi ferait echouer tout l'INSERT. La premiere occurrence gagne.
+        if (vues.has(ligne.commande)) {
+            ignorees.push({ index, commande: ligne.commande, motif: 'commande en double dans l\'export' });
+            return;
+        }
+        vues.add(ligne.commande);
+        lignes.push(ligne);
+    });
+    if (lignes.length === 0) return refuserEnvoi('aucune commande valide', { ignorees });
+
+    let client = null;
+    let erreurClient;   // passee a release() : une connexion en erreur est detruite
+    try {
+        client = await pool.connect();
+        await client.query('BEGIN');
+        // (xmax = 0) : vrai quand la ligne vient d'etre INSEREE, faux quand
+        // ON CONFLICT l'a mise a jour. C'est ce qui dit "deja recu".
+        const { rows } = await client.query(
+            `INSERT INTO exports_poste (id, quand, fichier, verification_site)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (id) DO UPDATE
+                SET quand = EXCLUDED.quand,
+                    fichier = COALESCE(EXCLUDED.fichier, exports_poste.fichier),
+                    verification_site = COALESCE(EXCLUDED.verification_site, exports_poste.verification_site)
+             RETURNING (xmax = 0) AS nouveau, annule_le`,
+            [id, quand, infoPoste(corps.fichier), infoPoste(corps.verification_site)]
+        );
+        await client.query(
+            `INSERT INTO exports_poste_commandes (export_id, commande, bac)
+             SELECT $1, l.commande, l.bac
+               FROM unnest($2::text[], $3::text[]) AS l (commande, bac)
+             ON CONFLICT (export_id, commande) DO UPDATE SET bac = EXCLUDED.bac`,
+            [id, lignes.map((l) => l.commande), lignes.map((l) => l.bac)]
+        );
+        await client.query('COMMIT');
+        const { nouveau, annule_le: annuleLe } = rows[0];
+        console.log(
+            `[poste] export ${id} : ${lignes.length} commande(s), ${ignorees.length} ignoree(s), `
+            + `${nouveau ? 'nouveau' : 'deja recu'}${annuleLe ? ', deja annule' : ''}`
+        );
+        res.json({ ok: true, id, deja_recu: !nouveau, annule: annuleLe !== null,
+                   lignes: lignes.length, ignorees });
+    } catch (err) {
+        erreurClient = err;
+        if (client) await client.query('ROLLBACK').catch(() => {});
+        if (estRefusDeLaBase(err)) {
+            return refuserEnvoi(`export refuse par la base (${err.code})`, { ignorees }, err.message);
+        }
+        console.error(`[poste] export ${id} impossible :`, err.message);
+        res.status(503).json({ ok: false, erreur: 'donnees indisponibles' });
+    } finally {
+        // release(err) et non release() : une connexion coupee au milieu de
+        // la transaction ne doit pas retourner au pool, la requete suivante
+        // tomberait dessus. Les autres transactions du fichier liberent par
+        // release() seul ; celle-ci sert un appelant qui reessaie, d'ou le
+        // soin en plus.
+        client?.release(erreurClient);
     }
 });
 
@@ -4662,6 +4959,10 @@ app.get('/api/commandes/libelles', exigerSession, async (req, res) => {
  * Reponse : { commandes, total, page, pages, par_page, filtres: { paiements,
  * livraisons } } — `filtres` porte les libelles courts distincts, pour les
  * listes deroulantes de l'ecran.
+ *
+ * Chaque commande porte `export_poste` : { bac, numero, quand } du dernier
+ * export non annule du poste d'expedition qui la contient, ou null
+ * (SQL_COLONNES_EXPORT_POSTE, migration 033). Lecture seule.
  */
 app.get('/api/commandes', exigerSession, async (req, res) => {
     const q = numeroSansEspaces(String(req.query.q ?? '').trim());
@@ -4711,10 +5012,12 @@ app.get('/api/commandes', exigerSession, async (req, res) => {
                                     ORDER BY l.id)
                            FROM lignes_commande l WHERE l.commande_id = o.id),
                         '[]'::json) AS lignes,
-                    ${SQL_COLONNES_STATUT_CRM}
+                    ${SQL_COLONNES_STATUT_CRM},
+                    ${SQL_COLONNES_EXPORT_POSTE}
                FROM commandes o
                LEFT JOIN clients c ON c.id = o.client_id
                ${SQL_JOINTURES_STATUT_CRM}
+               ${SQL_JOINTURE_EXPORT_POSTE}
               WHERE ($1::boolean
                      OR o.id             ILIKE '%' || $2 || '%' ESCAPE '\\'
                      OR o.numero_affiche ILIKE '%' || $2 || '%' ESCAPE '\\'
@@ -4823,10 +5126,15 @@ async function lireCommandesEnrichies(ids, maintenant = new Date()) {
                                      ORDER BY l.id)
                        FROM lignes_commande l WHERE l.commande_id = o.id),
                     '[]'::json) AS lignes,
-                ${SQL_COLONNES_STATUT_CRM}
+                ${SQL_COLONNES_STATUT_CRM},
+                -- Le bac et le numero d'export (migration 033) : la ligne
+                -- rendue apres un geste les garde, et le panneau
+                -- (/api/commandes/:id/details) les recoit aussi.
+                ${SQL_COLONNES_EXPORT_POSTE}
            FROM commandes o
            LEFT JOIN clients c ON c.id = o.client_id
            ${SQL_JOINTURES_STATUT_CRM}
+           ${SQL_JOINTURE_EXPORT_POSTE}
           WHERE o.id = ANY($1::text[])`,
         [ids]
     );

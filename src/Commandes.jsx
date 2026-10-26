@@ -15,7 +15,7 @@ import { C, font, mono } from './palette.js';
 import { lireCommandes, lireProduits } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire, Numero } from './composants.jsx';
 import {
-    cleJour, jourLong, heureCourte, euros, statutCommande, lignesProduitsAffichees,
+    cleJour, jourLong, heureCourte, dateHeure, euros, statutCommande, lignesProduitsAffichees,
 } from './format.js';
 import ValidationCommande, { recemmentValidee } from './ValidationCommande.jsx';
 import PanneauCommande from './PanneauCommande.jsx';
@@ -224,7 +224,7 @@ export default function Commandes({ surOuvrirFiche, surErreurDonnees, cible }) {
                 commandes.length === 0
                     ? <Carte><Vide>Aucune commande.</Vide></Carte>
                     : <Carte style={{ overflow: 'hidden' }}>
-                        {/* Neuf colonnes : le tableau defile dans sa carte
+                        {/* Onze colonnes : le tableau defile dans sa carte
                             plutot que de faire deborder la page. */}
                         <div style={styles.defilement}>
                             <table style={styles.tableau}>
@@ -239,6 +239,8 @@ export default function Commandes({ surOuvrirFiche, surErreurDonnees, cible }) {
                                         <Th>Total</Th>
                                         <Th>Paiement</Th>
                                         <Th>Livraison</Th>
+                                        <Th>Export n°</Th>
+                                        <Th>Bac</Th>
                                     </tr>
                                 </thead>
                                 <tbody>
@@ -316,7 +318,7 @@ function Pagination({ page, pages, total, surAller }) {
     );
 }
 
-const NB_COLONNES = 9;
+const NB_COLONNES = 11;
 
 /** La couleur du point d'une pastille de statut, depuis son ton. */
 function couleurPoint(ton) {
@@ -473,6 +475,20 @@ function LigneCommande({ commande, surOuvrirFiche, rang, catalogue, ouvert,
                     )}
                 </Td>
 
+                {/* LE POSTE D'EXPEDITION (migration 033), lecture seule : le
+                    numero d'export du jour (1 = premier export de la journee,
+                    exports annules sautes, l'heure au survol) et le bac.
+                    "-" tant que le poste n'a rien envoye pour la commande. */}
+                <Td style={{ whiteSpace: 'nowrap' }}>
+                    {commande.export_poste
+                        ? <span title={`Export du ${dateHeure(commande.export_poste.quand)}`}>{commande.export_poste.numero}</span>
+                        : <span style={styles.absent}>-</span>}
+                </Td>
+
+                <Td style={styles.bac}>
+                    {commande.export_poste?.bac ?? <span style={styles.absent}>-</span>}
+                </Td>
+
             </tr>
 
             {blocValidation && (
@@ -567,6 +583,8 @@ const styles = {
     produit: { fontSize: 13, lineHeight: 1.5 },
     primo: { fontSize: 11, color: C.blue, fontWeight: 600, marginTop: 3 },
     tracking: { fontFamily: mono, fontSize: 11.5, color: C.soft, marginTop: 3 },
+    // Le bac se lit comme une etiquette du poste : chasse fixe, gras.
+    bac: { fontFamily: mono, fontWeight: 700, whiteSpace: 'nowrap' },
     absent: { color: C.soft, fontSize: 12.5 },
 
     boutonModifier: {

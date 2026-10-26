@@ -165,6 +165,7 @@ process.env.CRM_WEBHOOK_STOCK_MOUVEMENT = 'https://banc.invalid/webhook/crm-stoc
 process.env.CRM_BOUTIQUE_URL = URL_BOUTIQUE;
 process.env.CRM_AVIS_GARANTIS_CLE = 'cle-factice-de-banc';
 process.env.CRM_SECRET_INGESTION_AVIS = 'banc-ingestion-avis-sans-valeur-reelle';
+process.env.CRM_SECRET_EXPORT_POSTE = 'banc-export-poste-sans-valeur-reelle-32c';
 process.env.CRM_AVIS_TACHES_DEPUIS = '2026-01-01';
 process.env.CRM_UTILISATEUR_SAV = 'Jay';
 process.env.CRM_PORT = String(PORT);

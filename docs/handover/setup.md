@@ -77,6 +77,7 @@ What each does is in [codebase.md](codebase.md), section "Tests and checks". If 
    $env:CRM_BOUTIQUE_URL = 'https://cbdoo.fr'
    $env:CRM_AVIS_GARANTIS_CLE = 'cle-factice-locale'
    $env:CRM_SECRET_INGESTION_AVIS = 'local-dev-ingestion-secret-at-least-32-chars'
+   $env:CRM_SECRET_EXPORT_POSTE = 'local-dev-export-poste-secret-at-least-32-chars'
    $env:CRM_AVIS_TACHES_DEPUIS = '2026-01-01'
    ```
 
