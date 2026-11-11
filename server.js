@@ -2989,6 +2989,9 @@ app.delete('/api/retours/:id', exigerSession, async (req, res) => {
 // ---------------------------------------------------------------------
 
 const LIMITE_RENVOIS = 200;
+// Ce que le poste d'expedition lit en une fois (GET /api/expedition/renvois) :
+// quelques renvois par jour, 100 couvre une fenetre de deux semaines.
+const LIMITE_RENVOIS_POSTE = 100;
 const LIMITE_TEXTE_RENVOI = 2_000;
 
 /** Controle d'une date AAAA-MM-JJ par aller-retour — new Date('2026-02-30')
@@ -4661,6 +4664,60 @@ app.post('/api/expedition/exports', express.json({ limit: '256kb' }), async (req
         // release() seul ; celle-ci sert un appelant qui reessaie, d'ou le
         // soin en plus.
         client?.release(erreurClient);
+    }
+});
+
+/**
+ * GET /api/expedition/renvois?depuis=AAAA-MM-JJ&jusqua=AAAA-MM-JJ : LES
+ * RENVOIS A PREPARER, pour le poste d'expedition (10/11/2026).
+ *
+ * Le bureau de Bordeaux preparait les renvois a part (un fichier, les
+ * etiquettes dans une conversation Signal). Le poste les lit ici a chaque
+ * « Preparer les etiquettes » et les traite comme des commandes : un bac,
+ * des etiquettes sachet, la liste a cocher.
+ *
+ * Meme authentification que POST /api/expedition/exports : x-crm-secret
+ * contre CRM_SECRET_EXPORT_POSTE, en temps constant. LECTURE SEULE : la
+ * route n'ecrit rien, et ne coche jamais « traite » (c'est le geste de Jay).
+ *
+ * Rend les renvois NON TRAITES dont la date de renvoi est dans la fenetre,
+ * les plus anciens d'abord. `lignes` = les produits structures
+ * [{ variete, grammage, quantite, libre }], ou null quand Jay les a saisis
+ * en texte (commande inconnue du CRM) : le poste montre alors `produits`
+ * tel quel, sans etiquette. `client` = le nom de la fiche, sinon le nom
+ * libre. Le poste retient lui-meme ceux qu'il a deja pris : un renvoi
+ * rendu deux fois n'est prepare qu'une fois.
+ */
+app.get('/api/expedition/renvois', async (req, res) => {
+    const presente = Buffer.from(req.get('x-crm-secret') ?? '');
+    const attendu = Buffer.from(SECRET_EXPORT_POSTE);
+    if (presente.length !== attendu.length || !timingSafeEqual(presente, attendu)) {
+        console.warn('[poste] renvois refuses : secret absent ou faux');
+        return res.status(401).json({ ok: false, erreur: 'non autorise' });
+    }
+    const depuis = String(req.query.depuis ?? '');
+    const jusqua = String(req.query.jusqua ?? '');
+    if (!dateValide(depuis) || !dateValide(jusqua)) {
+        return res.status(400).json({ ok: false, erreur: 'depuis et jusqua attendus en AAAA-MM-JJ' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `SELECT r.id, to_char(r.date_renvoi, 'YYYY-MM-DD') AS date_renvoi,
+                    r.commande_numero, COALESCE(cl.nom, r.client_nom) AS client,
+                    r.transporteur, r.produits, r.cause, r.lignes
+               FROM renvois r
+               LEFT JOIN clients cl ON cl.id = r.client_id
+              WHERE NOT r.traite
+                AND r.date_renvoi BETWEEN $1::date AND $2::date
+              ORDER BY r.date_renvoi, r.id
+              LIMIT $3`,
+            [depuis, jusqua, LIMITE_RENVOIS_POSTE]
+        );
+        console.log(`[poste] renvois ${depuis} a ${jusqua} : ${rows.length}`);
+        res.json({ ok: true, renvois: rows.map((r) => ({ ...r, lignes: lignesDeBase(r.lignes) })) });
+    } catch (err) {
+        console.error('[poste] renvois illisibles :', err.message);
+        res.status(503).json({ ok: false, erreur: 'donnees indisponibles' });
     }
 });
 

@@ -97,6 +97,16 @@ function repondre(texte, params = []) {
                           validee_le: null, probleme_motif: null,
                           export_poste: { bac: 'C41', numero: 2, quand: '2026-10-20T09:31:07+02:00' } }] };
     }
+    // GET /api/expedition/renvois : les renvois non traites de la fenetre.
+    if (/FROM renvois r/.test(t) && /NOT r\.traite/.test(t)) {
+        return { rows: [
+            { id: 1437, date_renvoi: '2026-11-10', commande_numero: '459906', client: 'Marie Durand',
+              transporteur: 'Colissimo', produits: '2 × 10 g WHITE WIDOW V3', cause: 'colis perdu',
+              lignes: [{ variete: 'WHITE WIDOW V3', grammage: 10, quantite: 2, libre: false }] },
+            { id: 1438, date_renvoi: '2026-11-10', commande_numero: null, client: 'Paul Texte',
+              transporteur: null, produits: '1 grinder', cause: null, lignes: null },
+        ] };
+    }
     return { rows: [] };
 }
 
@@ -335,6 +345,37 @@ dit('la requete de la liste joint le dernier export non annule',
 dit('export_poste arrive jusqu a l ecran',
     liste.statut === 200 && liste.corps?.commandes?.[0]?.export_poste?.bac === 'C41'
     && liste.corps?.commandes?.[0]?.export_poste?.numero === 2, liste.corps?.commandes?.[0]?.export_poste);
+
+// --- 10. GET /api/expedition/renvois : les renvois a preparer --------
+const lire = (requete, options) => appeler(`/api/expedition/renvois${requete}`, undefined, { methode: 'GET', ...options });
+const FENETRE = '?depuis=2026-11-01&jusqua=2026-11-10';
+sql.length = 0;
+const rvSans = await lire(FENETRE, { secret: '' });
+const rvFaux = await lire(FENETRE, { secret: 'x'.repeat(SECRET.length) });
+dit('renvois sans secret : 401, rien n est lu', rvSans.statut === 401 && rvFaux.statut === 401 && sql.length === 0,
+    [rvSans.statut, rvFaux.statut]);
+for (const q of ['', '?depuis=2026-11-01', '?depuis=01/11/2026&jusqua=2026-11-10', '?depuis=2026-02-30&jusqua=2026-11-10']) {
+    const r = await lire(q);
+    dit(`renvois, fenetre fautive « ${q} » : 400 ok false`, r.statut === 400 && r.corps?.ok === false, r.corps);
+}
+sql.length = 0;
+const rv = await lire(FENETRE);
+dit('renvois : 200 ok, les deux rendus', rv.statut === 200 && rv.corps?.ok === true && rv.corps?.renvois?.length === 2, rv.corps);
+const lecture = sql.find((x) => /FROM renvois r/.test(x.texte));
+dit('renvois : seuls les NON TRAITES de la fenetre, bornes en parametres',
+    /NOT r\.traite/.test(lecture?.texte ?? '') && /BETWEEN \$1::date AND \$2::date/.test(lecture?.texte ?? '')
+    && lecture?.params?.[0] === '2026-11-01' && lecture?.params?.[1] === '2026-11-10', lecture);
+dit('renvois : LECTURE SEULE (ni INSERT, ni UPDATE, ni DELETE)', sql.every((x) => /^SELECT/.test(x.texte)), sql.map((x) => x.texte.slice(0, 30)));
+dit('renvois : les lignes structurees arrivent telles quelles',
+    rv.corps?.renvois?.[0]?.id === 1437 && rv.corps?.renvois?.[0]?.lignes?.[0]?.variete === 'WHITE WIDOW V3'
+    && rv.corps?.renvois?.[0]?.lignes?.[0]?.quantite === 2, rv.corps?.renvois?.[0]);
+dit('renvois : un renvoi en texte libre a lignes null et son texte',
+    rv.corps?.renvois?.[1]?.lignes === null && rv.corps?.renvois?.[1]?.produits === '1 grinder', rv.corps?.renvois?.[1]);
+enPanne = true;
+const rvPanne = await lire(FENETRE);
+enPanne = false;
+dit('renvois, base en panne : 503 ok false', rvPanne.statut === 503 && rvPanne.corps?.ok === false, rvPanne.statut);
+dit('le secret n apparait toujours dans aucune ligne de journal', !journal.some((l) => l.includes(SECRET)));
 
 console.log(ko === 0 ? '\nTOUT PASSE' : `\n${ko} ECHEC(S)`);
 process.exit(ko === 0 ? 0 : 1);
