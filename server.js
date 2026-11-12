@@ -7198,6 +7198,11 @@ app.post('/api/stock/mouvements/:id/annuler', exigerSession, express.json({ limi
 //                      remboursee, attente expiree) : la fleur n'est pas
 //                      partie, Jay fait « Annuler » (contre-passation).
 //                      PAS DE CONTRE-PASSATION AUTOMATIQUE.
+//                      Depuis le 12/11/2026, les RETRAITS (+, annulation_export
+//                      ecrite par « Enlever ») comptent aussi : un retrait
+//                      compense un export qui, commande annulee avant, n'aura
+//                      jamais lieu. Les grammes sortis et retires sont donnes
+//                      a part, jamais additionnes.
 //   note_a_reporter    une note ecrite pendant que la commande etait
 //                      « En attente » (note seule, stock inchange), et la
 //                      commande est payee depuis, sans mouvement SAV
@@ -7213,18 +7218,22 @@ const DELAI_PREMIERES_ALERTES_STOCK = 90 * 1000;
 async function lireAlertesStock({ journal = true } = {}) {
     const maintenant = new Date();
     // 1. Les commandes qui ont des SORTIES de stock vivantes (types de sens
-    //    −1, ni contre-passation, ni contre-passees). Un retour revendable
-    //    (+) sur une commande remboursee est normal, il n'alerte pas.
+    //    −1) ou des RETRAITS vivants (annulation_export, +), ni
+    //    contre-passation, ni contre-passes. Un retour revendable (+) sur
+    //    une commande remboursee est normal, il n'alerte pas.
     const typesSortie = TYPES_MOUVEMENT.filter((t) => t.sens === -1).map((t) => t.code);
+    const typesAlerte = [...typesSortie, 'annulation_export'];
     const { rows: vivants } = await pool.query(
-        `SELECT m.commande_id, count(*)::int AS n, sum(m.grammes)::int AS grammes,
+        `SELECT m.commande_id, count(*)::int AS n,
+                COALESCE(sum(m.grammes) FILTER (WHERE m.type = ANY($2::text[])), 0)::int AS grammes_sortis,
+                COALESCE(sum(m.grammes) FILTER (WHERE m.type = 'annulation_export'), 0)::int AS grammes_retires,
                 max(m.cree_le) AS dernier_le
            FROM mouvements_sav m
            LEFT JOIN mouvements_sav cp ON cp.annule_uuid = m.uuid
           WHERE m.commande_id IS NOT NULL
             AND m.type = ANY($1::text[]) AND cp.id IS NULL
           GROUP BY m.commande_id`,
-        [typesSortie]
+        [typesAlerte, typesSortie]
     );
     // 2. Les notes ecrites En attente, sans mouvement SAV apres elles.
     const { rows: notes } = await pool.query(
@@ -7253,12 +7262,18 @@ async function lireAlertesStock({ journal = true } = {}) {
     for (const v of vivants) {
         const cmd = commandes.get(v.commande_id);
         if (!cmd || cmd.crm.code !== 'non_validee') continue;
+        const gestes = [
+            v.grammes_sortis > 0 ? `${v.grammes_sortis} g sortis` : null,
+            v.grammes_retires > 0 ? `${v.grammes_retires} g retirés` : null,
+        ].filter(Boolean).join(', ');
         alertes.push({
             cle: `commande_annulee:${cmd.id}`, motif: 'commande_annulee',
             commande_id: cmd.id, numero_affiche: cmd.numero_affiche ?? cmd.id,
             crm: { code: cmd.crm.code, texte: cmd.crm.texte, ton: cmd.crm.ton, slug: cmd.crm.slug },
-            mouvements: v.n, grammes: v.grammes, le: v.dernier_le,
-            detail: `${cmd.crm.texte} (${cmd.crm.slug}) avec ${v.n} mouvement${v.n > 1 ? 's' : ''} SAV, ${v.grammes} g : à contre-passer`,
+            // `grammes` : les sorties seules, comme avant le 12/11 ; les
+            // retraits a part.
+            mouvements: v.n, grammes: v.grammes_sortis, grammes_retires: v.grammes_retires, le: v.dernier_le,
+            detail: `${cmd.crm.texte} (${cmd.crm.slug}) avec ${v.n} mouvement${v.n > 1 ? 's' : ''} SAV (${gestes}) : à contre-passer`,
         });
     }
     for (const n of notes) {

@@ -179,6 +179,22 @@ function repondre(texte, params = []) {
         return { rows: [] };
     }
     if (/nextval\('mouvements_sav_id_seq'\)/.test(t)) return { rows: [{ nextval: String(prochainId++) }] };
+    // Les alertes stock (lireAlertesStock) : les mouvements vivants par
+    // commande, sorties et retraits a part, comme la requete SQL.
+    if (/FROM mouvements_sav m/.test(t) && /GROUP BY m\.commande_id/.test(t)) {
+        const [typesAlerte, typesSortie] = params;
+        const parCommande = new Map();
+        for (const l of mouvementsBase.values()) {
+            if (!l.commande_id || !typesAlerte.includes(l.type) || contrePasseur(l)) continue;
+            const a = parCommande.get(l.commande_id)
+                ?? { commande_id: l.commande_id, n: 0, grammes_sortis: 0, grammes_retires: 0, dernier_le: l.cree_le };
+            a.n += 1;
+            if (typesSortie.includes(l.type)) a.grammes_sortis += l.grammes;
+            if (l.type === 'annulation_export') a.grammes_retires += l.grammes;
+            parCommande.set(l.commande_id, a);
+        }
+        return { rows: [...parCommande.values()] };
+    }
     // --- Retirer un ajout (15/10/2026) : la lecture d'un mouvement par id,
     // les ajouts vivants d'une commande, et la contre-passation.
     if (/FROM mouvements_sav m/.test(t) && /WHERE m\.id = \$1/.test(t)) {
@@ -953,6 +969,42 @@ const reessai = await appeler('/api/commandes/457118/modifier', {
 dit('Réessayer apres le retrait : 409 saisie close, AUCUNE note renvoyee vers Woo',
     reessai.statut === 409 && reessai.corps?.saisie_close === true && envoisWoo.length === 1, reessai.corps);
 noteClientWoo = 'Livrer avant vendredi.'; webhookRecuLe = null;
+
+// --- 5 d. L'alerte « commande annulee » voit aussi les RETRAITS (12/11/2026)
+// Un ajout (−) et un retrait de cadeau (+) ecrits pendant « A valider »,
+// puis la commande est annulee : les deux sont a contre-passer.
+mouvementsBase.clear(); notesBase.length = 0; envoisWoo.length = 0; envoisStock.length = 0;
+lignesCommande = enLignes(LIGNES_461433); statutWoo = 'processing';
+const avantAnnulation = await appeler('/api/commandes/457118/modifier', {
+    uuid: '46143300-0000-4000-8000-000000000020',
+    lignes: [
+        { action: 'ajouter', motif: 'cadeau_ajout', variete: 'WHITE WIDOW V3', grammage: 1, quantite: 1 },
+        { action: 'enlever', ligne_id: 21, quantite: 1 },
+    ],
+});
+dit('alerte : ajout 1 g + retrait 2 g ecrits pendant A valider', avantAnnulation.statut === 200 && mouvementsBase.size === 2,
+    avantAnnulation.corps?.erreur);
+const sansAlerte = await appeler('/api/stock/alertes', {}, 'GET');
+dit('alerte : rien tant que la commande est A valider', (sansAlerte.corps?.alertes ?? []).length === 0, sansAlerte.corps);
+statutWoo = 'cancelled';
+const alerte = await appeler('/api/stock/alertes', {}, 'GET');
+const alA = alerte.corps?.alertes?.[0];
+dit('alerte : commande annulee, 2 mouvements, 1 g sortis et 2 g retires, a part',
+    alerte.statut === 200 && alA?.motif === 'commande_annulee' && alA?.mouvements === 2
+    && alA?.grammes === 1 && alA?.grammes_retires === 2 && /1 g sortis, 2 g retirés/.test(alA?.detail ?? ''), alA);
+// Un retrait seul : il alerte aussi (avant le 12/11, il passait inapercu).
+const ajoutOte = [...mouvementsBase.values()].find((m) => m.type === 'cadeau_ajout');
+mouvementsBase.delete(ajoutOte.uuid);
+const alerteRetrait = await appeler('/api/stock/alertes', {}, 'GET');
+const alB = alerteRetrait.corps?.alertes?.[0];
+dit('alerte : un retrait seul sur commande annulee alerte, 0 g sortis, 2 g retires',
+    alB?.mouvements === 1 && alB?.grammes === 0 && alB?.grammes_retires === 2 && /2 g retirés/.test(alB?.detail ?? '')
+    && !/sortis/.test(alB?.detail ?? ''), alB);
+dit('libelle : le retrait s affiche « Retrait »',
+    (await appeler('/api/commandes/457118/details', {}, 'GET')).statut === 200
+    && (await import('../../mouvements-stock.js')).libelleType('annulation_export') === 'Retrait');
+statutWoo = 'processing'; lignesCommande = enLignes(LIGNES);
+mouvementsBase.clear(); notesBase.length = 0; envoisWoo.length = 0; envoisStock.length = 0;
 
 // --- 6. Sans session, rien ne passe ----------------------------------
 const memoire = cookie;
