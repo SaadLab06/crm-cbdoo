@@ -266,3 +266,10 @@ remboursée est autorisé (exception de D18).
 
 **Rien de rétroactif** : renvois et retours existants ont `lignes` NULL, ils
 ne bougent pas.
+
+**12/11/2026** : les lignes d'un renvoi ou d'un retour ne repassent plus
+toutes au catalogue à chaque étape. Une ligne dont la variété est dans la
+commande (cadeau compris, grammage quelconque) ou déjà enregistrée sur ce
+renvoi / ce retour passe telle quelle ; le catalogue ne lui donne que ses
+identifiants et peut être injoignable. Les autres lignes restent contrôlées
+au catalogue, comme un ajout. Banc : `outils/bancs/route-retours-renvois.mjs`.
