@@ -27,8 +27,7 @@ import { useState } from 'react';
 import { C, font, mono } from './palette.js';
 import { modifierCommande, retirerAjout } from './api.js';
 import { nomProduitAffiche } from './format.js';
-import { decouperProduit, redigerNoteModification } from '../composition-commande.js';
-import { sansMarqueCadeau } from '../mouvements-stock.js';
+import { ligneARetirer, redigerNoteModification } from '../composition-commande.js';
 import { stockAutorise, messageNoteSeule } from '../statut-commande.js';
 import ChoixProduits, { blocageLignes, lignesPretes, nouvelUuid } from './ChoixProduits.jsx';
 
@@ -42,18 +41,22 @@ const MOTIFS_AJOUT = [
 
 /**
  * Les produits de la commande tels qu'on peut les ENLEVER : une ligne par
- * ligne de commande, variete et grammage lus dans le nom (un cadeau est
- * de la fleur, sans son paquet), quantite de la ligne. Sans grammage
- * (grinder, box) : la ligne se retire dans la note seulement.
+ * ligne de commande, variete et grammage lus dans le nom DE LA LIGNE
+ * (ligneARetirer, la meme lecture que le serveur), quantite de la ligne.
+ * Un cadeau est de la fleur, sans son paquet, au grammage de la commande
+ * meme si la boutique ne le vend pas (12/11/2026). Sans grammage (grinder,
+ * box) : la ligne se retire dans la note seulement. Le serveur recoit
+ * l'id de la ligne (`ligne_id`) et relit tout de son cote.
  */
 function produitsDeLaCommande(lignes) {
     return (lignes ?? []).map((l, i) => {
-        const d = decouperProduit(l.produit);
+        const r = ligneARetirer(l.produit);
+        const quantite = l.quantite || 1;
+        const ligneId = Number.isInteger(l.ligne_id) ? l.ligne_id : null;
         const cle = String(l.ligne_id ?? l.id ?? i);
-        if (!d) return { cle, variete: nomProduitAffiche(l.produit), grammage: null, quantite: l.quantite || 1, libelle: nomProduitAffiche(l.produit) };
-        const { nom } = sansMarqueCadeau(d.variete);
-        return { cle, variete: nom, grammage: d.grammes, quantite: l.quantite || 1,
-                 libelle: `${nom} ${d.grammes}g${(l.quantite || 1) > 1 ? ` ×${l.quantite}` : ''}` };
+        if (r.grammage === null) return { cle, ligneId, variete: r.variete, grammage: null, quantite, libelle: nomProduitAffiche(l.produit) };
+        return { cle, ligneId, variete: r.variete, grammage: r.grammage, quantite,
+                 libelle: `${r.variete} ${r.grammage}g${quantite > 1 ? ` ×${quantite}` : ''}` };
     });
 }
 
@@ -93,8 +96,11 @@ export default function ModificationCommande({ commande, catalogue, ajoutsEnregi
     for (const p of produits) {
         const q = retraits[p.cle];
         if (q === undefined) continue;
+        // variete / grammage : pour l'apercu de la note ; le serveur les
+        // relit dans la ligne `ligne_id`.
         lignes.push({ action: 'enlever', motif: 'annulation_export', variete: p.variete,
-                      grammage: p.grammage, quantite: q });
+                      grammage: p.grammage, quantite: q,
+                      ...(p.ligneId !== null ? { ligne_id: p.ligneId } : {}) });
     }
     for (const a of lignesPretes(ajouts)) lignes.push({ action: 'ajouter', ...a });
     const note = redigerNoteModification(lignes, commentaire);

@@ -72,6 +72,9 @@ const CATALOGUE = [
     produit(197722, 'LA CRÈME', [[10, 197726], [20, 197727]]),
     produit(60941, 'SMALL BUD OG', [[10, 60944], [20, 60945]]),
     produit(91992, 'AK-47 CBD', [[10, 91996], [100, 91998]]),
+    // La variete du cadeau de 46 14 33 (12/11/2026) : vendue en 1, 4, 10,
+    // 20, 50, 100 g — PAS en 2 g, le grammage du cadeau.
+    produit(88001, 'AMNESIA HAZE', [[1, 88011], [4, 88014], [10, 88010], [20, 88020], [50, 88050], [100, 88100]]),
     // Le produit de 459149 (15/10/2026), ajoute par erreur puis retire.
     produit(77001, 'LIBANAIS ROUGE', [[2, 77002], [4, 77003]]),
     // Le piege : un cadeau, qui se decoupe parfaitement en « variete »
@@ -94,6 +97,11 @@ let prochainId = 100;
 // Le statut Woo de la commande du banc : processing (A valider), ou
 // on-hold pour la regle stock / statut (partie 0, 29/09/2026).
 let statutWoo = 'processing';
+// Les lignes de la commande que rend la lecture enrichie (le panneau et la
+// route « Modifier » les lisent) : celles de 457118 par defaut, celles d'un
+// cas d'essai sinon. Forme de lireCommandesEnrichies : { ligne_id, produit, quantite }.
+const enLignes = (lignes) => lignes.map((l) => ({ ligne_id: l.id, produit: l.produit, quantite: l.quantite }));
+let lignesCommande = enLignes(LIGNES);
 
 // Ce qu'un ROLLBACK doit defaire (« Retirer » contre-passe AVANT l'appel
 // Woo : un refus de Woo efface la contre-passation). Seules les ecritures
@@ -124,7 +132,7 @@ function repondre(texte, params = []) {
     if (/FROM commandes o/.test(t) && /o\.id = ANY\(\$1::text\[\]\)/.test(t)) {
         if (!(params[0] ?? []).includes('457118')) return { rows: [] };
         return { rows: [{ id: '457118', numero_affiche: '457118', statut: statutWoo,
-                          date_commande: new Date(), date_paiement: new Date(), lignes: [],
+                          date_commande: new Date(), date_paiement: new Date(), lignes: lignesCommande,
                           validee_le: null, probleme_motif: null }] };
     }
     if (/FROM mouvements_sav m/.test(t) && /m\.uuid = ANY/.test(t)) {
@@ -456,15 +464,21 @@ await refus({ uuid: UUID, lignes: [{ action: 'enlever', variete: 'WHITE WIDOW V3
     'quantite 0 : refusee');
 await refus({ uuid: UUID, lignes: [{ action: 'vendre', variete: 'WHITE WIDOW V3', grammage: 10, quantite: 1 }] },
     'action inconnue : refusee');
-// Un retrait hors catalogue PASSE (produit retire de la vente, D17) :
+// Un retrait hors catalogue PASSE (produit retire de la vente, D17), s'il
+// est dans la commande (12/11/2026 : un retrait porte sur une ligne) :
 mouvementsBase.clear(); notesBase.length = 0; envoisStock.length = 0;
+lignesCommande = enLignes([...LIGNES, { id: 17, produit: 'VIEILLE VARIETE RETIREE - 20 grammes', quantite: 1 }]);
 const hors = await appeler('/api/commandes/457118/modifier', {
     uuid: '44444444-2222-4333-8444-555555555555',
-    lignes: [{ action: 'enlever', variete: 'VIEILLE VARIETE RETIREE', grammage: 20, quantite: 1 }],
+    lignes: [{ action: 'enlever', ligne_id: 17, quantite: 1 }],
 });
 dit('un retrait hors catalogue passe, sans identifiant boutique',
     hors.statut === 200 && [...mouvementsBase.values()][0]?.product_id === null
     && [...mouvementsBase.values()][0]?.grammes === 20, hors.corps?.erreur);
+lignesCommande = enLignes(LIGNES);
+await refus({ uuid: '44444444-2222-4333-8444-555555555556',
+              lignes: [{ action: 'enlever', variete: 'VIEILLE VARIETE RETIREE', grammage: 20, quantite: 1 }] },
+    'un retrait qui n est PAS dans la commande : refuse (ancienne forme)');
 
 // --- 5 a. Le poids libre (partie 1.1, 29/09/2026) --------------------
 mouvementsBase.clear(); notesBase.length = 0; envoisStock.length = 0; envoisWoo.length = 0;
@@ -495,6 +509,127 @@ const libreInconnue = await appeler('/api/commandes/457118/modifier', {
     lignes: [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'PAS AU CATALOGUE', grammage: 3, quantite: 1, libre: true }],
 });
 dit('poids libre sur une variete inconnue : refuse', libreInconnue.statut === 400, libreInconnue.corps);
+
+// --- 5 c. Un retrait porte sur SA ligne de commande (12/11/2026) -------
+// Commande 46 14 33 (11/11/2026, Steeve Richet) : « Enlever » sur le cadeau
+// « 🎁 AMNESIA HAZE 2g » rendait « 2 g n'existe pas pour AMNESIA HAZE, cette
+// variete existe en 1, 4, 10, 20, 50, 100 g », et « Réessayer » pareil.
+// Un retrait se lit dans la ligne de la commande, jamais au catalogue.
+const LIGNES_461433 = [
+    { id: 21, produit: '🎁 AMNESIA HAZE - 2 grammes', quantite: 1 },                     // cadeau, 2 g pas vendu
+    { id: 22, produit: 'SMALL BUD SHIVA HAZE - 20 grammes', quantite: 1 },              // pas au catalogue du banc
+    { id: 23, produit: 'SMALL BUD EMERALD JACK - 10 grammes', quantite: 1 },
+    { id: 24, produit: '🎁 – AMNESIA HAZE (2 grammes achetés = 1 gramme offert) - 1 gramme', quantite: 1 },  // cadeau, 1 g vendu, nom habille
+    { id: 25, produit: 'WHITE WIDOW V3 - 4 grammes', quantite: 2 },                     // ligne normale
+    { id: 26, produit: '🎁 – SMALL BUD OG (2 grammes achetés = 1 gramme offert ; 15 g max) - 3 grammes', quantite: 1 },  // cadeau, 3 g pas vendu
+    { id: 27, produit: '🎁 – GRINDER', quantite: 1 },                                     // cadeau sans poids
+];
+const viderEssai = () => { mouvementsBase.clear(); notesBase.length = 0; envoisStock.length = 0; envoisWoo.length = 0; };
+const retirer = (uuid, lignes) => appeler('/api/commandes/457118/modifier', { uuid, lignes });
+const seulMouvement = () => [...mouvementsBase.values()][0];
+lignesCommande = enLignes(LIGNES_461433);
+
+// a) Cadeau a grammage INEXISTANT (2 g), commande a valider : stock autorise.
+viderEssai(); statutWoo = 'processing';
+const c2 = await retirer('46143300-0000-4000-8000-000000000001', [{ action: 'enlever', ligne_id: 21, quantite: 1 }]);
+dit('cadeau 2 g (inexistant au catalogue) : 200', c2.statut === 200, c2.corps?.erreur);
+dit('cadeau 2 g : note Woo « Retirer 2 g AMNESIA HAZE. »', envoisWoo[0]?.corps?.note === 'Retirer 2 g AMNESIA HAZE.', envoisWoo[0]?.corps?.note);
+dit('cadeau 2 g : UN mouvement annulation, AMNESIA HAZE 2 g, product_id de la variete, variation_id NULL',
+    mouvementsBase.size === 1 && seulMouvement()?.type === 'annulation_export' && seulMouvement()?.variete === 'AMNESIA HAZE'
+    && seulMouvement()?.grammage === 2 && seulMouvement()?.grammes === 2
+    && seulMouvement()?.product_id === 88001 && seulMouvement()?.variation_id === null, seulMouvement());
+const c2bis = await retirer('46143300-0000-4000-8000-000000000001', [{ action: 'enlever', ligne_id: 21, quantite: 1 }]);
+dit('cadeau 2 g, « Réessayer » : deja, rien en double', c2bis.corps?.deja === true && mouvementsBase.size === 1 && envoisWoo.length === 1,
+    { deja: c2bis.corps?.deja, n: mouvementsBase.size });
+
+// b) L'ANCIENNE FORME, celle de l'onglet ouvert hier (variete + grammage) :
+//    retrouvee dans la commande, elle passe aussi.
+viderEssai();
+const ancien = await retirer('46143300-0000-4000-8000-000000000002', [{ action: 'enlever', motif: 'annulation_export', variete: 'AMNESIA HAZE', grammage: 2, quantite: 1 }]);
+dit('ancienne forme (la requete exacte de 46 14 33) : 200, meme note',
+    ancien.statut === 200 && envoisWoo[0]?.corps?.note === 'Retirer 2 g AMNESIA HAZE.', ancien.corps?.erreur ?? envoisWoo[0]?.corps?.note);
+
+// c) Cadeau a grammage EXISTANT (1 g), nom habille de la promo.
+viderEssai();
+const c1 = await retirer('46143300-0000-4000-8000-000000000003', [{ action: 'enlever', ligne_id: 24, quantite: 1 }]);
+dit('cadeau 1 g (palier vendu, nom avec promo) : 200, note « Retirer 1 g AMNESIA HAZE. »',
+    c1.statut === 200 && envoisWoo[0]?.corps?.note === 'Retirer 1 g AMNESIA HAZE.', c1.corps?.erreur ?? envoisWoo[0]?.corps?.note);
+dit('cadeau 1 g : variation_id du palier 1 g', seulMouvement()?.variation_id === 88011 && seulMouvement()?.grammes === 1, seulMouvement());
+
+// d) Ligne normale, quantite 2 : on en retire 1 ; 3 est refuse.
+viderEssai();
+const normale = await retirer('46143300-0000-4000-8000-000000000004', [{ action: 'enlever', ligne_id: 25, quantite: 1 }]);
+dit('ligne normale 4 g ×2, retirer 1 : note « Retirer 4 g WHITE WIDOW V3. », variation 4 g',
+    normale.statut === 200 && envoisWoo[0]?.corps?.note === 'Retirer 4 g WHITE WIDOW V3.'
+    && seulMouvement()?.variation_id === 45386 && seulMouvement()?.quantite === 1 && seulMouvement()?.grammes === 4,
+    normale.corps?.erreur ?? envoisWoo[0]?.corps?.note);
+await refus({ uuid: '46143300-0000-4000-8000-000000000005', lignes: [{ action: 'enlever', ligne_id: 25, quantite: 3 }] },
+    'ligne normale : retirer 3 sur 2 : refuse');
+await refus({ uuid: '46143300-0000-4000-8000-000000000006',
+              lignes: [{ action: 'enlever', ligne_id: 25, quantite: 2 }, { action: 'enlever', ligne_id: 25, quantite: 1 }] },
+    'la meme ligne deux fois au-dela de sa quantite : refuse');
+await refus({ uuid: '46143300-0000-4000-8000-000000000007', lignes: [{ action: 'enlever', ligne_id: 999, quantite: 1 }] },
+    'une ligne d une autre commande / inconnue : refusee');
+await refus({ uuid: '46143300-0000-4000-8000-000000000008', lignes: [{ action: 'enlever', ligne_id: '21', quantite: 1 }] },
+    'ligne_id pas entier : refuse');
+
+// e) Plusieurs cadeaux dans la meme saisie (+ un cadeau sans poids, + une ligne normale).
+viderEssai();
+const plusieurs = await retirer('46143300-0000-4000-8000-000000000009', [
+    { action: 'enlever', ligne_id: 21, quantite: 1 },
+    { action: 'enlever', ligne_id: 24, quantite: 1 },
+    { action: 'enlever', ligne_id: 26, quantite: 1 },
+    { action: 'enlever', ligne_id: 27, quantite: 1 },
+    { action: 'enlever', ligne_id: 22, quantite: 1 },
+]);
+dit('plusieurs cadeaux : 200, une note avec chaque ligne telle qu en commande',
+    plusieurs.statut === 200 && envoisWoo.length === 1
+    && envoisWoo[0]?.corps?.note === 'Retirer 2 g AMNESIA HAZE ; retirer 1 g AMNESIA HAZE ; retirer 3 g SMALL BUD OG ; retirer GRINDER ; retirer 20 g SMALL BUD SHIVA HAZE.',
+    plusieurs.corps?.erreur ?? envoisWoo[0]?.corps?.note);
+const mvs = [...mouvementsBase.values()];
+dit('plusieurs cadeaux : 4 mouvements (le grinder n en fait pas), grammages de la commande',
+    mvs.length === 4 && mvs.map((m) => `${m.variete}:${m.grammage}`).join(',')
+        === 'AMNESIA HAZE:2,AMNESIA HAZE:1,SMALL BUD OG:3,SMALL BUD SHIVA HAZE:20'
+    && mvs.every((m) => m.type === 'annulation_export'), mvs.map((m) => `${m.variete}:${m.grammage}:${m.variation_id}`));
+dit('plusieurs cadeaux : 4 envois au stock', envoisStock.length === 4, envoisStock.length);
+
+// f) Les memes retraits, commande EN ATTENTE puis NON VALIDEE : la note
+//    seule, AUCUN mouvement, rien vers le stock (regle du 25/10/2026).
+for (const [statut, code] of [['on-hold', 'en_attente'], ['cancelled', 'non_validee']]) {
+    viderEssai(); statutWoo = statut;
+    const r = await retirer(`46143300-0000-4000-8000-00000000010${statut === 'on-hold' ? '0' : '1'}`, [
+        { action: 'enlever', ligne_id: 21, quantite: 1 },
+        { action: 'enlever', ligne_id: 24, quantite: 1 },
+        { action: 'enlever', ligne_id: 25, quantite: 1 },
+    ]);
+    dit(`${code} : cadeaux + ligne normale, 200, la note seule`,
+        r.statut === 200 && envoisWoo[0]?.corps?.note === 'Retirer 2 g AMNESIA HAZE ; retirer 1 g AMNESIA HAZE ; retirer 4 g WHITE WIDOW V3.',
+        r.corps?.erreur ?? envoisWoo[0]?.corps?.note);
+    dit(`${code} : aucun mouvement, rien vers le stock, note marquee ${code === 'en_attente' ? 'en_attente' : ''}`,
+        mouvementsBase.size === 0 && envoisStock.length === 0 && (r.corps?.mouvements ?? []).length === 0
+        && (code !== 'en_attente' || notesBase[0]?.statut_crm === 'en_attente'),
+        { mouvements: mouvementsBase.size, stock: envoisStock.length, statut_crm: notesBase[0]?.statut_crm });
+}
+statutWoo = 'processing';
+
+// g) L'AJOUT garde son controle de palier : 2 g d'AMNESIA HAZE ne s'ajoute
+//    pas comme un palier (il faut le poids libre).
+viderEssai();
+const ajout2 = await retirer('46143300-0000-4000-8000-000000000012', [{ action: 'ajouter', motif: 'cadeau_ajout', variete: 'AMNESIA HAZE', grammage: 2, quantite: 1 }]);
+dit('ajout AMNESIA HAZE 2 g (palier) : toujours refuse, rien d ecrit',
+    ajout2.statut === 400 && /2 g n'existe pas pour AMNESIA HAZE/.test(ajout2.corps?.erreur ?? '') && mouvementsBase.size === 0 && envoisWoo.length === 0,
+    ajout2.corps);
+// Ajout + retrait d'un cadeau dans la meme saisie (le cas de 46 14 33 en une fois).
+viderEssai();
+const mixte = await retirer('46143300-0000-4000-8000-000000000013', [
+    { action: 'ajouter', motif: 'cadeau_ajout', variete: 'WHITE WIDOW V3', grammage: 1, quantite: 1 },
+    { action: 'enlever', ligne_id: 21, quantite: 1 },
+]);
+dit('ajout + retrait de cadeau : 200, « Ajouter 1 g WHITE WIDOW V3 ; retirer 2 g AMNESIA HAZE. »',
+    mixte.statut === 200 && envoisWoo[0]?.corps?.note === 'Ajouter 1 g WHITE WIDOW V3 ; retirer 2 g AMNESIA HAZE.',
+    mixte.corps?.erreur ?? envoisWoo[0]?.corps?.note);
+lignesCommande = enLignes(LIGNES);
+viderEssai();
 
 // --- 5 a bis. Les grammes libres du panneau Modifier (07/10/2026) --------
 // Jay tape un nombre de grammes, quantite 1. Un palier du site part avec sa

@@ -31,7 +31,7 @@ import { analyser } from './sms-segments.js';
 // le serveur va construire, parce que c'est le meme code.
 import {
     decouperProduit, nommerProduit, redigerNoteModification, normaliserNoteClient, cleNom,
-    retirerAjoutDeLaNote,
+    retirerAjoutDeLaNote, ligneARetirer,
 } from './composition-commande.js';
 import { catalogueBoutique, normaliserNom } from './catalogue-boutique.js';
 // Partage avec src/Stock.jsx : les six types de mouvement de stock, leurs
@@ -5875,10 +5875,9 @@ function estUuidDerive(uuid) {
  * Partagee par le panneau « Modifier » et l'onglet Stock SAV : une seule
  * facon de refuser une variete inconnue ou un palier qui n'existe pas.
  *
- * HORS CATALOGUE, accepte dans UN cas : un produit qu'on ENLEVE d'une
- * commande (retire de la vente, cadeau simple) — il faut pouvoir
- * l'annuler. Le grammage vient alors du nom du produit, sans
- * identifiant boutique, comme pour une ligne de commande (D17).
+ * HORS CATALOGUE, accepte avec le drapeau `hors_catalogue` (Stock SAV,
+ * D17). Le panneau Modifier ne passe plus par ici pour un RETRAIT
+ * (12/11/2026) : il lit la ligne de commande (lignesARetirer).
  */
 function preparerLigneCatalogue(catalogue, { variete, grammage, quantite = 1, hors_catalogue = false, libre = false }) {
     const nom = typeof variete === 'string' ? variete.trim() : '';
@@ -5915,6 +5914,66 @@ function preparerLigneCatalogue(catalogue, { variete, grammage, quantite = 1, ho
 }
 
 /**
+ * Les retraits d'une saisie du panneau, rattaches chacun a SA ligne de
+ * commande (12/11/2026). `lignesCommande` : avant.lignes ({ ligne_id,
+ * produit, quantite }). Complete EN PLACE chaque retrait (ligne_id,
+ * variete, grammage, produit, cadeau) et rend { ok } ou { ok: false, erreur }.
+ *
+ * Aucun catalogue ici : la ligne dit ce qui est dans le colis. Le seul
+ * controle est celui de la commande elle-meme : la ligne existe, et on
+ * n'en retire pas plus que sa quantite (toutes saisies de cet envoi
+ * confondues).
+ */
+function lignesARetirer(lignesCommande, lignes) {
+    const commande = (lignesCommande ?? []).map((lc) => ({
+        ligne_id: lc.ligne_id, produit: lc.produit,
+        quantite: Number.isInteger(lc.quantite) && lc.quantite > 0 ? lc.quantite : 1,
+        ...ligneARetirer(lc.produit),
+    }));
+    const demandees = new Map();      // ligne_id -> quantite deja retiree dans cette saisie
+    const reste = (lc) => lc.quantite - (demandees.get(lc.ligne_id) ?? 0);
+    for (const l of lignes) {
+        if (l.action !== 'enlever') continue;
+        let src;
+        if (l.ligne_id !== undefined && l.ligne_id !== null) {
+            src = commande.find((lc) => lc.ligne_id === l.ligne_id);
+            if (!src) return { ok: false, erreur: 'Ce produit n’est pas (ou plus) dans la commande : rechargez la page.' };
+        } else {
+            // Ancienne forme (onglet ouvert avant la mise a jour).
+            src = commande.find((lc) => lc.grammage === l.grammage && cleNom(lc.variete) === cleNom(l.variete)
+                && reste(lc) >= l.quantite);
+            if (!src) {
+                // Sans poids, rien ne part au stock : la note seule, comme avant.
+                if (l.grammage === null) continue;
+                return { ok: false, erreur: `${l.variete} ${l.grammage} g n’est pas dans la commande : rechargez la page.` };
+            }
+        }
+        if (l.quantite > reste(src)) {
+            return { ok: false, erreur: `${src.variete} : au plus ${src.quantite} à retirer` };
+        }
+        demandees.set(src.ligne_id, (demandees.get(src.ligne_id) ?? 0) + l.quantite);
+        Object.assign(l, { ligne_id: src.ligne_id, variete: src.variete, grammage: src.grammage,
+                           produit: src.produit, cadeau: src.cadeau });
+    }
+    return { ok: true };
+}
+
+/**
+ * La ligne de stock d'un retrait : la variete et le grammage de la ligne
+ * de commande, tels quels. Le catalogue (peut etre null) ne fournit que
+ * le nom de la variete au stock et ses identifiants s'il les connait ;
+ * un palier qu'il ne vend pas (cadeau 2 g) donne variation_id null, comme
+ * une ligne « depuis la commande » de Stock SAV. Ne refuse jamais.
+ */
+function ligneStockRetrait(catalogue, { variete, grammage, quantite }) {
+    const entree = catalogue?.get(normaliserNom(variete)) ?? null;
+    const nom = entree?.nom ?? variete;
+    return { variete: nom, produit: nommerProduit(nom, grammage),
+             product_id: entree?.product_id ?? null, variation_id: entree?.poids.get(grammage) ?? null,
+             grammage, quantite, grammes: grammesLigne(grammage, quantite) };
+}
+
+/**
  * Un resolveur « nom tape -> nom du catalogue » (casse et accents
  * ignores), pour normaliserNoteClient. Catalogue injoignable : rend
  * toujours null, le nom tape reste tel quel — la note n'attend pas Woo.
@@ -5938,11 +5997,23 @@ async function resolveurCatalogue() {
  *     lignes: [
  *       { action: 'ajouter', motif: 'cadeau_ajout' | 'echantillon' | 'echange_envoi',
  *         variete: 'WHITE WIDOW V3', grammage: 10, quantite: 1 },
- *       { action: 'enlever', variete: 'GORILLA GLUE', grammage: 4, quantite: 1 },
- *       { action: 'enlever', variete: 'Grinder', grammage: null, quantite: 1 }   // sans poids : note seule
+ *       { action: 'enlever', ligne_id: 8412, quantite: 1 },  // lignes_commande.id
  *     ],
  *     commentaire: 'facultatif'
  *   }
+ *
+ * UN RETRAIT DESIGNE UNE LIGNE DE LA COMMANDE (12/11/2026, commande
+ * 46 14 33 : « 2 g n'existe pas pour AMNESIA HAZE » sur un cadeau). La
+ * variete, le grammage et la quantite viennent de CETTE ligne
+ * (lignes_commande, telle que WooCommerce l'a envoyee), jamais d'une
+ * recherche au catalogue : un cadeau a un grammage que la boutique ne
+ * vend pas, ou un nom different, et doit pouvoir s'enlever quand meme.
+ * Le catalogue ne sert au retrait qu'a poser product_id / variation_id
+ * quand il les connait (best effort, comme Stock SAV « depuis la
+ * commande »). Le controle « ce palier existe » reste pour les AJOUTS.
+ * Ancienne forme { action: 'enlever', variete, grammage } (un onglet
+ * ouvert avant la mise a jour) : retrouvee dans les lignes de la
+ * commande par variete + grammage, refusee si elle n'y est pas.
  *
  * Rend { ok, deja, note: { id, texte, woo_ok, woo_erreur }, mouvements,
  *        commande } — 200 MEME si Woo ou le stock a echoue : la base est
@@ -5971,6 +6042,19 @@ app.post('/api/commandes/:id/modifier', exigerSession, express.json({ limit: '32
         const motif = action === 'enlever' ? MOTIF_RETRAIT : String(l?.motif ?? '');
         if (action === 'ajouter' && !MOTIFS_AJOUT.has(motif)) {
             return res.status(400).json({ erreur: 'motif inconnu' });
+        }
+        // Un retrait par ligne de commande : l'id suffit, le reste est lu
+        // dans la ligne plus bas (lignesARetirer).
+        if (action === 'enlever' && l?.ligne_id !== undefined && l?.ligne_id !== null) {
+            if (!Number.isInteger(l.ligne_id) || l.ligne_id <= 0) {
+                return res.status(400).json({ erreur: 'ligne de commande invalide' });
+            }
+            const q = l?.quantite ?? 1;
+            if (!Number.isInteger(q) || q < 1 || q > QUANTITE_MAX_LIGNE) {
+                return res.status(400).json({ erreur: 'quantité invalide pour le produit à retirer' });
+            }
+            lignes.push({ action, motif, ligne_id: l.ligne_id, variete: null, grammage: null, quantite: q, libre: false });
+            continue;
         }
         const variete = typeof l?.variete === 'string' ? l.variete.trim() : '';
         if (variete.length === 0) return res.status(400).json({ erreur: 'variété manquante' });
@@ -6012,15 +6096,33 @@ app.post('/api/commandes/:id/modifier', exigerSession, express.json({ limit: '32
         // reporter » de Stock SAV dit de reporter les gestes en stock.
         const noteSeule = !stockAutorise(codeCrm);
 
-        // --- Les lignes de stock, depuis le catalogue -------------------
-        const catalogue = lignes.some((l) => l.grammage !== null) ? await lireCatalogue() : null;
+        // --- Les retraits : chacun sur SA ligne de commande --------------
+        const retraits = lignesARetirer(avant.lignes, lignes);
+        if (!retraits.ok) return res.status(400).json({ erreur: retraits.erreur });
+
+        // --- Les lignes de stock ----------------------------------------
+        // Un AJOUT passe au catalogue (variete connue, palier ou poids
+        // libre) : le catalogue doit repondre. Un RETRAIT n'en a pas
+        // besoin : il ne lui demande que ses identifiants, s'il les a.
+        const catalogue = lignes.some((l) => l.action === 'ajouter')
+            ? await lireCatalogue()
+            : (!noteSeule && lignes.some((l) => l.grammage !== null)
+                ? await lireCatalogue().catch((err) => {
+                    console.error('[commandes] catalogue injoignable, retrait sans identifiants boutique :', err.message);
+                    return null;
+                })
+                : null);
         const aEcrire = [];
         const pourNote = [];
         for (const l of lignes) {
             if (l.grammage === null) { pourNote.push(l); continue; }
+            if (l.action === 'enlever') {
+                if (!noteSeule) aEcrire.push({ type: l.motif, uuid: uuidDerive(uuid, aEcrire.length), ...ligneStockRetrait(catalogue, l) });
+                pourNote.push(l);    // la note dit la ligne telle qu'elle est dans la commande
+                continue;
+            }
             const p = preparerLigneCatalogue(catalogue, {
-                variete: l.variete, grammage: l.grammage, quantite: l.quantite,
-                hors_catalogue: l.action === 'enlever', libre: l.libre,
+                variete: l.variete, grammage: l.grammage, quantite: l.quantite, libre: l.libre,
             });
             if (!p.ok) return res.status(400).json({ erreur: p.erreur });
             if (!noteSeule) aEcrire.push({ type: l.motif, uuid: uuidDerive(uuid, aEcrire.length), ...p.ligne });
