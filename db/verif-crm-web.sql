@@ -113,7 +113,10 @@ WITH attendu (objet, priv) AS (
     -- Jamais DELETE.
         ('exports_poste','SELECT'), ('exports_poste','INSERT'), ('exports_poste','UPDATE'),
         ('exports_poste_commandes','SELECT'), ('exports_poste_commandes','INSERT'),
-        ('exports_poste_commandes','UPDATE')
+        ('exports_poste_commandes','UPDATE'),
+    -- Migration 034 (retours LUMECAV) : les photos copiees par le releve.
+    -- INSERT pour la ligne, UPDATE pour y poser la copie. Jamais DELETE.
+        ('retours_photos','SELECT'), ('retours_photos','INSERT'), ('retours_photos','UPDATE')
 ),
 reel (objet, priv) AS (
     SELECT c.relname::text, p.priv
@@ -178,7 +181,8 @@ WITH attendu (seq, priv) AS (
            ('interactions_id_seq','USAGE'), ('sms_sortants_id_seq','USAGE'),
            ('retours_id_seq','USAGE'), ('renvois_id_seq','USAGE'),
            ('avis_id_seq','USAGE'), ('lignes_commande_id_seq','USAGE'),
-           ('mouvements_sav_id_seq','USAGE')
+           ('mouvements_sav_id_seq','USAGE'),
+           ('retours_photos_id_seq','USAGE')
 ),
 reel (seq, priv) AS (
     SELECT c.relname::text, p.priv

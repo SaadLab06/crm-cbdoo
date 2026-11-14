@@ -296,6 +296,26 @@ sur les mails). **Exclusif avec `client_id`, normalisé par le serveur** : une
 fiche rattachée gagne et met le nom libre à NULL ; les deux peuvent être
 nuls. À l'écran, nom de fiche en gras, nom libre en italique maigre.
 
+**Retours venus de LUMECAV : la seule exception à « saisie à la main »**
+(migration 034, 14/11/2026). Un colis retour photographié à l'entrepôt
+LUMECAV arrive seul dans `retours`, créé par **le relevé périodique du
+serveur** (toutes les 2 minutes, il appelle le CRM LUMECAV ; LUMECAV
+n'appelle jamais, aucun n8n). Ces lignes portent `lumecav_retour`
+(« SAV 12 », **UNIQUE : la clé d'idempotence du relevé**) et les autres
+colonnes `lumecav_*` ; elles sont NULL sur un retour saisi par Jay.
+`transporteur` est devenu **nullable** pour elles seules : LUMECAV ne le
+saisit pas, le serveur l'exige toujours à la création manuelle.
+`commande_id` n'est posé que si le CRM connaît la commande ; sinon le numéro
+lu sur l'étiquette reste dans `lumecav_commande`, affiché tel quel. Les
+photos sont **copiées dans la base** (`retours_photos`, `retour_id` sans FK :
+`retours` reste une table feuille). **Aucun mouvement de stock** pour ces
+retours : le stock se compte une fois, dans le CRM LUMECAV ; `lignes` y est
+toujours NULL, le statut est figé et la ligne ne se supprime pas (409). La
+décision de Jay (`lumecav_decision`) est écrite **avant** d'être envoyée, et
+retentée par le relevé tant que `lumecav_decision_envoyee_le` est NULL :
+même règle que partout, la base d'abord, jamais de rollback. Contrat, mise
+en ligne et essais : `infra/retours-lumecav.md`.
+
 **`renvois` : le CRM écrit, il ne lit jamais le Sheet** (migration 006,
 appliquée hors dépôt puis versée pour la trace). La table porte 1 432
 lignes importées du Google Sheet « Renvois » par un one-shot n8n à
@@ -625,6 +645,26 @@ l'écran : ce serait une fausse promesse.
   dans le tableau.
 - `DELETE /api/retours/:id` — suppression derrière une confirmation explicite
   à l'écran : un clic seul n'efface jamais (exception nommée, voir section 4).
+- **Retours venus de LUMECAV** (migration 034, voir section 4). `GET
+  /api/retours` les rend avec `lumecav_retour`, `photos` (`[{ id, pret }]`),
+  la décision et sa suite, plus `lumecav` : l'état de la liaison.
+  `PATCH` et `DELETE` les refusent (**409**).
+  - `POST /api/retours/:id/decision` : `{ decision }`, `remise_en_stock` ou
+    `renvoi`. Écrit puis envoie à LUMECAV ; `envoi` vaut `envoyee`,
+    `en_attente` (le relevé retentera) ou `refusee` (refus définitif de
+    LUMECAV, avec `message`). Rejouable ; une décision différente de celle
+    déjà prise répond 409. « Renvoyer » crée d'abord le renvoi (route
+    existante, en texte, sans stock), puis appelle cette route ; si ce
+    second appel manque, le relevé déduit la décision du renvoi.
+  - `GET /api/retours/:id/photos/:photoId` : la photo du colis fermé,
+    derrière la session.
+  - `POST /api/retours/lumecav/relever` : « Relever maintenant », le tour de
+    la minuterie sans attendre. Rend l'état même en échec, comme
+    `POST /api/avis/collecter`.
+  - Les trois variables `CRM_LUMECAV_URL`, `CRM_LUMECAV_APIKEY`,
+    `CRM_LUMECAV_JETON` sont **facultatives ensemble** : absentes, le pont
+    est éteint et l'appli démarre comme avant. Ce sont les seules variables
+    qui ne font jamais refuser le démarrage.
 
 **Renvois** — tableau au gabarit des Retours, trié `date_renvoi DESC NULLS
 LAST, id DESC` (l'historique sans date coule en bas ; pas de `cree_le` sur

@@ -219,7 +219,10 @@ GRANT SELECT ON TABLE
     -- exports du poste d'expedition et le bac de chaque commande. Ecrites
     -- par l'appli seule (section 7 sexies).
     public.exports_poste,
-    public.exports_poste_commandes
+    public.exports_poste_commandes,
+    -- retours_photos (migration 034) : les photos des colis retour venus
+    -- de LUMECAV, copiees par l'appli seule (section 7 septies).
+    public.retours_photos
 TO crm_web;
 
 
@@ -450,6 +453,21 @@ TO crm_web;
 
 
 -- ---------------------------------------------------------------------
+-- 7 septies. retours_photos : INSERT, UPDATE. Pas de DELETE.
+--    Migration 034 (14/11/2026). Le releve periodique du serveur copie
+--    les photos des colis retour photographies a LUMECAV ; l'appli est le
+--    SEUL ecrivain, n8n n'y touche pas.
+--    INSERT pour la ligne (le chemin de la photo), UPDATE pour y poser la
+--    copie (octets) ou la raison d'une copie ratee.
+--    AUCUN DELETE : un retour venu de LUMECAV ne se supprime pas (la route
+--    DELETE /api/retours/:id le refuse), ses photos non plus.
+--    Les colonnes retours.lumecav_* suivent la table retours (section
+--    6 bis) : aucun droit a ajouter pour elles.
+-- ---------------------------------------------------------------------
+GRANT INSERT, UPDATE ON TABLE public.retours_photos TO crm_web;
+
+
+-- ---------------------------------------------------------------------
 -- 8. Sequences : USAGE sur les neuf tables ou l'appli insere.
 --    Sans USAGE, un INSERT sur une colonne id en DEFAULT nextval(...) echoue
 --    avec « permission denied for sequence », alors meme que l'INSERT sur la
@@ -471,7 +489,8 @@ GRANT USAGE ON SEQUENCE
     public.lignes_commande_id_seq,
     public.mouvements_sav_id_seq,
     public.journal_actions_id_seq,
-    public.notes_commande_id_seq
+    public.notes_commande_id_seq,
+    public.retours_photos_id_seq
 TO crm_web;
 
 

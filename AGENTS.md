@@ -58,6 +58,7 @@ npm run verifier            # MANDATORY before any deploy push: node --check ser
                             #   + outils/verifier-chargement.mjs (loads server.js with fake env)
                             #   + outils/verifier-composition.mjs + outils/verifier-dockerfile.mjs + vite build
 npm run bancs               # 4 test benches, no database needed (Colissimo/Chronopost parsers, Modifier workflow code, Modifier route)
+npm run banc:retours        # end-to-end "retours LUMECAV" bench (migration 034); needs 1 real Postgres DB + BANC_* env vars, else prints "[banc retours] non lance : ..." and exits 0 (infra/retours-lumecav.md section 4)
 npm run banc:stock          # end-to-end stock bench; needs 2 real Postgres DBs + BANC_* env vars, else prints "[banc stock] non lance : ..." and exits 0
 npm run workflows           # checks that the code blocks of 7 of the 9 infra/*.workflow.json match their infra/n8n-*.md specs (exit 1 on drift);
                             #   n8n-rattrapage-statuts and n8n-bienvenue-primo are NOT in its map (CARTE), so nothing checks them

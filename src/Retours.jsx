@@ -26,6 +26,17 @@
 // par produit la quantite REVENDABLE — mouvement « Retour revendable » (+)
 // pour celle-ci seulement, le reste va au journal. Une seule fois. Rien de
 // retroactif : les retours existants (texte libre) ne bougent pas.
+//
+// LES RETOURS VENUS DE LUMECAV (migration 034, 14/11/2026) sont la SEULE
+// exception a « tout est saisi a la main » : un colis retour photographie
+// a LUMECAV arrive seul, avec sa pastille « SAV n » (le numero ecrit au
+// feutre sur le colis) et la photo du colis ferme. Il est deja « Reçu » :
+// son statut ne se change pas et il ne se supprime pas. Jay decide :
+// « Remettre en stock » ou « Renvoyer ». La decision part a LUMECAV ; si
+// l'envoi echoue, elle reste enregistree et le serveur la renvoie seul.
+// AUCUN mouvement de stock ici pour ces retours : le stock se compte dans
+// le CRM LUMECAV, a l'ouverture du colis. Les retours saisis par Jay ne
+// changent en rien.
 // =====================================================================
 
 import { useCallback, useEffect, useState } from 'react';
@@ -33,6 +44,7 @@ import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { C, font, mono } from './palette.js';
 import {
     lireRetours, creerRetour, changerStatutRetour, supprimerRetour, creerRenvoi,
+    deciderRetourLumecav, releverRetoursLumecav,
     rechercherClients, lireFiche, lireClientDeCommande, lireProduits,
 } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire, Numero } from './composants.jsx';
@@ -55,6 +67,15 @@ const STATUT_RECU = 'Reçu à l\'entrepôt';
 
 // Ton du badge par statut. Un statut inconnu s'affiche brut en neutre,
 // meme regle que les statuts de commande : ne jamais casser l'ecran.
+// Les deux decisions possibles sur un retour venu de LUMECAV, et ce que
+// l'ecran en dit. MEMES CODES QUE LE SERVEUR (DECISIONS_LUMECAV).
+const DECISIONS_LUMECAV = {
+    remise_en_stock: 'Remise en stock',
+    renvoi: 'Renvoi',
+};
+// Le statut du colis chez LUMECAV qui clot l'affaire.
+const STATUT_LUMECAV_TRAITE = 'traité';
+
 const TONS_STATUT = {
     'Retour programmé': 'blue',
     'En transit retour': 'amber',
@@ -159,16 +180,20 @@ export default function Retours({ surErreurDonnees }) {
         setErreurAction(null);
         setInfoRenvoi(null);
         const uuid = `00000000-0000-4000-8000-${retour.id.toString(16).padStart(12, '0')}`;
-        const lignes = Array.isArray(retour.lignes)
+        // Un retour venu de LUMECAV : le colis est ferme, son contenu n'est
+        // pas connu ici. Le renvoi se note en texte, SANS mouvement de stock,
+        // et la decision « renvoi » part a LUMECAV juste apres.
+        const deLumecav = Boolean(retour.lumecav_retour);
+        const lignes = deLumecav ? [] : Array.isArray(retour.lignes)
             ? retour.lignes.filter((l) => l.variete && l.grammage).map((l) => ({
                 variete: l.variete, grammage: l.grammage, quantite: l.quantite ?? 1, libre: l.libre === true }))
             : [];
-        const texte = retour.produit
+        const texte = deLumecav ? `Colis retour ${retour.lumecav_retour} (colis fermé)` : retour.produit
             ?? lignes.map((l) => `${(l.quantite ?? 1) > 1 ? `${l.quantite} × ` : ''}${l.grammage} g ${l.variete}`).join(' ; ');
         const commun = {
             client_id: retour.client_id ?? null,
             client_nom: retour.client_id ? null : (retour.nom_libre ?? null),
-            commande_numero: retour.commande_numero ?? retour.commande_id ?? null,
+            commande_numero: retour.commande_numero ?? retour.commande_id ?? retour.lumecav_commande ?? null,
             transporteur: retour.transporteur ?? null,
             cause: `Retour : ${retour.motif}`.slice(0, 500),
             date_renvoi: aujourdhui(),
@@ -192,9 +217,22 @@ export default function Retours({ surErreurDonnees }) {
                 r = { ...r, sansStock: true };
             }
             setARenvoyer(null);
+            // Le renvoi est note. Pour un retour LUMECAV, la decision part
+            // maintenant ; si cet appel n'aboutit pas, le serveur la deduit
+            // du renvoi et l'envoie a son prochain releve.
+            let suite = '';
+            if (deLumecav) {
+                try {
+                    const d = await deciderRetourLumecav(retour.id, 'renvoi');
+                    suite = ` ${phraseEnvoi(retour.lumecav_retour, d)}`;
+                } catch (err) {
+                    if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+                    suite = ` La décision pour ${retour.lumecav_retour} partira à LUMECAV dans quelques minutes.`;
+                }
+            }
             setInfoRenvoi(`Renvoi n° ${r.id} ${r.deja ? 'déjà noté' : 'noté dans l’onglet Renvois'}`
                 + (r.sansStock ? ' (sans mouvement de stock)' : '')
-                + (r.sheet_ok === false ? ' — la ligne du Sheet n’a pas pu être écrite' : '') + '.');
+                + (r.sheet_ok === false ? ' — la ligne du Sheet n’a pas pu être écrite' : '') + '.' + suite);
             if ((r.mouvements ?? []).some((m) => m.envoi_statut !== 'envoye')) {
                 setAvertissementStock('Mouvement(s) de stock du renvoi non reçus par la base Stock : voir Stock SAV › Mouvements (bouton Renvoyer).');
             }
@@ -207,8 +245,49 @@ export default function Retours({ surErreurDonnees }) {
         }
     }
 
+    // REMETTRE EN STOCK (retour venu de LUMECAV) : un clic, une confirmation.
+    // Rien ne bouge dans le stock d'ici : la decision part a LUMECAV, qui
+    // ouvre le colis et compte le stock chez elle.
+    const [aRemettre, setARemettre] = useState(null);
+    const [decisionEnCours, setDecisionEnCours] = useState(false);
+
+    async function remettreEnStock(retour) {
+        if (decisionEnCours) return;
+        setDecisionEnCours(true);
+        setErreurAction(null);
+        setInfoRenvoi(null);
+        try {
+            const d = await deciderRetourLumecav(retour.id, 'remise_en_stock');
+            setARemettre(null);
+            setInfoRenvoi(`${retour.lumecav_retour} : remise en stock demandée. ${phraseEnvoi(retour.lumecav_retour, d)}`);
+            await chargerListe();
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setErreurAction(err.message || 'La décision n’a pas pu être enregistrée — réessayez.');
+            await chargerListe();
+        } finally {
+            setDecisionEnCours(false);
+        }
+    }
+
+    // « Relever maintenant » : le tour que le serveur fait seul toutes les
+    // deux minutes, sans attendre.
+    const [releveEnCours, setReleveEnCours] = useState(false);
+    async function releverMaintenant() {
+        if (releveEnCours) return;
+        setReleveEnCours(true);
+        try {
+            await releverRetoursLumecav();
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+        } finally {
+            setReleveEnCours(false);
+        }
+        await chargerListe();
+    }
 
     const retours = liste?.retours ?? [];
+    const liaison = liste?.lumecav ?? null;
 
     return (
         <div style={styles.page}>
@@ -246,6 +325,19 @@ export default function Retours({ surErreurDonnees }) {
             {erreurAction && <div style={styles.erreurAction}>{erreurAction}</div>}
             {infoRenvoi && <div style={styles.infoRenvoi} role="status">{infoRenvoi}</div>}
             {avertissementStock && <Carte style={styles.echec} role="status">{avertissementStock}</Carte>}
+            {/* LA LIAISON AVEC LUMECAV, seulement quand un releve a echoue
+                (LUMECAV injoignable, accuse ou decision en attente) : Jay
+                sait que quelque chose attend. Rien quand tout va bien. */}
+            {liaison?.actif && liaison.erreur && (
+                <Carte style={styles.echec} role="status">
+                    <strong>La liaison avec LUMECAV a un souci en ce moment.</strong>{' '}
+                    Un colis photographié à LUMECAV ou une décision peut attendre :
+                    rien n’est perdu, le CRM réessaie seul toutes les deux minutes.{' '}
+                    <button type="button" onClick={releverMaintenant} disabled={releveEnCours} style={styles.lienMode}>
+                        {releveEnCours ? 'Essai en cours…' : 'Réessayer maintenant'}
+                    </button>
+                </Carte>
+            )}
 
             {echec && (
                 <Carte style={styles.echec}>
@@ -293,10 +385,17 @@ export default function Retours({ surErreurDonnees }) {
                                             surDemanderSuppression={() => setAConfirmer(r.id)}
                                             surAnnulerSuppression={() => setAConfirmer(null)}
                                             surConfirmerSuppression={() => supprimer(r.id)}
+                                    remise={{
+                                        confirmation: aRemettre === r.id,
+                                        enCours: decisionEnCours,
+                                        demander: () => { setInfoRenvoi(null); setARenvoyer(null); setARemettre(r.id); },
+                                        annuler: () => setARemettre(null),
+                                        confirmer: () => remettreEnStock(r),
+                                    }}
                                     renvoi={{
                                         confirmation: aRenvoyer === r.id,
-                                        enCours: renvoiEnCours,
-                                        demander: () => { setInfoRenvoi(null); setARenvoyer(r.id); },
+                                        enCours: renvoiEnCours || decisionEnCours,
+                                        demander: () => { setInfoRenvoi(null); setARemettre(null); setARenvoyer(r.id); },
                                         annuler: () => setARenvoyer(null),
                                         confirmer: () => renvoyer(r),
                                     }}
@@ -314,8 +413,11 @@ export default function Retours({ surErreurDonnees }) {
 
 function LigneRetour({
     retour, confirmation, reception, surReception, surConfirmerReception, surChangerStatut,
-    surDemanderSuppression, surAnnulerSuppression, surConfirmerSuppression, renvoi,
+    surDemanderSuppression, surAnnulerSuppression, surConfirmerSuppression, renvoi, remise,
 }) {
+    // Un retour venu de LUMECAV (migration 034) : pastille, photo, deux
+    // boutons de decision ; ni statut modifiable, ni suppression.
+    const deLumecav = Boolean(retour.lumecav_retour);
     // Un statut inconnu en base reste choisissable tel quel : sans cette
     // option, le <select> afficherait du vide — l'ecran ne casse jamais.
     const options = STATUTS.includes(retour.statut)
@@ -328,16 +430,46 @@ function LigneRetour({
                 c'est du texte tape tel quel — la plupart des retours n'ont
                 pas de fiche. */}
             <Td style={{ fontWeight: 700 }}>
+                {deLumecav && (
+                    <div style={styles.pastilleLumecav} title="Numéro écrit au feutre sur le colis, à LUMECAV">
+                        <Badge ton="blue">{retour.lumecav_retour}</Badge>
+                    </div>
+                )}
                 {retour.client_nom
                     ?? (retour.nom_libre
                         ? <span style={styles.nomLibre}>{retour.nom_libre}</span>
                         : '—')}
             </Td>
-            <Td style={styles.mono}>{retour.commande_id ? <Numero valeur={retour.commande_numero ?? retour.commande_id} /> : '—'}</Td>
-            <Td>{retour.transporteur}</Td>
+            <Td style={styles.mono}>
+                {retour.commande_id
+                    ? <Numero valeur={retour.commande_numero ?? retour.commande_id} />
+                    // Le numero lu sur l'etiquette a LUMECAV, que le CRM ne
+                    // connait pas : affiche tel quel, et dit comme tel.
+                    : retour.lumecav_commande
+                        ? <span title="Numéro lu sur le colis à LUMECAV, inconnu du CRM">
+                            {retour.lumecav_commande}
+                            <span style={styles.inconnue}>inconnue du CRM</span>
+                          </span>
+                        : '—'}
+            </Td>
+            <Td>{retour.transporteur ?? '—'}</Td>
             <Td style={styles.mono}>{retour.tracking ?? '—'}</Td>
             <Td style={{ lineHeight: 1.5 }}>
                 {retour.produit ?? '—'}
+                {/* LA PHOTO DU COLIS FERME, prise a LUMECAV : une vignette,
+                    un clic l'ouvre en grand dans un nouvel onglet. */}
+                {deLumecav && (
+                    <div style={styles.photos}>
+                        {(retour.photos ?? []).length === 0 && <span style={styles.photoAttente}>Sans photo</span>}
+                        {(retour.photos ?? []).map((p) => (p.pret
+                            ? <a key={p.id} href={`/api/retours/${retour.id}/photos/${p.id}`}
+                                target="_blank" rel="noreferrer" title="Voir la photo du colis fermé">
+                                <img src={`/api/retours/${retour.id}/photos/${p.id}`} loading="lazy"
+                                    alt={`Photo du colis ${retour.lumecav_retour}`} style={styles.vignette} />
+                              </a>
+                            : <span key={p.id} style={styles.photoAttente}>Photo en cours de copie…</span>))}
+                    </div>
+                )}
                 {/* Recu : le revendable confirme, et les mouvements vivants. */}
                 {retour.recu_le && retour.lignes && (
                     <div style={styles.revendable}>
@@ -353,14 +485,16 @@ function LigneRetour({
                     le <select> pour la lecture en balayage. */}
                 <div style={styles.celluleStatut}>
                     <Badge ton={TONS_STATUT[retour.statut] ?? 'ink'}>{retour.statut}</Badge>
-                    <select
+                    {/* Venu de LUMECAV : « Reçu » est un fait constate la-bas,
+                        le statut ne se change pas. A la place, la suite. */}
+                    {deLumecav ? <SuiteLumecav retour={retour} /> : <select
                         value={reception ? STATUT_RECU : retour.statut}
                         onChange={(e) => surChangerStatut(e.target.value)}
                         style={styles.selecteurStatut}
                         aria-label="Changer le statut"
                     >
                         {options.map((s) => <option key={s} value={s}>{s}</option>)}
-                    </select>
+                    </select>}
                     {/* LA RECEPTION (partie 4) : par produit, la quantite
                         revendable — c'est elle seule qui rentre en stock. */}
                     {reception && (
@@ -394,9 +528,22 @@ function LigneRetour({
             </Td>
             <Td>
                 <div style={styles.actionsLigne}>
+                {/* REMETTRE EN STOCK : seulement pour un retour venu de
+                    LUMECAV, tant qu'aucune decision n'est prise. */}
+                {deLumecav && !retour.lumecav_decision && !retour.renvoi_id && (remise.confirmation
+                    ? <span style={styles.confirmationRenvoi}>
+                        Remettre en stock ?
+                        <button type="button" onClick={remise.confirmer} disabled={remise.enCours} style={styles.boutonRenvoyer}>
+                            {remise.enCours ? 'Envoi…' : 'Oui'}
+                        </button>
+                        <BoutonSecondaire onClick={remise.annuler}>Non</BoutonSecondaire>
+                      </span>
+                    : <button type="button" onClick={remise.demander} disabled={remise.enCours} style={styles.boutonRenvoyer}>
+                        Remettre en stock
+                      </button>)}
                 {retour.renvoi_id
                     ? <Badge ton="sage">Renvoyé · n° {retour.renvoi_id}</Badge>
-                    : retour.statut === STATUT_RECU && (renvoi.confirmation
+                    : retour.statut === STATUT_RECU && !(deLumecav && retour.lumecav_decision) && (renvoi.confirmation
                         ? <span style={styles.confirmationRenvoi}>
                             Renvoyer ?
                             <button type="button" onClick={renvoi.confirmer} disabled={renvoi.enCours} style={styles.boutonRenvoyer}>
@@ -410,7 +557,7 @@ function LigneRetour({
                 {/* UN CLIC SEUL N'EFFACE JAMAIS. Le premier bouton ne fait
                     qu'ouvrir la confirmation ; seul « Confirmer » appelle la
                     route DELETE. */}
-                {confirmation
+                {deLumecav ? null : confirmation
                     ? <span style={styles.confirmation}>
                         Effacer ce retour ?
                         <button type="button" onClick={surConfirmerSuppression} style={styles.boutonDanger}>
@@ -424,6 +571,62 @@ function LigneRetour({
                       </div>
             </Td>
         </tr>
+    );
+}
+
+/**
+ * Ce que dit l'ecran apres une decision, selon ce que le serveur a pu
+ * faire de l'envoi a LUMECAV. Jamais « erreur » pour un envoi en attente :
+ * la decision EST enregistree, le serveur la renvoie seul.
+ */
+function phraseEnvoi(numero, d) {
+    if (d?.envoi === 'envoyee') return 'Décision partie à LUMECAV.';
+    if (d?.envoi === 'refusee') return `LUMECAV a refusé la décision pour ${numero} : ${d.message ?? 'raison inconnue'}.`;
+    return 'Décision enregistrée ; LUMECAV ne répond pas pour le moment, elle partira seule dès que possible.';
+}
+
+/**
+ * La suite d'un retour venu de LUMECAV, sous son statut : a decider,
+ * decision en attente d'envoi, decision partie, traite (avec le resume de
+ * LUMECAV), ou refusee.
+ */
+function SuiteLumecav({ retour }) {
+    const decision = retour.lumecav_decision;
+    if (!decision) return <span style={styles.suite}>À décider</span>;
+    const libelle = DECISIONS_LUMECAV[decision] ?? decision;
+    if (retour.lumecav_statut === STATUT_LUMECAV_TRAITE) {
+        return (
+            <div style={styles.suiteBloc}>
+                <Badge ton="sage">Traité par LUMECAV</Badge>
+                <span style={styles.suite}>
+                    {libelle}
+                    {retour.lumecav_traite_le ? ` · ${dateCourte(retour.lumecav_traite_le)}` : ''}
+                </span>
+                {retour.lumecav_resume && <span style={styles.suite}>{retour.lumecav_resume}</span>}
+            </div>
+        );
+    }
+    if (retour.lumecav_decision_erreur) {
+        return (
+            <div style={styles.suiteBloc}>
+                <Badge ton="red">Décision refusée par LUMECAV</Badge>
+                <span style={styles.suite}>{libelle} : {retour.lumecav_decision_erreur}</span>
+            </div>
+        );
+    }
+    if (!retour.lumecav_decision_envoyee_le) {
+        return (
+            <div style={styles.suiteBloc}>
+                <Badge ton="amber">Décision en attente d’envoi</Badge>
+                <span style={styles.suite}>{libelle} · enregistrée, elle partira seule</span>
+            </div>
+        );
+    }
+    return (
+        <div style={styles.suiteBloc}>
+            <Badge ton="blue">Décision partie à LUMECAV</Badge>
+            <span style={styles.suite}>{libelle} · {dateCourte(retour.lumecav_decision_envoyee_le)}</span>
+        </div>
     );
 }
 
@@ -812,6 +1015,16 @@ const styles = {
     indice: { font: `12px ${font}`, color: C.soft, fontStyle: 'italic' },
     indiceAlerte: { font: `12px ${font}`, color: C.amber },
     nomLibre: { fontWeight: 400, fontStyle: 'italic', color: C.ink },
+    pastilleLumecav: { marginBottom: 4 },
+    inconnue: { display: 'block', font: `11.5px ${font}`, color: C.amber },
+    photos: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 5 },
+    vignette: {
+        width: 64, height: 64, objectFit: 'cover', borderRadius: 7,
+        border: `1px solid ${C.line}`, display: 'block', background: C.paper,
+    },
+    photoAttente: { font: `12px ${font}`, color: C.soft, fontStyle: 'italic' },
+    suiteBloc: { display: 'flex', flexDirection: 'column', gap: 3, alignItems: 'flex-start' },
+    suite: { font: `12px ${font}`, color: C.soft, lineHeight: 1.4, maxWidth: 200 },
     revendable: { font: `12px ${font}`, color: C.soft, marginTop: 3 },
     reception: { display: 'flex', flexDirection: 'column', gap: 5, marginTop: 4, font: `12.5px ${font}`, color: C.ink },
     receptionLigne: { display: 'flex', gap: 6, alignItems: 'center', whiteSpace: 'nowrap' },
