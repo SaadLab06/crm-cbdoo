@@ -378,11 +378,24 @@ export const CODES_COLIS = {
     // dernier_code porte le dernier evenement, pour le survol et pour dire
     // « scanne ». Les listes restent vides tant qu'un releve prod ne les a
     // pas remplies — un code absent vaut « en acheminement ».
+    //
+    // PCHMQT N'EST PAS UN SCAN (14/11/2026, commande 460849). Libelle reel
+    // en base : « Votre Colissimo va bientot nous etre confie ! Il est en
+    // cours de preparation » — c'est l'ANNONCE, posee par La Poste a la
+    // creation de l'etiquette (meme minute que le passage en completed).
+    // Le colis n'a pas encore ete remis. 460849 : etiquette le 04/11 08:21,
+    // depot au point postal le 07/11 (lpc_transit a 10:47) ; entre les deux
+    // le CRM le disait « En acheminement » parce que tout code Colissimo
+    // valait scan, et la « Retard expedition » n'est jamais sortie.
+    // Releve prod du 14/11/2026 : 35 lignes colis en dernier_code PCHMQT,
+    // et colis.expedie_le (premier evenement = PCHMQT) precede le premier
+    // lpc_transit de 22 h 36 en mediane sur 358 colis : lpc_transit, lui,
+    // suit bien la remise a La Poste.
     colissimo: {
         relais: [],
         livre: [],
         incident: [],
-        non_scanne: [],
+        non_scanne: ['PCHMQT'],
         notification: [],
         acheminement: [],
     },
@@ -563,10 +576,14 @@ export function calculerStatutColis(k, maintenant = new Date()) {
     //    preparation chez l'expediteur », qui vaut pas de scan. Peut etre
     //    en retard.
     // Colissimo (029) : le statut lpc_* du plugin, OU un evenement de la
-    // timeline pose par le rattrapage sur la ligne colis (dernier_code).
+    // timeline pose par le rattrapage sur la ligne colis (dernier_code) —
+    // sauf l'annonce PCHMQT (14/11/2026, voir CODES_COLIS.colissimo) : une
+    // commande completed dont le seul evenement est l'annonce n'est PAS
+    // partie, et doit pouvoir passer en « Retard expedition ».
+    const codeEstUnScan = Boolean(codeBrut) && !codes.non_scanne.includes(codeBrut);
     const scanne = transporteur === 'colissimo'
-        ? slug.startsWith('lpc_') || Boolean(codeBrut)
-        : Boolean(codeBrut) && !codes.non_scanne.includes(codeBrut);
+        ? slug.startsWith('lpc_') || codeEstUnScan
+        : codeEstUnScan;
     if (!scanne) {
         const retard = calculerRetardExpedition({
             ...k, colis_etat: k.etat, colis_transporteur: transporteur, colis_dernier_code: k.dernier_code,
