@@ -105,6 +105,9 @@ Object.assign(process.env, {
 process.env.CRM_LUMECAV_URL = MODE === 'eteint' ? '' : ADRESSE;
 process.env.CRM_LUMECAV_APIKEY = MODE === 'actif' ? APIKEY : '';
 process.env.CRM_LUMECAV_JETON = MODE === 'actif' ? JETON : '';
+// Les lignes de stock (migration 035) : absente pour « eteint » et
+// « partielle », ILLISIBLE pour « actif ». Dans les deux cas rien ne part.
+process.env.CRM_LUMECAV_MOUVEMENTS_DEPUIS = MODE === 'actif' ? 'demain matin' : '';
 
 const RACINE = path.dirname(path.dirname(import.meta.dirname));
 await import(pathToFileURL(path.join(RACINE, 'server.js')).href);
@@ -151,12 +154,20 @@ if (MODE !== 'actif') {
     } else {
         dit('aucun avertissement quand rien n est configure', avertissement === undefined);
     }
+    dit('aucune ligne de stock n est lue ni envoyee', !sql.some((t) => /FROM mouvements_sav m WHERE m\.lumecav_le IS NULL/.test(t))
+        && !faux.appels.some((a) => a.chemin.endsWith('/sav_mouvement')));
 } else {
     dit('la liste dit : pont actif', liste.corps?.lumecav?.actif === true, liste.corps?.lumecav);
     dit('le releve passe : 200, sans erreur', releve.statut === 200 && releve.corps?.erreur === null, releve.corps);
     dit('il a appele sav_retours_a_prendre', faux.appels[0]?.chemin === '/rest/v1/rpc/sav_retours_a_prendre', faux.appels[0]);
     dit('avec les deux en-tetes du contrat (apikey, Authorization: Bearer)',
         entetesVus[0]?.get('apikey') === APIKEY && entetesVus[0]?.get('authorization') === `Bearer ${JETON}`);
+    dit('date de mise en service illisible : le journal le dit, sans arreter l appli',
+        journal.some((l) => l.includes('CRM_LUMECAV_MOUVEMENTS_DEPUIS n\'est pas une date lisible')));
+    dit('...et aucune ligne de stock n est lue ni envoyee (comme quand elle est absente)',
+        !sql.some((t) => /FROM mouvements_sav m WHERE m\.lumecav_le IS NULL/.test(t))
+        && !faux.appels.some((a) => a.chemin.endsWith('/sav_mouvement'))
+        && journal.some((l) => l.includes('lignes de stock NON envoyees')));
     dit('sans retour LUMECAV en base, il ne demande aucun etat', !faux.appels.some((a) => a.chemin.endsWith('/sav_retours_etat')));
     dit('toutes ses requetes SQL sont parametrees (aucune valeur de LUMECAV dans le texte)',
         sql.filter((t) => /lumecav|retours_photos/.test(t)).every((t) => !/SAV \d/.test(t)));

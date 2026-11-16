@@ -316,6 +316,16 @@ retentée par le relevé tant que `lumecav_decision_envoyee_le` est NULL :
 même règle que partout, la base d'abord, jamais de rollback. Contrat, mise
 en ligne et essais : `infra/retours-lumecav.md`.
 
+**`mouvements_sav.lumecav_le` et `lumecav_erreur`** (migration 035,
+16/11/2026). Le même relevé envoie au CRM LUMECAV **toutes** les lignes de
+`mouvements_sav` créées depuis `CRM_LUMECAV_MOUVEMENTS_DEPUIS` (absente :
+rien ne part, pas d'historique), sans tri : c'est LUMECAV qui décide quoi
+compter (remplacements de Jay). La charge est celle du webhook n8n
+`crm-stock-mouvement`, à l'identique (`chargeMouvementStock()`). 200 :
+`lumecav_le` ; 400 : `lumecav_erreur`, plus d'envoi ; le reste : rien, le
+tour suivant reprend. **Indépendant de `envoi_statut`** et du flux vers
+`stock_cbdoo`, qui ne changent pas, comme l'écran de Jay.
+
 **`renvois` : le CRM écrit, il ne lit jamais le Sheet** (migration 006,
 appliquée hors dépôt puis versée pour la trace). La table porte 1 432
 lignes importées du Google Sheet « Renvois » par un one-shot n8n à

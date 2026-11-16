@@ -13,6 +13,8 @@
 // resume reviennent ; AUCUN mouvement de stock n'est ecrit pour ces
 // retours ; un retour saisi a la main par Jay se comporte comme avant ;
 // la cle de LUMECAV n'apparait dans aucun journal ni aucune reponse.
+// Et, depuis la migration 035 : les lignes de stock de Jay (mouvements_sav)
+// partent au CRM LUMECAV par le meme releve, sans toucher au flux n8n.
 //
 // COMMENT. Deux « processus » dans un seul : server.js (importe ici, comme
 // dans stock-mouvements.mjs), sur une VRAIE base crm_cbdoo, et le faux CRM
@@ -59,7 +61,13 @@ const NUMERO = '99457380';
 const admin = new pg.Pool({ connectionString: process.env.BANC_ADMIN_CRM_URL, max: 2 });
 const lire = async (texte, params) => (await admin.query(texte, params)).rows;
 
+const REF_STOCK = 'banc-lu18';
+// La mise en service de l'envoi des lignes de stock : il y a une heure.
+const DEPUIS = new Date(Date.now() - 3600_000).toISOString();
+
 async function nettoyer() {
+    await admin.query(`DELETE FROM mouvements_sav WHERE reference = $1 AND annule_uuid IS NOT NULL`, [REF_STOCK]);
+    await admin.query(`DELETE FROM mouvements_sav WHERE reference = $1`, [REF_STOCK]);
     await admin.query(`DELETE FROM retours_photos WHERE retour_id IN (SELECT id FROM retours WHERE lumecav_retour IS NOT NULL OR motif LIKE 'banc %')`);
     await admin.query(`DELETE FROM renvois WHERE cause LIKE 'Retour : %' AND produits LIKE 'Colis retour SAV %'`);
     await admin.query(`DELETE FROM retours WHERE lumecav_retour IS NOT NULL OR motif LIKE 'banc %'`);
@@ -73,6 +81,8 @@ await admin.query(
     `INSERT INTO commandes (id, numero_affiche, client_id, date_commande, statut, total_cts)
      VALUES ($1, $2, $3, now(), 'completed', 4990)`, [COMMANDE, NUMERO, CLIENT]);
 const [{ n: mouvementsAvant }] = await lire(`SELECT count(*)::int AS n FROM mouvements_sav`);
+// (pris AVANT le semis des lignes de stock du banc, section 2 bis : elles
+// sont ecartees du compte final par leur reference.)
 
 // --- Le faux reseau ---------------------------------------------------
 const faux = creerFauxLumecav({ adresse: ADRESSE_LUMECAV, apikey: APIKEY, jeton: JETON });
@@ -120,6 +130,7 @@ Object.assign(process.env, {
     CRM_LUMECAV_URL: `${ADRESSE_LUMECAV}/`,           // la barre finale est toleree
     CRM_LUMECAV_APIKEY: APIKEY,
     CRM_LUMECAV_JETON: JETON,
+    CRM_LUMECAV_MOUVEMENTS_DEPUIS: DEPUIS,
     CRM_PORT: String(PORT),
 });
 await import(pathToFileURL(path.join(RACINE, 'server.js')).href);
@@ -173,6 +184,68 @@ dit('aucun retour LUMECAV dans la liste', (await liste()).retours.every((r) => !
 const premier = faux.appels[0];
 dit('le premier appel est sav_retours_a_prendre, avec {}', premier?.chemin === '/rest/v1/rpc/sav_retours_a_prendre'
     && JSON.stringify(premier.corps) === '{}', premier);
+
+// =====================================================================
+titre('2 bis. Les lignes de stock de Jay partent au CRM LUMECAV (migration 035)');
+const semer = async (type, { age = '10 minutes', annule = null, grammes = 10 } = {}) => (await lire(
+    `INSERT INTO mouvements_sav (type, variete, produit, product_id, variation_id, grammage, quantite, grammes,
+                                 reference, commande_id, saisi_par, cree_le, annule_uuid, commentaire)
+     VALUES ($1, 'LIFTER USA', 'LIFTER USA - 10 grammes', 45380, 48427, 10, 1, $2, $3, $4, 'Jay',
+             now() - $5::interval, $6, NULL)
+     RETURNING id, uuid, cree_le`, [type, grammes, REF_STOCK, COMMANDE, age, annule]))[0];
+const etatStock = async (id) => (await lire(
+    `SELECT lumecav_le, lumecav_erreur, envoi_statut, envoi_tentatives, envoye_le FROM mouvements_sav WHERE id = $1`, [id]))[0];
+const ancienne = await semer('echange_envoi', { age: '2 hours' });      // avant la mise en service
+const enlever = await semer('annulation_export', { age: '9 minutes' });
+const echange = await semer('echange_envoi', { age: '8 minutes' });
+const inconnue = await semer('promo', { age: '7 minutes' });            // type que LUMECAV refuse
+const dejaRecue = await semer('echantillon', { age: '6 minutes' });
+faux.mouvements.set(dejaRecue.uuid, { uuid: dejaRecue.uuid });          // LUMECAV l'a deja (reponse perdue)
+const contre = await semer('contre_passation', { age: '5 minutes', annule: echange.uuid });
+const s1 = await relever();
+dit('releve : sans erreur, 4 lignes de stock envoyees', s1.corps?.erreur === null && s1.corps?.bilan?.mouvements === 4, s1.corps);
+const recues = appelsVers('sav_mouvement').map((a) => a.corps?.p_ligne);
+dit('de la plus ancienne a la plus recente, sans tri de type',
+    recues.map((l) => l?.uuid).join() === [enlever, echange, inconnue, dejaRecue, contre].map((l) => l.uuid).join(), recues.map((l) => l?.type));
+const charge = recues[1] ?? {};
+dit('la charge est celle du contrat (16 champs, source « sav », saisi_le = cree_le)',
+    Object.keys(charge).join() === 'uuid,source,type,variete,produit,product_id,variation_id,grammage,quantite,grammes,reference,commande_id,saisi_par,saisi_le,annule_uuid,commentaire'
+    && charge.source === 'sav' && charge.type === 'echange_envoi' && charge.product_id === 45380 && charge.grammes === 10
+    && charge.reference === REF_STOCK && charge.commande_id === COMMANDE && charge.saisi_par === 'Jay'
+    && new Date(charge.saisi_le).getTime() === new Date(echange.cree_le).getTime() && charge.annule_uuid === null, charge);
+dit('la contre-passation part avec son annule_uuid', recues[4]?.annule_uuid === echange.uuid && recues[4]?.type === 'contre_passation', recues[4]);
+dit('200 : lumecav_le pose', (await etatStock(echange.id)).lumecav_le !== null && (await etatStock(enlever.id)).lumecav_le !== null);
+dit('200 « deja » : lumecav_le pose aussi, rien range deux fois', (await etatStock(dejaRecue.id)).lumecav_le !== null && faux.mouvements.size === 4, faux.mouvements.size);
+const eInconnue = await etatStock(inconnue.id);
+dit('400 : lumecav_erreur en clair, pas de lumecav_le', eInconnue.lumecav_le === null && /Type de mouvement SAV inconnu/.test(eInconnue.lumecav_erreur ?? ''), eInconnue);
+const eAncienne = await etatStock(ancienne.id);
+dit('une ligne d avant la mise en service ne part pas (pas d historique)',
+    eAncienne.lumecav_le === null && eAncienne.lumecav_erreur === null && !recues.some((l) => l?.uuid === ancienne.uuid), eAncienne);
+const nbStock = appelsVers('sav_mouvement').length;
+const s2 = await relever();
+dit('au tour suivant : rien ne repart, ni la refusee, ni l ancienne', appelsVers('sav_mouvement').length === nbStock && s2.corps?.bilan?.mouvements === 0, s2.corps?.bilan);
+faux.pannes.fonctions.add('sav_mouvement');
+const a1 = await semer('cadeau_ajout', { age: '2 minutes' });
+const a2 = await semer('echantillon', { age: '1 minute' });
+const s3 = await relever();
+dit('5xx : dit dans l etat de la liaison, rien n est note sur la ligne', /stock : ligne de stock en attente/.test(s3.corps?.erreur ?? '')
+    && (await etatStock(a1.id)).lumecav_le === null && (await etatStock(a1.id)).lumecav_erreur === null, s3.corps?.erreur);
+dit('...et on s arrete a la premiere (l ordre est garde) : un seul appel', appelsVers('sav_mouvement').length === nbStock + 1, appelsVers('sav_mouvement').length - nbStock);
+faux.pannes.fonctions.clear();
+const s4 = await relever();
+dit('reprise au tour suivant : les deux partent, dans l ordre', s4.corps?.erreur === null && s4.corps?.bilan?.mouvements === 2
+    && appelsVers('sav_mouvement').slice(-2).map((a) => a.corps.p_ligne.uuid).join() === [a1.uuid, a2.uuid].join(), s4.corps);
+faux.pannes.cleRefusee = true;
+const a3 = await semer('echange_envoi', { age: '30 seconds' });
+await relever();
+dit('401 : rien n est note, la ligne attend', (await etatStock(a3.id)).lumecav_le === null && (await etatStock(a3.id)).lumecav_erreur === null);
+faux.pannes.cleRefusee = false;
+await relever();
+dit('...puis part quand la cle repasse', (await etatStock(a3.id)).lumecav_le !== null);
+const flux = await lire(`SELECT count(*)::int AS n FROM mouvements_sav WHERE reference = $1
+                          AND (envoi_statut <> 'en_attente' OR envoi_tentatives <> 0 OR envoye_le IS NOT NULL)`, [REF_STOCK]);
+dit('le flux n8n vers la base Stock n est pas touche (envoi_statut, tentatives, envoye_le intacts)', flux[0].n === 0, flux);
+dit('...et aucun appel au webhook crm-stock-mouvement', !webhooks.some((u) => u.endsWith('/w8')));
 
 // =====================================================================
 titre('3. Trois colis photographies a LUMECAV arrivent seuls');
@@ -374,8 +447,8 @@ dit('il se supprime comme avant : 200', supprManuel.statut === 200, supprManuel)
 
 // =====================================================================
 titre('12. Aucun mouvement de stock, et la cle ne sort jamais');
-const [{ n: mouvementsApres }] = await lire(`SELECT count(*)::int AS n FROM mouvements_sav`);
-dit('mouvements_sav n a pas bouge de tout le banc', mouvementsApres === mouvementsAvant, { mouvementsAvant, mouvementsApres });
+const [{ n: mouvementsApres }] = await lire(`SELECT count(*)::int AS n FROM mouvements_sav WHERE reference <> $1`, [REF_STOCK]);
+dit('aucun mouvement de stock ecrit par les retours LUMECAV (hors lignes semees en 2 bis)', mouvementsApres === mouvementsAvant, { mouvementsAvant, mouvementsApres });
 const [{ n: recus }] = await lire(`SELECT count(*)::int AS n FROM retours WHERE lumecav_retour IS NOT NULL AND (recu_le IS NOT NULL OR lignes IS NOT NULL)`);
 dit('aucun retour LUMECAV n a de reception de stock (recu_le, lignes)', recus === 0, recus);
 dit('le jeton et l apikey n apparaissent dans aucune ligne de journal', !journal.some((l) => l.includes(JETON) || l.includes(APIKEY)));

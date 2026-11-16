@@ -103,7 +103,10 @@ SELECT m.numero, m.objet,
     ('034', 'retours.lumecav_* + table retours_photos (retours photographies a LUMECAV)', '034-retours-lumecav.sql',
         to_regclass('public.retours_photos') IS NOT NULL
         AND EXISTS (SELECT 1 FROM information_schema.columns
-                     WHERE table_schema = 'public' AND table_name = 'retours' AND column_name = 'lumecav_retour'))
+                     WHERE table_schema = 'public' AND table_name = 'retours' AND column_name = 'lumecav_retour')),
+    ('035', 'mouvements_sav.lumecav_le / lumecav_erreur (lignes de stock envoyees au CRM LUMECAV)', '035-mouvements-sav-lumecav.sql',
+        EXISTS (SELECT 1 FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'mouvements_sav' AND column_name = 'lumecav_le'))
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 

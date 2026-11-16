@@ -10,6 +10,10 @@
 //     POST /rest/v1/rpc/sav_retour_pris         « ok » | « deja », 400 si inconnu
 //     POST /rest/v1/rpc/sav_decision            « ok » | « deja », 400 si traite
 //     POST /rest/v1/rpc/sav_retours_etat        statut, decision, resume
+//     POST /rest/v1/rpc/sav_mouvement           une ligne de stock de Jay
+//                                               (migration 0959 de LUMECAV) :
+//                                               { ok, uuid, deja, etat }, 400
+//                                               si uuid, type ou grammes illisibles
 //     GET  /storage/v1/object/authenticated/fichiers/colis/...   la photo
 // Il verifie les deux en-tetes (apikey, Authorization: Bearer) comme la
 // passerelle de LUMECAV : 401 sans la bonne cle.
@@ -33,6 +37,9 @@
 
 const STATUTS = { RECU: 'reçu', PRIS: 'envoyé au SAV', DECIDE: 'décidé', TRAITE: 'traité' };
 const DECISIONS = new Set(['remise_en_stock', 'renvoi']);
+const TYPES_MOUVEMENT = new Set(['annulation_export', 'echantillon', 'cadeau_ajout', 'echange_envoi',
+                                 'renvoi_colis_perdu', 'retour_revendable', 'contre_passation']);
+const FORME_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // Un JPEG minimal (en-tete SOI + APP0 + EOI) suivi d'un corps propre a
 // chaque photo : le banc compare les octets copies a ceux-ci.
@@ -48,6 +55,7 @@ export function creerFauxLumecav({ adresse, apikey, jeton }) {
     const colis = new Map();       // 'SAV 12' -> le colis
     const fichiers = new Map();    // 'colis/…/x.jpg' -> { type, octets }
     const appels = [];             // { chemin, corps } de chaque appel recu
+    const mouvements = new Map();  // uuid -> la ligne de stock recue (sav_mouvement)
     const pannes = { reseau: false, fonctions: new Set(), accusePerdu: false, cleRefusee: false };
 
     const json = (statut, corps) => new Response(JSON.stringify(corps), {
@@ -109,6 +117,15 @@ export function creerFauxLumecav({ adresse, apikey, jeton }) {
                 .map((c) => ({ retour: c.retour, statut: c.statut, decision: c.decision,
                                traite_le: c.traite_le, resume: c.resume })));
         }
+        if (fonction === 'sav_mouvement') {
+            const l = corps?.p_ligne;
+            if (!l || typeof l !== 'object' || !FORME_UUID.test(String(l.uuid ?? ''))) return refus('Ligne SAV illisible : uuid attendu');
+            if (!TYPES_MOUVEMENT.has(l.type)) return refus(`Type de mouvement SAV inconnu : ${l.type ?? ''}`);
+            if (!Number.isInteger(l.grammes) || l.grammes <= 0) return refus('Ligne SAV illisible : grammes attendus');
+            const deja = mouvements.has(l.uuid);
+            if (!deja) mouvements.set(l.uuid, l);
+            return json(200, { ok: true, uuid: l.uuid, deja, etat: 'en attente' });
+        }
         return json(404, { message: `fonction inconnue : ${fonction}` });
     }
 
@@ -145,5 +162,5 @@ export function creerFauxLumecav({ adresse, apikey, jeton }) {
         return json(404, { message: 'chemin inconnu' });
     }
 
-    return { fetch, colis, fichiers, appels, pannes, ajouterColis, traiter, STATUTS };
+    return { fetch, colis, fichiers, appels, mouvements, pannes, ajouterColis, traiter, STATUTS };
 }

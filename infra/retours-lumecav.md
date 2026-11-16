@@ -73,6 +73,33 @@ production.
 
 ---
 
+## 2 bis. Les lignes de stock de Jay, par le meme pont (migration 035)
+
+Ajoute le 16/11/2026. Quand Jay remplace un produit (panneau « Modifier » :
+« Enlever » + « Échange »), le stock de LUMECAV doit le compter. Le releve
+envoie donc au CRM LUMECAV **toutes** les lignes de `mouvements_sav`, sans tri,
+contre-passations comprises : c'est le CRM LUMECAV qui decide quoi compter
+(source : `docs/lu18-sav-remplacement.md` du depot `lumecav-crm`, migration
+0959, en production chez LUMECAV depuis le 14/11/2026).
+
+| Appel | Quand | Reponse |
+|---|---|---|
+| `POST /rest/v1/rpc/sav_mouvement` `{"p_ligne": {...}}` | chaque releve, pour les lignes sans `lumecav_le` ni `lumecav_erreur`, creees depuis `CRM_LUMECAV_MOUVEMENTS_DEPUIS`, 50 au plus, de la plus ancienne a la plus recente | 200 `{ok, uuid, deja, etat}` : `lumecav_le` est pose (`deja: true` aussi). **400** : `lumecav_erreur`, on n'insiste plus. Reseau, 401, 403, 5xx : rien n'est note, le releve s'arrete a cette ligne et reprend au tour suivant |
+
+`p_ligne` est **exactement** la charge du webhook n8n `crm-stock-mouvement`
+(`chargeMouvementStock()` dans `server.js`, seize champs). Une seule forme,
+deux destinataires : ne la change pas pour l'un sans regarder l'autre.
+
+Ce qui ne change pas : l'ecran de Jay, et le flux n8n vers `stock_cbdoo`
+(`envoi_statut`, `envoye_le`, `envoi_erreur` gardent leur sens). Les deux envois
+sont independants, et celui-ci ne bloque jamais une saisie.
+
+**Pas d'historique.** Sans `CRM_LUMECAV_MOUVEMENTS_DEPUIS`, rien ne part. Avec,
+seules les lignes creees depuis cette date partent. Une date illisible vaut
+une date absente, et le journal le dit.
+
+---
+
 ## 3. Mise en ligne — [VPS], par la personne qui tient le serveur
 
 Rappel des regles du depot : aucun agent ne se connecte au VPS ; chaque
@@ -100,7 +127,8 @@ banc).
 ### Temps A : la migration, PUIS le code (pont eteint)
 
 **L'ordre compte**, comme pour la 033 : le nouveau code lit `retours.lumecav_*`
-et `retours_photos` dans `GET /api/retours`. Deploye avant la migration,
+et `retours_photos` dans `GET /api/retours` (et `mouvements_sav.lumecav_le`
+dans le releve). Deploye avant la migration,
 l'onglet Retours repondrait 503. L'ancien code, lui, ignore ces colonnes : jouer
 la migration d'abord est sans effet sur lui.
 
@@ -132,8 +160,8 @@ la migration d'abord est sans effet sur lui.
    git -C /root/crm-cbdoo fetch saad
    ```
 
-3. La migration 034, puis le rejeu des droits, lus dans ce qui vient d'etre
-   recupere :
+3. Les migrations 034 puis 035, puis le rejeu des droits, lus dans ce qui vient
+   d'etre recupere :
 
    ```bash
    git -C /root/crm-cbdoo show saad/main:db/migrations/034-retours-lumecav.sql | docker exec -i crm-postgres psql -U postgres -d crm_cbdoo -v ON_ERROR_STOP=1
@@ -142,14 +170,21 @@ la migration d'abord est sans effet sur lui.
    A voir, sur la derniere ligne : `YES | 12 | retours_photos | uq_retours_lumecav_retour`.
 
    ```bash
+   git -C /root/crm-cbdoo show saad/main:db/migrations/035-mouvements-sav-lumecav.sql | docker exec -i crm-postgres psql -U postgres -d crm_cbdoo -v ON_ERROR_STOP=1
+   ```
+
+   A voir, sur la derniere ligne : `2`.
+
+   ```bash
    git -C /root/crm-cbdoo show saad/main:db/grants.sql | docker exec -i crm-postgres psql -U postgres -d crm_cbdoo -v ON_ERROR_STOP=1
    ```
 
    A voir : `NOTICE: Droits poses. crm_web a deja un mot de passe, laisse intact.`
 
-   La migration ne fait qu'ajouter (douze colonnes NULL, une table, un index) et
-   rendre `retours.transporteur` facultatif. Elle prend un verrou bref sur
-   `retours` (`lock_timeout` de 3 s : si elle echoue sur ce verrou, la rejouer).
+   Les deux migrations ne font qu'ajouter (des colonnes NULL, une table, deux
+   index), et la 034 rend `retours.transporteur` facultatif. Chacune prend un
+   verrou bref (`lock_timeout` de 3 s : si elle echoue sur ce verrou, la
+   rejouer).
 
 4. Le code, puis la construction et la bascule (depuis `/root`) :
 
@@ -250,14 +285,50 @@ jamais dans Slack, un mail ou un depot.
    ligne « SAV n », sa photo, les deux boutons. Cliquer « Remettre en stock » :
    « Décision partie à LUMECAV ». Cote LUMECAV : la tache dans « Mon poste ».
 
+### Temps C : les lignes de stock de Jay (une quatrieme variable)
+
+A faire seulement quand Lukasz donne la date de mise en service : avant, le
+stock de LUMECAV n'attend pas ces lignes. Le pont (temps B) doit etre allume.
+
+1. Ecrire la date, en ISO, au meme endroit que les trois autres (ici le cas
+   `env_file`, a adapter comme au temps B ; **remplacer la date d'exemple**) :
+
+   ```bash
+   (umask 077; printf 'CRM_LUMECAV_MOUVEMENTS_DEPUIS=2026-11-20T08:00:00+01:00\n' >> /root/crm.env)
+   ```
+
+   Cas bloc `environment:` : ajouter aussi
+   `- CRM_LUMECAV_MOUVEMENTS_DEPUIS=${CRM_LUMECAV_MOUVEMENTS_DEPUIS}`.
+
+2. Recreer le conteneur et lire le journal :
+
+   ```bash
+   cd /root && docker compose up -d crm
+   ```
+
+   ```bash
+   cd /root && docker compose logs crm --tail=40
+   ```
+
+   A voir : `[demarrage] retours LUMECAV : releve toutes les 2 min ; lignes de stock envoyees depuis le 2026-...`.
+   Si le journal dit `lignes de stock NON envoyees` ou
+   `CRM_LUMECAV_MOUVEMENTS_DEPUIS n'est pas une date lisible` : la variable
+   n'arrive pas, ou la date est mal ecrite. Rien ne part, rien n'est casse.
+
+3. Ne jamais choisir une date passee pour « rattraper » : les lignes anciennes
+   seraient comptees par LUMECAV alors que son stock les a deja absorbees.
+
 ### Revenir en arriere
 
+- **Arreter l'envoi des lignes de stock seul** : vider
+  `CRM_LUMECAV_MOUVEMENTS_DEPUIS`, puis `cd /root && docker compose up -d crm`.
+  Les retours continuent.
 - **Eteindre le pont** : vider les trois variables (ou les retirer), puis
   `cd /root && docker compose up -d crm`. Les colis restent « reçu » chez
   LUMECAV, les decisions deja prises restent en base et repartiront au
   rallumage. Rien ne se perd.
 - **Revenir au code d'avant** : `infra/build-et-deploiement.md`, section 3 bis.
-  La migration 034 n'a pas a etre defaite : l'ancien code ignore ses colonnes,
+  Les migrations 034 et 035 n'ont pas a etre defaites : l'ancien code ignore leurs colonnes,
   et un `transporteur` facultatif ne le gene pas (il en ecrit toujours un).
   Seule consequence : les retours venus de LUMECAV deja arrives s'afficheraient
   dans l'ancien ecran sans transporteur, avec un statut modifiable.

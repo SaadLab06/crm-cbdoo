@@ -404,6 +404,8 @@ GRANT UPDATE (total_cts, maj_le, suivi_ecarte_le) ON TABLE public.commandes TO c
 --    dans le stock : un DELETE ici ne l'en retirerait pas et cacherait
 --    l'ecart. La regle « aucun DELETE » ne recoit donc aucune exception.
 -- ---------------------------------------------------------------------
+--    Migration 035 (16/11/2026) : lumecav_le et lumecav_erreur, poses par
+--    le releve LUMECAV, suivent la table. Aucun droit a ajouter.
 GRANT INSERT, UPDATE ON TABLE public.mouvements_sav TO crm_web;
 
 

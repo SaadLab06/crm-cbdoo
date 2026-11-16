@@ -233,6 +233,18 @@ const STATUT_LUMECAV_RECU = 'reçu';
 const STATUT_LUMECAV_PRIS = 'envoyé au SAV';
 const STATUT_LUMECAV_DECIDE = 'décidé';
 const STATUT_LUMECAV_TRAITE = 'traité';
+// LES LIGNES DE STOCK DE JAY, envoyees au CRM LUMECAV par le meme pont
+// (migration 035, 16/11/2026). La DATE DE MISE EN SERVICE, en ISO
+// (2026-11-20 ou 2026-11-20T08:00:00+01:00) : seules les lignes de
+// mouvements_sav creees DEPUIS cette date partent. ABSENTE, RIEN NE PART :
+// pas d'historique, jamais. Illisible, rien ne part non plus, et le journal
+// le dit. Comme les trois autres, elle ne fait jamais refuser le demarrage.
+const MOUVEMENTS_LUMECAV_DEPUIS_BRUT = String(process.env.CRM_LUMECAV_MOUVEMENTS_DEPUIS ?? '').trim();
+const MOUVEMENTS_LUMECAV_DEPUIS = MOUVEMENTS_LUMECAV_DEPUIS_BRUT.length > 0
+    && /^\d{4}-\d{2}-\d{2}/.test(MOUVEMENTS_LUMECAV_DEPUIS_BRUT)
+    && !Number.isNaN(Date.parse(MOUVEMENTS_LUMECAV_DEPUIS_BRUT))
+    ? new Date(MOUVEMENTS_LUMECAV_DEPUIS_BRUT).toISOString() : null;
+const MOUVEMENTS_PAR_RELEVE_LUMECAV = 50;
 // La DATE DE MISE EN SERVICE des taches d'avis, AAAA-MM-JJ. Obligatoire.
 // Voir le commentaire de creerTachesAvis() : sans elle, la premiere collecte
 // creerait une tache pour chacun des 196 avis historiques non-5.
@@ -343,6 +355,14 @@ if (!LUMECAV_ACTIF && (URL_LUMECAV || APIKEY_LUMECAV || JETON_LUMECAV)) {
         `         CRM_LUMECAV_URL ${URL_LUMECAV ? (URL_LUMECAV.startsWith('https://') ? 'presente' : 'ne commence pas par https://') : 'ABSENTE'}, ` +
         `CRM_LUMECAV_APIKEY ${APIKEY_LUMECAV ? 'presente' : 'ABSENTE'}, ` +
         `CRM_LUMECAV_JETON ${JETON_LUMECAV ? 'presente' : 'ABSENTE'}.\n` +
+        '         Procedure : infra/retours-lumecav.md'
+    );
+}
+
+if (MOUVEMENTS_LUMECAV_DEPUIS_BRUT.length > 0 && MOUVEMENTS_LUMECAV_DEPUIS === null) {
+    console.warn(
+        '[config] CRM_LUMECAV_MOUVEMENTS_DEPUIS n\'est pas une date lisible (attendu : 2026-11-20 ou\n' +
+        '         2026-11-20T08:00:00+01:00). AUCUNE ligne de stock ne part vers LUMECAV.\n' +
         '         Procedure : infra/retours-lumecav.md'
     );
 }
@@ -3394,7 +3414,44 @@ async function lireEtatsLumecav(bilan) {
 }
 
 /**
- * LE RELEVE : colis a prendre, photos, decisions, etats. Un seul a la fois
+ * Etape 5 (migration 035) : les lignes de stock de Jay, envoyees au CRM
+ * LUMECAV pour que le stock de LUMECAV compte ses remplacements.
+ *
+ * TOUTES les lignes de mouvements_sav creees depuis la mise en service
+ * partent, SANS TRI, contre-passations comprises : c'est le CRM LUMECAV qui
+ * decide quoi compter. De la plus ancienne a la plus recente, 50 au plus.
+ * 200 (« deja » compris) : lumecav_le. 400 : lumecav_erreur, on n'insiste
+ * plus. Tout le reste (reseau, 401, 403, 5xx) : rien n'est note, on
+ * S'ARRETE LA pour garder l'ordre, et le tour suivant reprend.
+ * INDEPENDANT du webhook n8n crm-stock-mouvement : ni envoi_statut ni
+ * l'ecran de Jay ne changent, et rien ici ne bloque une saisie.
+ */
+async function envoyerMouvementsLumecav(bilan) {
+    if (MOUVEMENTS_LUMECAV_DEPUIS === null) return;
+    const { rows } = await pool.query(
+        `SELECT m.* FROM mouvements_sav m
+          WHERE m.lumecav_le IS NULL AND m.lumecav_erreur IS NULL
+            AND m.cree_le >= $1::timestamptz
+          ORDER BY m.cree_le, m.id
+          LIMIT $2`,
+        [MOUVEMENTS_LUMECAV_DEPUIS, MOUVEMENTS_PAR_RELEVE_LUMECAV]
+    );
+    for (const ligne of rows) {
+        const r = await appelerLumecav('sav_mouvement', { p_ligne: chargeMouvementStock(ligne) });
+        if (r.ok) {
+            await pool.query(`UPDATE mouvements_sav SET lumecav_le = now() WHERE id = $1`, [ligne.id]);
+            bilan.mouvements += 1;
+        } else if (r.definitif) {
+            await pool.query(`UPDATE mouvements_sav SET lumecav_erreur = $2 WHERE id = $1`, [ligne.id, r.message]);
+            console.warn(`[lumecav] mouvement ${ligne.uuid} refuse par LUMECAV : ${r.message}`);
+        } else {
+            throw new Error(`ligne de stock en attente (${r.message})`);
+        }
+    }
+}
+
+/**
+ * LE RELEVE : colis a prendre, photos, decisions, etats, lignes de stock. Un seul a la fois
  * (la minuterie et le bouton « Relever maintenant » partagent le meme
  * tour). Ne leve jamais : chaque etape echoue seule, et l'etat de la
  * liaison dit laquelle.
@@ -3408,11 +3465,12 @@ function releverRetoursLumecav() {
 }
 
 async function faireReleveLumecav() {
-    const bilan = { pris: 0, photos: 0, decisions: 0, etats: 0 };
+    const bilan = { pris: 0, photos: 0, decisions: 0, etats: 0, mouvements: 0 };
     const erreurs = [];
     for (const [nom, etape] of [
         ['colis', prendreColisLumecav], ['photos', copierPhotosLumecav],
         ['décisions', envoyerDecisionsLumecav], ['états', lireEtatsLumecav],
+        ['stock', envoyerMouvementsLumecav],
     ]) {
         try {
             await etape(bilan);
@@ -3431,9 +3489,10 @@ async function faireReleveLumecav() {
     etatLumecav.dernier_essai_le = maintenant;
     if (!erreur) etatLumecav.dernier_succes_le = maintenant;
     etatLumecav.erreur = erreur;
-    if (bilan.pris + bilan.photos + bilan.decisions + bilan.etats > 0) {
+    if (bilan.pris + bilan.photos + bilan.decisions + bilan.etats + bilan.mouvements > 0) {
         console.log(`[lumecav] releve : ${bilan.pris} colis pris, ${bilan.photos} photo(s) copiee(s), `
-            + `${bilan.decisions} decision(s) envoyee(s), ${bilan.etats} etat(s) mis a jour`);
+            + `${bilan.decisions} decision(s) envoyee(s), ${bilan.etats} etat(s) mis a jour, `
+            + `${bilan.mouvements} ligne(s) de stock envoyee(s)`);
     }
     return { ...etatLumecavPublic(), bilan };
 }
@@ -7142,24 +7201,7 @@ async function lireExportCommande(commandeId) {
  * et le secret n'apparait nulle part.
  */
 async function envoyerMouvementStock(ligne) {
-    const charge = {
-        uuid: ligne.uuid,
-        source: 'sav',
-        type: ligne.type,
-        variete: ligne.variete,
-        produit: ligne.produit,
-        product_id: ligne.product_id,
-        variation_id: ligne.variation_id,
-        grammage: ligne.grammage,
-        quantite: ligne.quantite,
-        grammes: ligne.grammes,
-        reference: ligne.reference,
-        commande_id: ligne.commande_id,
-        saisi_par: ligne.saisi_par,
-        saisi_le: ligne.cree_le,
-        annule_uuid: ligne.annule_uuid,
-        commentaire: ligne.commentaire,
-    };
+    const charge = chargeMouvementStock(ligne);
     let r;
     let corps = null;
     try {
@@ -7192,6 +7234,34 @@ async function envoyerMouvementStock(ligne) {
         : `statut HTTP ${r.status}`;
     console.error(`[stock] mouvement ${ligne.uuid} refuse :`, detail);
     return { statut: 'echec', erreur: `Refusé par la base Stock : ${detail}` };
+}
+
+/**
+ * La charge d'UNE ligne de mouvements_sav, telle qu'elle voyage. UNE SEULE
+ * forme, deux destinataires : le webhook n8n crm-stock-mouvement (base
+ * stock_cbdoo) et le CRM LUMECAV (sav_mouvement, migration 035). Les deux
+ * contrats la decrivent champ par champ : ne la change pas pour l'un sans
+ * regarder l'autre.
+ */
+function chargeMouvementStock(ligne) {
+    return {
+        uuid: ligne.uuid,
+        source: 'sav',
+        type: ligne.type,
+        variete: ligne.variete,
+        produit: ligne.produit,
+        product_id: ligne.product_id,
+        variation_id: ligne.variation_id,
+        grammage: ligne.grammage,
+        quantite: ligne.quantite,
+        grammes: ligne.grammes,
+        reference: ligne.reference,
+        commande_id: ligne.commande_id,
+        saisi_par: ligne.saisi_par,
+        saisi_le: ligne.cree_le,
+        annule_uuid: ligne.annule_uuid,
+        commentaire: ligne.commentaire,
+    };
 }
 
 /**
@@ -8967,7 +9037,8 @@ const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[demarrage] cookie de session : Secure=${EN_PRODUCTION}, SameSite=Lax, HttpOnly, 30 jours glissants`);
     console.log(`[demarrage] avis : collecte Avis Garantis toutes les 30 min, scope '${SCOPE_AVIS_GARANTIS}', taches a partir du ${AVIS_TACHES_DEPUIS}`);
     console.log(LUMECAV_ACTIF
-        ? `[demarrage] retours LUMECAV : releve toutes les ${INTERVALLE_RELEVE_LUMECAV / 60000} min`
+        ? `[demarrage] retours LUMECAV : releve toutes les ${INTERVALLE_RELEVE_LUMECAV / 60000} min ; lignes de stock `
+            + (MOUVEMENTS_LUMECAV_DEPUIS ? `envoyees depuis le ${MOUVEMENTS_LUMECAV_DEPUIS}` : 'NON envoyees (CRM_LUMECAV_MOUVEMENTS_DEPUIS absente)')
         : '[demarrage] retours LUMECAV : pont eteint (CRM_LUMECAV_URL, CRM_LUMECAV_APIKEY, CRM_LUMECAV_JETON)');
     verifierBase();
 });
