@@ -166,7 +166,10 @@ export default function Stock({ prerempli, surErreurDonnees }) {
                             </button>
                             <span style={styles.alerteTexte}>
                                 {a.motif === 'commande_annulee'
-                                    ? `${a.mouvements} mouvement${a.mouvements > 1 ? 's' : ''} · ${a.grammes} g → Annuler`
+                                    ? `${a.mouvements} mouvement${a.mouvements > 1 ? 's' : ''} · ${[
+                                        a.grammes > 0 ? `${a.grammes} g sortis` : null,
+                                        a.grammes_retires > 0 ? `${a.grammes_retires} g retirés` : null,
+                                    ].filter(Boolean).join(' · ')} → Annuler`
                                     : `${dateCourte(a.le)} · ${a.note_texte}`}
                             </span>
                             <button type="button" onClick={() => ignorer(a.cle)} style={styles.boutonSecondaire}>

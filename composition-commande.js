@@ -23,6 +23,8 @@
 // mouvement de stock porte donc UN palier et une quantite (D9).
 // =====================================================================
 
+import { sansMarqueCadeau } from './mouvements-stock.js';
+
 /**
  * Coupe « VARIETE - N grammes » en { variete, grammes }.
  *
@@ -35,6 +37,31 @@ export function decouperProduit(nom) {
     const m = String(nom).match(/^(.*?)\s*-\s*(\d+)\s*grammes?$/i);
     if (!m) return null;
     return { variete: m[1].trim(), grammes: Number(m[2]) };
+}
+
+/**
+ * Ce qu'on RETIRE d'une ligne de commande WooCommerce (12/11/2026, commande
+ * 46 14 33) : { variete, grammage, cadeau }, lu dans le nom de LA LIGNE,
+ * jamais dans le catalogue.
+ *
+ * Un cadeau peut avoir un grammage que la boutique ne vend pas
+ * (« 🎁 AMNESIA HAZE - 2 grammes » alors qu'AMNESIA HAZE se vend en 1, 4,
+ * 10... g) ou un nom habille de la promo : on le retire tel qu'il est
+ * dans la commande. La variete est celle du stock (sans le paquet-cadeau
+ * ni la promo, D10) ; sans grammage lisible (grinder, box), grammage null :
+ * la ligne se retire dans la note seulement.
+ *
+ * PARTAGE : le panneau s'en sert pour l'apercu de la note, le serveur pour
+ * la note et le mouvement. Meme lecture des deux cotes.
+ */
+export function ligneARetirer(produit) {
+    const d = decouperProduit(produit);
+    if (!d) {
+        const { nom, cadeau } = sansMarqueCadeau(produit);
+        return { variete: nom.replace(/\s+/g, ' '), grammage: null, cadeau };
+    }
+    const { nom, cadeau } = sansMarqueCadeau(d.variete);
+    return { variete: nom.replace(/\s+/g, ' '), grammage: d.grammes, cadeau };
 }
 
 /** L'inverse. Le singulier de « 1 gramme » existe dans les vraies donnees. */

@@ -34,15 +34,18 @@
  */
 export const TYPES_MOUVEMENT = [
     {
+        // LE CODE NE CHANGE PAS (base Stock, n8n, lignes existantes). Seuls
+        // les libelles : « Retrait » a l'ecran depuis le 12/11/2026 (Karol),
+        // c'est ce qu'ecrit « Enlever » du panneau Modifier, exportee ou non.
         code: 'annulation_export',
-        libelle: 'Annulation d’une commande déjà exportée',
-        court: 'Annulation',
+        libelle: 'Retrait d’un produit d’une commande déjà exportée',
+        court: 'Retrait',
         sens: 1,
         commande: 'obligatoire',
         produits: 'commande',
         rappel: 'Uniquement si la commande est exportée. Avant l’export : rien à saisir. '
-            + 'Décochez ce qui est bien parti : un produit non envoyé est une annulation '
-            + 'partielle.',
+            + 'Décochez ce qui est bien parti : un produit non envoyé est un retrait '
+            + 'partiel.',
     },
     {
         code: 'echantillon',

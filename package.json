@@ -17,7 +17,7 @@
     "start": "node server.js",
     "verifier": "node --check server.js && node outils/verifier-chargement.mjs && node outils/verifier-composition.mjs && node outils/verifier-dockerfile.mjs && vite build",
     "workflows": "node outils/synchroniser-workflows.mjs",
-    "bancs": "node outils/bancs/colissimo-timeline.mjs && node outils/bancs/chronopost-timeline.mjs && node outils/bancs/commande-modifier.mjs && node outils/bancs/route-commande-modifier.mjs && node outils/bancs/point-relais.mjs && node outils/bancs/route-exports-poste.mjs && node outils/bancs/retours-lumecav-liaison.mjs eteint && node outils/bancs/retours-lumecav-liaison.mjs partielle && node outils/bancs/retours-lumecav-liaison.mjs actif",
+    "bancs": "node outils/bancs/colissimo-timeline.mjs && node outils/bancs/chronopost-timeline.mjs && node outils/bancs/commande-modifier.mjs && node outils/bancs/route-commande-modifier.mjs && node outils/bancs/point-relais.mjs && node outils/bancs/route-exports-poste.mjs && node outils/bancs/route-retours-renvois.mjs && node outils/bancs/retours-lumecav-liaison.mjs eteint && node outils/bancs/retours-lumecav-liaison.mjs partielle && node outils/bancs/retours-lumecav-liaison.mjs actif",
     "banc:stock": "node outils/bancs/stock-mouvements.mjs",
     "banc:retours": "node outils/bancs/retours-lumecav.mjs"
   },

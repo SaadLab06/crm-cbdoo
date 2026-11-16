@@ -213,6 +213,8 @@ export const lireProduits = () => appelerApi('/api/produits');
  *                  quantite, libre? }] — motif : cadeau_ajout | echantillon |
  *               echange_envoi pour un ajout ; un retrait est une annulation ;
  *               libre: true = poids tape a la main, hors des paliers du site.
+ *               Un retrait porte `ligne_id` (lignes_commande.id) : le serveur
+ *               relit variete, grammage et quantite dans la ligne (12/11/2026).
  *   commentaire texte libre, facultatif.
  *
  * Rend 200 meme si Woo ou le stock a echoue : la base est ecrite, `note.woo_ok`

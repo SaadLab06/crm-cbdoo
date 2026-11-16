@@ -95,6 +95,12 @@ Depuis le 27/09 (D3), c'est le panneau « Modifier » qui écrit cette
 annulation directement quand Jay **enlève** un produit du colis, exportée ou
 non ; le formulaire de l'onglet Stock SAV reste pour les autres cas.
 
+**12/11/2026 (Karol)** : à l'écran, ce type s'appelle **« Retrait »**
+(libellé court) ; le code `annulation_export` ne change pas (base Stock, n8n,
+lignes existantes). Un retrait du panneau porte sur une ligne de la commande
+(`ligne_id`), jamais sur le catalogue : un cadeau à un grammage non vendu
+(2 g) se retire tel qu'il est dans la commande.
+
 ## D7. Pas de ticket SAV aujourd'hui : le CRM génère `SAV-<n°>` pour un échantillon sans commande
 
 Vérifié : aucun numéro de ticket n'existe dans le CRM. Plutôt que d'inventer
@@ -235,6 +241,11 @@ SAV avec « Ignorer », et écrit leur première apparition dans
 l'Historique. Vérification toutes les 15 minutes, comme la collecte des avis.
 Jay décide ; le CRM ne contre-passe rien tout seul.
 
+**12/11/2026 (Karol)** : l'alerte « commande annulée » compte aussi les
+**retraits** (+, `annulation_export`) vivants : un retrait compense un export
+qui n'aura pas lieu si la commande est annulée avant. Grammes sortis et
+grammes retirés sont affichés à part, jamais additionnés.
+
 ## D19. Les renvois et les retours créent leurs mouvements eux-mêmes
 
 Brief du 29/09/2026 (parties 3 et 4, migration 028). Jay ne saisit plus
@@ -266,3 +277,10 @@ remboursée est autorisé (exception de D18).
 
 **Rien de rétroactif** : renvois et retours existants ont `lignes` NULL, ils
 ne bougent pas.
+
+**12/11/2026** : les lignes d'un renvoi ou d'un retour ne repassent plus
+toutes au catalogue à chaque étape. Une ligne dont la variété est dans la
+commande (cadeau compris, grammage quelconque) ou déjà enregistrée sur ce
+renvoi / ce retour passe telle quelle ; le catalogue ne lui donne que ses
+identifiants et peut être injoignable. Les autres lignes restent contrôlées
+au catalogue, comme un ajout. Banc : `outils/bancs/route-retours-renvois.mjs`.
