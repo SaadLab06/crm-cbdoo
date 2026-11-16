@@ -457,6 +457,77 @@ dit('...ni dans aucune reponse de l API', !tout.includes(JETON) && !tout.include
 dit('une panne qui dure n a ecrit qu une ligne « en echec » par changement, pas une par tour',
     journal.filter((l) => l.includes('[lumecav] releve en echec')).length <= 6, journal.filter((l) => l.includes('[lumecav]')).length);
 
+// =====================================================================
+titre('13. Annuler la decision, completer le colis (migration 036)');
+const annuler = (id) => appeler(`/api/retours/${id}/decision/annuler`, { methode: 'POST' });
+const completer = (id, corps) => appeler(`/api/retours/${id}/complement`, { methode: 'PATCH', corps });
+faux.ajouterColis({ n: 31, commande: NUMERO, type: 'non_livre' });
+faux.ajouterColis({ n: 32, commande: null, type: 'retour_client' });
+await relever();
+const l31 = await ligne('SAV 31');
+const l32 = await ligne('SAV 32');
+dit('les deux colis sont arrives', Boolean(l31?.id) && Boolean(l32?.id));
+
+// Renvoyer par erreur, comme l'ecran : le renvoi (uuid derive de l'id), puis la decision.
+const uuid31 = `00000000-0000-4000-8000-${l31.id.toString(16).padStart(12, '0')}`;
+const rv31 = await appeler('/api/renvois', { methode: 'POST', corps: {
+    client_nom: 'Banc Annulation', commande_numero: NUMERO, cause: 'Retour : Colis non livré',
+    date_renvoi: new Date().toISOString().slice(0, 10), produits: 'Colis retour SAV 31 (colis fermé)', uuid: uuid31 } });
+dit('le renvoi se note : 200 ou 201', rv31.statut === 200 || rv31.statut === 201, rv31);
+dit('la decision « renvoi » part', (await decider(l31.id, 'renvoi')).corps?.envoi === 'envoyee');
+dit('LUMECAV la porte', faux.colis.get('SAV 31').decision === 'renvoi');
+dit('la ligne dit le renvoi', (await ligne('SAV 31')).renvoi_id === rv31.corps?.id, (await ligne('SAV 31')).renvoi_id);
+
+faux.pannes.fonctions.add('sav_decision_annuler');
+const a31ko = await annuler(l31.id);
+dit('LUMECAV en panne : 503, rien n est annule', a31ko.statut === 503
+    && (await ligne('SAV 31')).lumecav_decision === 'renvoi' && (await ligne('SAV 31')).renvoi_id === rv31.corps?.id, a31ko);
+faux.pannes.fonctions.clear();
+
+const a31 = await annuler(l31.id);
+const apres31 = await ligne('SAV 31');
+dit('annulation : 200, le renvoi est supprime, le Sheet est prevenu', a31.statut === 200 && a31.corps?.renvoi_supprime === rv31.corps?.id && a31.corps?.sheet_ok === true, a31);
+dit('la ligne revient « a decider » : plus de decision, plus de renvoi, statut « envoyé au SAV »',
+    apres31.lumecav_decision === null && apres31.renvoi_id === null && apres31.lumecav_statut === 'envoyé au SAV'
+    && apres31.lumecav_decision_envoyee_le === null, apres31);
+dit('LUMECAV n a plus de decision', faux.colis.get('SAV 31').decision === null && faux.colis.get('SAV 31').statut === faux.STATUTS.PRIS);
+const [{ n: renvois31 }] = await lire(`SELECT count(*)::int AS n FROM renvois WHERE uuid = $1::uuid`, [uuid31]);
+dit('le renvoi n existe plus en base', renvois31 === 0, renvois31);
+await relever();
+dit('le releve suivant ne redecide pas a la place de Jay', (await ligne('SAV 31')).lumecav_decision === null);
+dit('rejouee : 200, deja', (await annuler(l31.id)).corps?.deja === true);
+dit('Jay peut decider autre chose : remise en stock part', (await decider(l31.id, 'remise_en_stock')).corps?.envoi === 'envoyee'
+    && faux.colis.get('SAV 31').decision === 'remise_en_stock');
+dit('une remise en stock s annule aussi (aucun renvoi a supprimer)', (await annuler(l31.id)).corps?.renvoi_supprime === null
+    && (await ligne('SAV 31')).lumecav_decision === null);
+
+await decider(l32.id, 'remise_en_stock');
+faux.traiter('SAV 32', 'Colis ouvert');
+const a32 = await annuler(l32.id);
+dit('colis deja traite par LUMECAV : 409, le refus est dit', a32.statut === 409 && /traité/.test(a32.corps?.erreur ?? ''), a32);
+dit('...et la decision reste', (await ligne('SAV 32')).lumecav_decision === 'remise_en_stock');
+dit('annuler sur un retour inconnu : 404', (await annuler(99999999)).statut === 404);
+
+const c31 = await completer(l31.id, { motif: 'Non retiré au point relais', transporteur: 'Chronopost', tracking: 'XT1', note: 'client prévenu' });
+dit('completer : 200, envoye', c31.statut === 200 && c31.corps?.envoi === 'envoye', c31);
+const compl31 = await ligne('SAV 31');
+dit('la ligne porte motif, transporteur, suivi, note', compl31.motif === 'Non retiré au point relais' && compl31.transporteur === 'Chronopost'
+    && compl31.tracking === 'XT1' && compl31.lumecav_note === 'client prévenu', compl31);
+dit('LUMECAV a recu le complement', faux.colis.get('SAV 31').complement?.motif === 'Non retiré au point relais'
+    && faux.colis.get('SAV 31').complement?.note === 'client prévenu', faux.colis.get('SAV 31').complement);
+dit('sans motif : 400', (await completer(l31.id, { motif: '  ' })).statut === 400);
+faux.pannes.fonctions.add('sav_retour_complement');
+const c31b = await completer(l31.id, { motif: 'Refusé à la livraison', note: null });
+dit('LUMECAV en panne : ecrit quand meme, envoi en attente', c31b.statut === 200 && c31b.corps?.envoi === 'en_attente'
+    && (await ligne('SAV 31')).motif === 'Refusé à la livraison', c31b);
+faux.pannes.fonctions.clear();
+await relever();
+dit('le releve suivant l envoie seul', faux.colis.get('SAV 31').complement?.motif === 'Refusé à la livraison');
+const nbCompl = appelsVers('sav_retour_complement').length;
+await relever();
+dit('...une seule fois', appelsVers('sav_retour_complement').length === nbCompl);
+dit('completer un retour saisi a la main : 404', (await completer(cree.corps.id, { motif: 'x' })).statut === 404);
+
 await nettoyer();
 await admin.end();
 console.log(ko === 0 ? '\nTOUT PASSE' : `\n${ko} ECHEC(S)`);

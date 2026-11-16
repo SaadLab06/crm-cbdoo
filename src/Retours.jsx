@@ -44,9 +44,10 @@ import { filtresMemorises, memoriserFiltres } from './navigation.js';
 import { C, font, mono } from './palette.js';
 import {
     lireRetours, creerRetour, changerStatutRetour, supprimerRetour, creerRenvoi,
-    deciderRetourLumecav, releverRetoursLumecav,
+    deciderRetourLumecav, releverRetoursLumecav, annulerDecisionLumecav, completerRetourLumecav,
     rechercherClients, lireFiche, lireClientDeCommande, lireProduits,
 } from './api.js';
+import { Fragment } from 'react';
 import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire, Numero } from './composants.jsx';
 import { dateCourte } from './format.js';
 import ChoixProduits, { blocageLignes, lignesPretes, nouvelleLigne, nouvelUuid } from './ChoixProduits.jsx';
@@ -62,6 +63,19 @@ const STATUTS = [
 ];
 
 const TRANSPORTEURS = ['Chronopost', 'Colissimo', 'Mondial Relay', 'GLS'];
+// POURQUOI LE COLIS REVIENT (Lukasz, 16/11/2026) : la liste proposee a Jay
+// quand il complete un colis venu de LUMECAV. « Autre » ouvre un champ libre ;
+// un motif deja ecrit hors liste reste affiche tel quel.
+const MOTIFS_LUMECAV = [
+    'Non retiré au point relais',
+    'Adresse fausse ou destinataire inconnu',
+    'Refusé à la livraison',
+    'Abîmé pendant le transport',
+    'Le client n’en veut plus',
+    'Mauvais produit envoyé',
+    'Produit abîmé ou qualité',
+];
+const MOTIF_AUTRE = 'Autre';
 // Le statut qui fait rentrer la fleur : la reception confirmee (partie 4).
 const STATUT_RECU = 'Reçu à l\'entrepôt';
 
@@ -270,6 +284,52 @@ export default function Retours({ surErreurDonnees }) {
         }
     }
 
+    // ANNULER LA DECISION (Lukasz, 16/11/2026) : un clic, une confirmation.
+    // LUMECAV d'abord : si elle refuse (colis deja traite) ou ne repond pas,
+    // rien ne change ici et le message le dit.
+    const [aAnnuler, setAAnnuler] = useState(null);
+    async function annulerDecision(retour) {
+        if (decisionEnCours) return;
+        setDecisionEnCours(true);
+        setErreurAction(null);
+        setInfoRenvoi(null);
+        try {
+            const d = await annulerDecisionLumecav(retour.id);
+            setAAnnuler(null);
+            setInfoRenvoi(`${retour.lumecav_retour} : décision annulée, LUMECAV est prévenu.`
+                + (d.renvoi_supprime ? ` Renvoi n° ${d.renvoi_supprime} retiré de l’onglet Renvois` : '')
+                + (d.sheet_ok === false ? ' — la ligne du Sheet n’a pas pu être retirée, à effacer à la main' : '')
+                + (d.renvoi_supprime ? '.' : ''));
+            await chargerListe();
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setErreurAction(err.message || 'La décision n’a pas pu être annulée — réessayez.');
+            await chargerListe();
+        } finally {
+            setDecisionEnCours(false);
+        }
+    }
+
+    // COMPLETER un colis venu de LUMECAV : un seul formulaire ouvert a la fois.
+    const [aCompleter, setACompleter] = useState(null);
+    async function completer(retour, champs) {
+        setErreurAction(null);
+        setInfoRenvoi(null);
+        try {
+            const d = await completerRetourLumecav(retour.id, champs);
+            setACompleter(null);
+            setInfoRenvoi(`${retour.lumecav_retour} complété. `
+                + (d.envoi === 'envoye' ? 'LUMECAV le voit sur sa carte.'
+                    : 'LUMECAV le verra dans quelques minutes.'));
+            await chargerListe();
+            return true;
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return false; }
+            setErreurAction(err.message || 'Le colis n’a pas pu être complété — réessayez.');
+            return false;
+        }
+    }
+
     // « Relever maintenant » : le tour que le serveur fait seul toutes les
     // deux minutes, sans attendre.
     const [releveEnCours, setReleveEnCours] = useState(false);
@@ -374,8 +434,8 @@ export default function Retours({ surErreurDonnees }) {
                                 </thead>
                                 <tbody>
                                     {retours.map((r) => (
+                                      <Fragment key={r.id}>
                                         <LigneRetour
-                                            key={r.id}
                                             retour={r}
                                             confirmation={aConfirmer === r.id}
                                             reception={reception?.id === r.id ? reception : null}
@@ -399,7 +459,28 @@ export default function Retours({ surErreurDonnees }) {
                                         annuler: () => setARenvoyer(null),
                                         confirmer: () => renvoyer(r),
                                     }}
+                                    annulation={{
+                                        confirmation: aAnnuler === r.id,
+                                        enCours: decisionEnCours || renvoiEnCours,
+                                        demander: () => { setInfoRenvoi(null); setErreurAction(null); setAAnnuler(r.id); },
+                                        annuler: () => setAAnnuler(null),
+                                        confirmer: () => annulerDecision(r),
+                                    }}
+                                    surCompleter={() => setACompleter(aCompleter === r.id ? null : r.id)}
+                                    completeOuvert={aCompleter === r.id}
                                         />
+                                        {aCompleter === r.id && (
+                                            <tr>
+                                                <td colSpan={9} style={styles.celluleComplement}>
+                                                    <FormulaireComplement
+                                                        retour={r}
+                                                        surEnregistrer={(champs) => completer(r, champs)}
+                                                        surAnnuler={() => setACompleter(null)}
+                                                    />
+                                                </td>
+                                            </tr>
+                                        )}
+                                      </Fragment>
                                     ))}
                                 </tbody>
                             </table>
@@ -414,6 +495,7 @@ export default function Retours({ surErreurDonnees }) {
 function LigneRetour({
     retour, confirmation, reception, surReception, surConfirmerReception, surChangerStatut,
     surDemanderSuppression, surAnnulerSuppression, surConfirmerSuppression, renvoi, remise,
+    annulation, surCompleter, completeOuvert,
 }) {
     // Un retour venu de LUMECAV (migration 034) : pastille, photo, deux
     // boutons de decision ; ni statut modifiable, ni suppression.
@@ -474,7 +556,25 @@ function LigneRetour({
                     ?? (retour.nom_libre
                         ? <span style={styles.nomLibre}>{retour.nom_libre}</span>
                         : '—')}
-                {deLumecav && <div style={styles.decisionLumecav}>{decision}</div>}
+                {deLumecav && (
+                    <div style={styles.decisionLumecav}>
+                        {decision}
+                        {/* ANNULER LA DECISION : tant que LUMECAV n'a pas traite
+                            le colis. Un clic ouvre la confirmation, jamais plus. */}
+                        {retour.lumecav_decision && retour.lumecav_statut !== STATUT_LUMECAV_TRAITE && (annulation.confirmation
+                            ? <span style={styles.confirmationRenvoi}>
+                                Annuler la décision ?
+                                <button type="button" onClick={annulation.confirmer} disabled={annulation.enCours} style={styles.boutonDanger}>
+                                    {annulation.enCours ? 'Annulation…' : 'Oui'}
+                                </button>
+                                <BoutonSecondaire onClick={annulation.annuler}>Non</BoutonSecondaire>
+                              </span>
+                            : <button type="button" onClick={annulation.demander} disabled={annulation.enCours} style={styles.boutonSupprimer}>
+                                Annuler la décision
+                              </button>)}
+                        <BoutonSecondaire onClick={surCompleter}>{completeOuvert ? 'Fermer' : 'Compléter'}</BoutonSecondaire>
+                    </div>
+                )}
             </Td>
             <Td style={styles.mono}>
                 {retour.commande_id
@@ -514,7 +614,10 @@ function LigneRetour({
                     </div>
                 )}
             </Td>
-            <Td style={{ lineHeight: 1.5 }}>{retour.motif}</Td>
+            <Td style={{ lineHeight: 1.5 }}>
+                {retour.motif}
+                {retour.lumecav_note && <div style={styles.noteLumecav}>Note : {retour.lumecav_note}</div>}
+            </Td>
             <Td>
                 {/* LE STATUT SE CHANGE ICI, dans la ligne : c'est Jay qui le
                     fait evoluer, rien d'automatique. Le badge colore double
@@ -582,6 +685,87 @@ function LigneRetour({
                       </div>
             </Td>
         </tr>
+    );
+}
+
+/**
+ * COMPLETER un colis venu de LUMECAV : pourquoi il revient, transporteur,
+ * suivi, note. Deja rempli avec ce que la ligne porte. Le motif est
+ * obligatoire ; « Autre » ouvre un champ libre.
+ */
+function FormulaireComplement({ retour, surEnregistrer, surAnnuler }) {
+    const dansLaListe = MOTIFS_LUMECAV.includes(retour.motif);
+    // Le motif pose a l'arrivee (« Colis non livré », « Renvoi client ») n'est
+    // pas un choix de Jay : la liste s'ouvre sans rien de coche.
+    const motifInitial = dansLaListe ? retour.motif : (retour.lumecav_complement_le ? MOTIF_AUTRE : '');
+    const [choix, setChoix] = useState(motifInitial);
+    const [libre, setLibre] = useState(!dansLaListe && retour.lumecav_complement_le ? (retour.motif ?? '') : '');
+    const [transporteur, setTransporteur] = useState(retour.transporteur ?? '');
+    const [tracking, setTracking] = useState(retour.tracking ?? '');
+    const [note, setNote] = useState(retour.lumecav_note ?? '');
+    const [enCours, setEnCours] = useState(false);
+    const motif = choix === MOTIF_AUTRE ? libre.trim() : choix;
+    const inactif = enCours || motif.length === 0;
+    const transporteurs = transporteur && !TRANSPORTEURS.includes(transporteur)
+        ? [transporteur, ...TRANSPORTEURS] : TRANSPORTEURS;
+
+    async function enregistrer(e) {
+        e.preventDefault();
+        if (inactif) return;
+        setEnCours(true);
+        const ok = await surEnregistrer({ motif, transporteur: transporteur || null, tracking: tracking.trim() || null, note: note.trim() || null });
+        if (!ok) setEnCours(false);
+    }
+
+    return (
+        <form onSubmit={enregistrer} style={styles.complement}>
+            <div style={styles.titreComplement}>
+                Compléter {retour.lumecav_retour}
+                {retour.lumecav_commande ? ` · commande ${retour.lumecav_commande}` : ''}
+            </div>
+            <div style={styles.grilleChamps}>
+                <label style={styles.etiquette}>
+                    Pourquoi le colis revient
+                    <select value={choix} onChange={(e) => setChoix(e.target.value)} style={styles.champ}>
+                        <option value="">Choisir…</option>
+                        {MOTIFS_LUMECAV.map((m) => <option key={m} value={m}>{m}</option>)}
+                        <option value={MOTIF_AUTRE}>Autre (à écrire)</option>
+                    </select>
+                </label>
+                {choix === MOTIF_AUTRE && (
+                    <label style={styles.etiquette}>
+                        Autre motif
+                        <input value={libre} onChange={(e) => setLibre(e.target.value)} maxLength={300}
+                            placeholder="Ex : colis ouvert par la douane" style={styles.champ} />
+                    </label>
+                )}
+                <label style={styles.etiquette}>
+                    Transporteur (facultatif)
+                    <select value={transporteur} onChange={(e) => setTransporteur(e.target.value)} style={styles.champ}>
+                        <option value="">—</option>
+                        {transporteurs.map((t) => <option key={t} value={t}>{t}</option>)}
+                    </select>
+                </label>
+                <label style={styles.etiquette}>
+                    N° de suivi (facultatif)
+                    <input value={tracking} onChange={(e) => setTracking(e.target.value)} maxLength={100}
+                        placeholder="Ex : XT884201456FR" style={{ ...styles.champ, fontFamily: mono }} />
+                </label>
+                <label style={{ ...styles.etiquette, gridColumn: '1 / -1' }}>
+                    Note pour LUMECAV (facultatif)
+                    <textarea value={note} onChange={(e) => setNote(e.target.value)} maxLength={1000} rows={2}
+                        placeholder="Ex : client prévenu, il rappelle demain" style={{ ...styles.champ, resize: 'vertical' }} />
+                </label>
+            </div>
+            <div style={styles.actionsComplement}>
+                <button type="submit" disabled={inactif}
+                    style={{ ...styles.boutonAjout, ...(inactif ? { opacity: 0.45, cursor: 'default' } : null) }}>
+                    {enCours ? 'Enregistrement…' : 'Enregistrer'}
+                </button>
+                <BoutonSecondaire onClick={surAnnuler}>Annuler</BoutonSecondaire>
+                {motif.length === 0 && <span style={styles.indice}>Le motif est obligatoire.</span>}
+            </div>
+        </form>
     );
 }
 
@@ -1028,6 +1212,11 @@ const styles = {
     indiceAlerte: { font: `12px ${font}`, color: C.amber },
     nomLibre: { fontWeight: 400, fontStyle: 'italic', color: C.ink },
     pastilleLumecav: { marginBottom: 4 },
+    noteLumecav: { marginTop: 4, fontSize: 12.5, color: C.soft, fontStyle: 'italic' },
+    celluleComplement: { padding: '0 14px 14px', background: C.paper },
+    complement: { border: `1px solid ${C.sageLine}`, borderRadius: 10, background: C.card, padding: 14, maxWidth: 720 },
+    titreComplement: { font: `700 14px ${font}`, color: C.ink, marginBottom: 10 },
+    actionsComplement: { display: 'flex', gap: 10, alignItems: 'center', marginTop: 12, flexWrap: 'wrap' },
     inconnue: { display: 'block', font: `11.5px ${font}`, color: C.amber },
     photos: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 5 },
     vignette: {

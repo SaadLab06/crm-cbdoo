@@ -371,3 +371,24 @@ A voir : `TOUT PASSE`. Puis `docker rm -f banc-sav-retours`.
 Ce que ces bancs ne prouvent pas : la vraie passerelle de LUMECAV (le faux
 LUMECAV rejoue le contrat, il n'est pas LUMECAV), et le rendu de l'ecran. Le
 premier se prouve a l'etape B.5 ci-dessus.
+
+## 5. Annuler la decision, completer le colis (migration 036, 16/11/2026)
+
+Lukasz, 16/11/2026 : un « Renvoyer » clique par erreur ne se defaisait pas, et
+Jay ne pouvait rien ecrire sur un colis venu de LUMECAV.
+
+- `POST /api/retours/:id/decision/annuler` : LUMECAV d'abord
+  (`sav_decision_annuler`, migration 0968 du CRM LUMECAV). Refus (colis deja
+  traite) : 409, rien ne change. Injoignable : 503, rien ne change. Accord :
+  le renvoi cree par « Renvoyer » est supprime (base, puis Google Sheet), la
+  decision est videe, la ligne revient « a decider ».
+- `PATCH /api/retours/:id/complement` avec `{ motif, transporteur, tracking,
+  note }` : ecrit en base, puis envoye (`sav_retour_complement`). En panne, le
+  releve le renvoie seul (etape « complements »).
+- Ecran : sous le nom du client, « Annuler la décision » (confirmation en deux
+  temps) et « Compléter » (formulaire sous la ligne).
+- Mise en production : la 036 AVANT le code,
+  `git -C /root/crm-cbdoo show <branche>:db/migrations/036-retours-lumecav-annuler-completer.sql | docker exec -i crm-postgres psql -U postgres -d crm_cbdoo -v ON_ERROR_STOP=1`
+  (a voir : `3`), puis build et `docker compose up -d crm`.
+- Banc : section 13 de `outils/bancs/retours-lumecav.mjs`.
+

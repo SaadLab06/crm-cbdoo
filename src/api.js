@@ -331,6 +331,14 @@ export const supprimerRetour = (id) =>
 export const deciderRetourLumecav = (id, decision) =>
     appelerApi(`/api/retours/${id}/decision`, { methode: 'POST', corps: { decision } });
 
+/** Jay revient sur sa decision : LUMECAV d'abord, puis le renvoi est retire. */
+export const annulerDecisionLumecav = (id) =>
+    appelerApi(`/api/retours/${id}/decision/annuler`, { methode: 'POST' });
+
+/** Ce que Jay ecrit sur un colis venu de LUMECAV : motif, transporteur, suivi, note. */
+export const completerRetourLumecav = (id, champs) =>
+    appelerApi(`/api/retours/${id}/complement`, { methode: 'PATCH', corps: champs });
+
 /** « Relever maintenant » : le tour de la minuterie, sans attendre. */
 export const releverRetoursLumecav = () =>
     appelerApi('/api/retours/lumecav/relever', { methode: 'POST' });

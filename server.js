@@ -2760,6 +2760,7 @@ app.get('/api/retours', exigerSession, async (req, res) => {
                     r.lumecav_decision, r.lumecav_decision_le,
                     r.lumecav_decision_envoyee_le, r.lumecav_decision_erreur,
                     r.lumecav_statut, r.lumecav_traite_le, r.lumecav_resume,
+                    r.lumecav_note, r.lumecav_complement_le, r.lumecav_complement_envoye_le,
                     (SELECT json_agg(json_build_object('id', p.id, 'pret', p.octets IS NOT NULL)
                                      ORDER BY p.id)
                        FROM retours_photos p WHERE p.retour_id = r.id) AS photos,
@@ -3352,6 +3353,51 @@ async function envoyerDecisionLumecav(retour) {
     return { etat: 'en_attente', message: r.message };
 }
 
+/**
+ * Envoie a LUMECAV ce que Jay a ecrit sur UN colis (motif, transporteur,
+ * suivi, note) et note l'accuse. Rend 'envoye', 'refuse' (400) ou
+ * 'en_attente' (le releve reessaiera). `vu` est l'heure du complement
+ * envoye : s'il a change entre-temps, l'accuse ne le couvre pas.
+ */
+async function envoyerComplementLumecav(retour) {
+    const r = await appelerLumecav('sav_retour_complement', {
+        p_retour: retour.lumecav_retour, p_motif: retour.motif ?? null,
+        p_transporteur: retour.transporteur ?? null, p_suivi: retour.tracking ?? null,
+        p_note: retour.lumecav_note ?? null,
+    });
+    if (r.ok || r.definitif) {
+        // Un refus definitif (retour inconnu la-bas) ne se retente pas non plus.
+        await pool.query(
+            `UPDATE retours SET lumecav_complement_envoye_le = now()
+              WHERE id = $1
+                AND date_trunc('milliseconds', lumecav_complement_le) = date_trunc('milliseconds', $2::timestamptz)`,
+            [retour.id, retour.lumecav_complement_le]
+        );
+        if (!r.ok) console.warn(`[lumecav] ${retour.lumecav_retour} : complement refuse par LUMECAV : ${r.message}`);
+        return { etat: r.ok ? 'envoye' : 'refuse', message: r.ok ? null : r.message };
+    }
+    return { etat: 'en_attente', message: r.message };
+}
+
+/** Etape 3 bis : les complements de Jay pas encore arrives a LUMECAV. */
+async function envoyerComplementsLumecav(bilan) {
+    const { rows } = await pool.query(
+        `SELECT r.id, r.lumecav_retour, r.motif, r.transporteur, r.tracking, r.lumecav_note, r.lumecav_complement_le
+           FROM retours r
+          WHERE r.lumecav_retour IS NOT NULL AND r.lumecav_complement_le IS NOT NULL
+            AND (r.lumecav_complement_envoye_le IS NULL OR r.lumecav_complement_envoye_le < r.lumecav_complement_le)
+          ORDER BY r.lumecav_complement_le
+          LIMIT 50`
+    );
+    const erreurs = [];
+    for (const retour of rows) {
+        const e = await envoyerComplementLumecav(retour);
+        if (e.etat === 'envoye') bilan.complements = (bilan.complements ?? 0) + 1;
+        else if (e.etat === 'en_attente') erreurs.push(`${retour.lumecav_retour} : complément en attente (${e.message})`);
+    }
+    if (erreurs.length > 0) throw new Error(erreurs.join(' ; '));
+}
+
 /** Etape 3 : les decisions pas encore parties. */
 async function envoyerDecisionsLumecav(bilan) {
     // Un retour LUMECAV qui a son renvoi (bouton « Renvoyer ») mais pas
@@ -3471,7 +3517,8 @@ async function faireReleveLumecav() {
     const erreurs = [];
     for (const [nom, etape] of [
         ['colis', prendreColisLumecav], ['photos', copierPhotosLumecav],
-        ['décisions', envoyerDecisionsLumecav], ['états', lireEtatsLumecav],
+        ['décisions', envoyerDecisionsLumecav], ['compléments', envoyerComplementsLumecav],
+        ['états', lireEtatsLumecav],
         ['stock', envoyerMouvementsLumecav],
     ]) {
         try {
@@ -3572,6 +3619,134 @@ app.post('/api/retours/:id/decision', exigerSession, express.json({ limit: '1kb'
         res.json({ ok: true, id, decision, envoi: envoi.etat, message: envoi.message });
     } catch (err) {
         console.error('[lumecav] decision impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * POST /api/retours/:id/decision/annuler — Jay revient sur sa decision
+ * (Lukasz, 16/11/2026 : « Renvoyer » clique par erreur, rien ne permettait
+ * de revenir en arriere).
+ *
+ * LUMECAV D'ABORD, cette fois : tant que LUMECAV n'a pas dit oui, rien ne
+ * change ici. Sinon Jay verrait « a decider » pendant que LUMECAV prepare
+ * le colis. LUMECAV refuse (400) si le colis est deja traite : le message
+ * est rendu tel quel. Injoignable : 503, Jay reessaie.
+ * Puis, en une transaction : le renvoi cree par « Renvoyer » est supprime
+ * (ses mouvements contre-passes, comme DELETE /api/renvois/:id) et la
+ * decision est videe. Enfin la ligne du Google Sheet est retiree.
+ * Rejouable : sans decision ni renvoi, repond ok sans rien faire.
+ */
+app.post('/api/retours/:id/decision/annuler', exigerSession, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+    try {
+        const { rows: existants } = await pool.query(
+            `SELECT r.id, r.lumecav_retour, r.lumecav_decision, r.lumecav_statut,
+                    (SELECT rv.id FROM renvois rv
+                      WHERE rv.uuid = ('00000000-0000-4000-8000-' || lpad(to_hex(r.id), 12, '0'))::uuid)
+                        AS renvoi_id
+               FROM retours r WHERE r.id = $1`, [id]);
+        if (existants.length === 0) return res.status(404).json({ erreur: 'retour introuvable' });
+        const retour = existants[0];
+        if (!retour.lumecav_retour) {
+            return res.status(400).json({ erreur: 'ce retour ne vient pas de LUMECAV' });
+        }
+        if (retour.lumecav_statut === STATUT_LUMECAV_TRAITE) {
+            return res.status(409).json({ erreur: `${retour.lumecav_retour} est déjà traité par LUMECAV : la décision ne peut plus être annulée.` });
+        }
+        if (!retour.lumecav_decision && !retour.renvoi_id) {
+            return res.json({ ok: true, id, deja: true, sheet_ok: null, renvoi_supprime: null });
+        }
+        if (!LUMECAV_ACTIF) {
+            return res.status(503).json({ erreur: 'La liaison avec LUMECAV est éteinte : la décision ne peut pas être annulée.' });
+        }
+        const r = await appelerLumecav('sav_decision_annuler', { p_retour: retour.lumecav_retour });
+        if (!r.ok) {
+            return res.status(r.definitif ? 409 : 503).json({
+                erreur: r.definitif ? r.message : `LUMECAV ne répond pas (${r.message}) : rien n’est annulé, réessayez.` });
+        }
+        const client = await pool.connect();
+        let cles = null;
+        let cp = [];
+        try {
+            await client.query('BEGIN');
+            if (retour.renvoi_id) {
+                cp = await contrePasserSaisie(client, { renvoiId: retour.renvoi_id, commentaire: `Renvoi n° ${retour.renvoi_id} supprimé (décision annulée)` });
+                const { rows } = await client.query(
+                    `DELETE FROM renvois WHERE id = $1
+                  RETURNING commande_numero AS cle_commande,
+                            to_char(date_renvoi, 'YYYY-MM-DD') AS cle_date`, [retour.renvoi_id]);
+                cles = rows[0] ?? null;
+            }
+            await client.query(
+                `UPDATE retours
+                    SET lumecav_decision = NULL, lumecav_decision_le = NULL,
+                        lumecav_decision_envoyee_le = NULL, lumecav_decision_erreur = NULL,
+                        lumecav_statut = $2::text
+                  WHERE id = $1`, [id, STATUT_LUMECAV_PRIS]);
+            await client.query('COMMIT');
+        } catch (err) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw err;
+        } finally {
+            client.release();
+        }
+        const sheetOk = cles ? await relayerRenvoiSheet(URL_WEBHOOK_RENVOI_SUPPRIMER, cles, 'suppression') : null;
+        const envoyes = await envoyerLignesStock(cp);
+        console.log(`[lumecav] ${retour.lumecav_retour} : decision annulee par Jay`
+            + (retour.renvoi_id ? `, renvoi n° ${retour.renvoi_id} supprime` : ''));
+        res.json({ ok: true, id, deja: false, sheet_ok: sheetOk, renvoi_supprime: retour.renvoi_id ?? null, mouvements: envoyes });
+    } catch (err) {
+        console.error('[lumecav] annulation impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * PATCH /api/retours/:id/complement — { motif, transporteur, tracking, note }.
+ *
+ * Ce que Jay ecrit sur un colis venu de LUMECAV. LA BASE D'ABORD, puis
+ * l'envoi a LUMECAV ; s'il echoue, le releve le retente (etape 3 bis).
+ * Le motif est obligatoire (retours.motif l'est). Le transporteur est
+ * libre : LUMECAV a pu en saisir un hors liste.
+ */
+app.patch('/api/retours/:id/complement', exigerSession, express.json({ limit: '4kb' }), async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+    const texte = (v, max) => (typeof v === 'string' && v.trim().length > 0 ? v.trim().slice(0, max) : null);
+    const corps = req.body ?? {};
+    const motif = texte(corps.motif, 300);
+    if (!motif) return res.status(400).json({ erreur: 'Le motif est obligatoire.' });
+    const transporteur = texte(corps.transporteur, 100);
+    const tracking = texte(corps.tracking, 100);
+    const note = texte(corps.note, 1000);
+    try {
+        const { rows } = await pool.query(
+            `UPDATE retours
+                SET motif = $2, transporteur = $3, tracking = $4, lumecav_note = $5,
+                    lumecav_complement_le = now()
+              WHERE id = $1 AND lumecav_retour IS NOT NULL
+          RETURNING id, lumecav_retour, motif, transporteur, tracking, lumecav_note, lumecav_complement_le`,
+            [id, motif, transporteur, tracking, note]);
+        if (rows.length === 0) {
+            return res.status(404).json({ erreur: 'retour introuvable, ou pas venu de LUMECAV' });
+        }
+        let envoi = { etat: 'en_attente', message: null };
+        if (LUMECAV_ACTIF) {
+            try {
+                envoi = await envoyerComplementLumecav(rows[0]);
+            } catch (err) {
+                console.error('[lumecav] complement ecrit, etat d\'envoi non note :', err.message);
+            }
+        }
+        res.json({ ok: true, id, envoi: envoi.etat, message: envoi.message });
+    } catch (err) {
+        console.error('[lumecav] complement impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });

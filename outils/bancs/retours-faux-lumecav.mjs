@@ -110,6 +110,23 @@ export function creerFauxLumecav({ adresse, apikey, jeton }) {
             Object.assign(c, { statut: STATUTS.DECIDE, decision: corps.p_decision });
             return json(200, 'ok');
         }
+        if (fonction === 'sav_decision_annuler') {
+            const c = colis.get(String(corps?.p_retour ?? '').trim());
+            if (!c) return refus(`Retour inconnu : ${corps?.p_retour ?? ''}`);
+            if (c.statut === STATUTS.TRAITE) {
+                return refus(`${c.retour} est déjà traité par LUMECAV : la décision ne peut plus être annulée`);
+            }
+            if (!c.decision) return json(200, 'deja');
+            Object.assign(c, { statut: STATUTS.PRIS, decision: null });
+            return json(200, 'ok');
+        }
+        if (fonction === 'sav_retour_complement') {
+            const c = colis.get(String(corps?.p_retour ?? '').trim());
+            if (!c) return refus(`Retour inconnu : ${corps?.p_retour ?? ''}`);
+            c.complement = { motif: corps.p_motif ?? null, transporteur: corps.p_transporteur ?? null,
+                             suivi: corps.p_suivi ?? null, note: corps.p_note ?? null };
+            return json(200, 'ok');
+        }
         if (fonction === 'sav_retours_etat') {
             const demandes = Array.isArray(corps?.p_retours) ? corps.p_retours : [];
             return json(200, demandes.map((numero) => colis.get(numero)).filter(Boolean)
