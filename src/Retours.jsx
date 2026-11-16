@@ -423,6 +423,41 @@ function LigneRetour({
     const options = STATUTS.includes(retour.statut)
         ? STATUTS : [retour.statut, ...STATUTS];
 
+    // Les boutons de decision. Pour un retour venu de LUMECAV, ils vivent
+    // dans la PREMIERE colonne, sous le nom : la derniere colonne sort de
+    // l'ecran des que la fenetre est etroite, et Jay ne voyait rien a
+    // cliquer (Lukasz, 16/11/2026). Les autres retours gardent leur place.
+    const decision = (
+        <>
+                {/* REMETTRE EN STOCK : seulement pour un retour venu de
+                    LUMECAV, tant qu'aucune decision n'est prise. */}
+                {deLumecav && !retour.lumecav_decision && !retour.renvoi_id && (remise.confirmation
+                    ? <span style={styles.confirmationRenvoi}>
+                        Remettre en stock ?
+                        <button type="button" onClick={remise.confirmer} disabled={remise.enCours} style={styles.boutonRenvoyer}>
+                            {remise.enCours ? 'Envoi…' : 'Oui'}
+                        </button>
+                        <BoutonSecondaire onClick={remise.annuler}>Non</BoutonSecondaire>
+                      </span>
+                    : <button type="button" onClick={remise.demander} disabled={remise.enCours} style={styles.boutonRenvoyer}>
+                        Remettre en stock
+                      </button>)}
+                {retour.renvoi_id
+                    ? <Badge ton="sage">Renvoyé · n° {retour.renvoi_id}</Badge>
+                    : retour.statut === STATUT_RECU && !(deLumecav && retour.lumecav_decision) && (renvoi.confirmation
+                        ? <span style={styles.confirmationRenvoi}>
+                            Renvoyer ?
+                            <button type="button" onClick={renvoi.confirmer} disabled={renvoi.enCours} style={styles.boutonRenvoyer}>
+                                {renvoi.enCours ? 'Renvoi…' : 'Oui'}
+                            </button>
+                            <BoutonSecondaire onClick={renvoi.annuler}>Non</BoutonSecondaire>
+                          </span>
+                        : <button type="button" onClick={renvoi.demander} disabled={renvoi.enCours} style={styles.boutonRenvoyer}>
+                            Renvoyer
+                          </button>)}
+        </>
+    );
+
     return (
         <tr>
             {/* Nom de FICHE en gras, nom LIBRE en italique maigre : Jay voit
@@ -439,6 +474,7 @@ function LigneRetour({
                     ?? (retour.nom_libre
                         ? <span style={styles.nomLibre}>{retour.nom_libre}</span>
                         : '—')}
+                {deLumecav && <div style={styles.decisionLumecav}>{decision}</div>}
             </Td>
             <Td style={styles.mono}>
                 {retour.commande_id
@@ -528,32 +564,7 @@ function LigneRetour({
             </Td>
             <Td>
                 <div style={styles.actionsLigne}>
-                {/* REMETTRE EN STOCK : seulement pour un retour venu de
-                    LUMECAV, tant qu'aucune decision n'est prise. */}
-                {deLumecav && !retour.lumecav_decision && !retour.renvoi_id && (remise.confirmation
-                    ? <span style={styles.confirmationRenvoi}>
-                        Remettre en stock ?
-                        <button type="button" onClick={remise.confirmer} disabled={remise.enCours} style={styles.boutonRenvoyer}>
-                            {remise.enCours ? 'Envoi…' : 'Oui'}
-                        </button>
-                        <BoutonSecondaire onClick={remise.annuler}>Non</BoutonSecondaire>
-                      </span>
-                    : <button type="button" onClick={remise.demander} disabled={remise.enCours} style={styles.boutonRenvoyer}>
-                        Remettre en stock
-                      </button>)}
-                {retour.renvoi_id
-                    ? <Badge ton="sage">Renvoyé · n° {retour.renvoi_id}</Badge>
-                    : retour.statut === STATUT_RECU && !(deLumecav && retour.lumecav_decision) && (renvoi.confirmation
-                        ? <span style={styles.confirmationRenvoi}>
-                            Renvoyer ?
-                            <button type="button" onClick={renvoi.confirmer} disabled={renvoi.enCours} style={styles.boutonRenvoyer}>
-                                {renvoi.enCours ? 'Renvoi…' : 'Oui'}
-                            </button>
-                            <BoutonSecondaire onClick={renvoi.annuler}>Non</BoutonSecondaire>
-                          </span>
-                        : <button type="button" onClick={renvoi.demander} disabled={renvoi.enCours} style={styles.boutonRenvoyer}>
-                            Renvoyer
-                          </button>)}
+                {deLumecav ? null : decision}
                 {/* UN CLIC SEUL N'EFFACE JAMAIS. Le premier bouton ne fait
                     qu'ouvrir la confirmation ; seul « Confirmer » appelle la
                     route DELETE. */}
@@ -948,6 +959,7 @@ const styles = {
     echec: { padding: '14px 16px', background: C.amberBg, borderColor: '#E8D3AE', color: C.amber, fontSize: 14 },
     erreurAction: { color: C.red, fontSize: 13.5, margin: '0 0 10px' },
     infoRenvoi: { color: C.forestDark, fontSize: 13.5, fontWeight: 600, margin: '0 0 10px' },
+    decisionLumecav: { display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-start', marginTop: 8, fontWeight: 400 },
     actionsLigne: { display: 'flex', flexDirection: 'column', gap: 6, alignItems: 'flex-start' },
     confirmationRenvoi: { display: 'inline-flex', gap: 8, alignItems: 'center', fontSize: 12.5, color: C.ink, whiteSpace: 'nowrap' },
     boutonRenvoyer: {
