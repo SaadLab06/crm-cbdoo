@@ -50,6 +50,7 @@ import { C, font, mono } from './palette.js';
 import {
     lireRenvois, creerRenvoi, modifierRenvoi, supprimerRenvoi,
     rechercherClients, lireClientDeCommande, lireProduits,
+    deposerEtiquetteRenvoi, urlEtiquetteRenvoi,
 } from './api.js';
 import { Badge, Carte, TitreSection, Th, Td, Vide, BoutonSecondaire } from './composants.jsx';
 import { dateCourte } from './format.js';
@@ -150,6 +151,32 @@ export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
         }
     }
 
+    /**
+     * L'etiquette transporteur (migration 034) : le PDF que le poste
+     * d'expedition imprime au scan du bac. Un second depot remplace le
+     * premier. La liste recharge dans tous les cas : la colonne dit l'etat
+     * reel de la base.
+     */
+    async function deposerEtiquette(renvoi, fichier) {
+        setErreurAction(null);
+        if (!fichier) return;
+        if (fichier.type !== 'application/pdf' && !/\.pdf$/i.test(fichier.name)) {
+            setErreurAction('L’étiquette doit être un PDF.');
+            return;
+        }
+        if (fichier.size > 2 * 1024 * 1024) {
+            setErreurAction('Ce PDF est trop lourd (2 Mo au plus).');
+            return;
+        }
+        try {
+            await deposerEtiquetteRenvoi(renvoi.id, fichier);
+        } catch (err) {
+            if (err.name === 'SessionExpiree') { surErreurDonnees(err); return; }
+            setErreurAction(`L’étiquette n’a pas été enregistrée : ${err.message}.`);
+        }
+        await chargerListe();
+    }
+
     const renvois = liste?.renvois ?? [];
 
     return (
@@ -225,6 +252,7 @@ export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
                                         <Th>Produits renvoyés</Th>
                                         <Th>Cause</Th>
                                         <Th>Date de renvoi</Th>
+                                        <Th>Étiquette</Th>
                                         <Th>Traité</Th>
                                         <Th> </Th>
                                     </tr>
@@ -237,6 +265,7 @@ export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
                                             confirmation={aConfirmer === r.id}
                                             surOuvrirFiche={surOuvrirFiche}
                                             surBasculerTraite={() => basculerTraite(r)}
+                                            surDeposerEtiquette={(f) => deposerEtiquette(r, f)}
                                             surModifier={() => {
                                                 setAConfirmer(null);
                                                 setFormulaire({ renvoi: r });
@@ -261,9 +290,10 @@ export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
 }
 
 function LigneRenvoi({
-    renvoi, confirmation, surOuvrirFiche, surBasculerTraite, surModifier,
+    renvoi, confirmation, surOuvrirFiche, surBasculerTraite, surDeposerEtiquette, surModifier,
     surDemanderSuppression, surAnnulerSuppression, surConfirmerSuppression,
 }) {
+    const choixFichier = useRef(null);
     return (
         <tr>
             {/* Nom de FICHE en gras et cliquable, nom LIBRE en italique
@@ -291,6 +321,28 @@ function LigneRenvoi({
             <Td style={{ lineHeight: 1.5 }}>{renvoi.cause ?? '—'}</Td>
             <Td style={{ whiteSpace: 'nowrap', color: C.soft }}>
                 {renvoi.date_renvoi ? dateCourte(renvoi.date_renvoi) : '—'}
+            </Td>
+            <Td>
+                {/* L'etiquette transporteur (PDF) que le poste imprime au
+                    scan du bac, sur l'imprimante logistique (034). */}
+                <span style={styles.actionsLigne}>
+                    {renvoi.etiquette && (
+                        <a href={urlEtiquetteRenvoi(renvoi.id)} target="_blank" rel="noreferrer"
+                           style={styles.lienClient}>Voir le PDF</a>
+                    )}
+                    {/* Le format 10 x 15 du transporteur, jamais l'A4 : le poste refuse une page plus grande. */}
+                    <BoutonSecondaire onClick={() => choixFichier.current?.click()}
+                                      title="PDF de l’étiquette au format 10 × 15 (pas A4)">
+                        {renvoi.etiquette ? 'Remplacer' : 'Ajouter le PDF'}
+                    </BoutonSecondaire>
+                    <input
+                        ref={choixFichier}
+                        type="file"
+                        accept="application/pdf,.pdf"
+                        style={{ display: 'none' }}
+                        onChange={(e) => { surDeposerEtiquette(e.target.files?.[0]); e.target.value = ''; }}
+                    />
+                </span>
             </Td>
             <Td>
                 {/* L'equivalent de la case du Sheet, modifiable ICI. PATCH

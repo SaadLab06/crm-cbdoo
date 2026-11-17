@@ -350,6 +350,30 @@ export const supprimerRenvoi = (id) =>
     appelerApi(`/api/renvois/${id}`, { methode: 'DELETE' });
 
 /**
+ * Deposer (ou remplacer) l'etiquette transporteur d'un renvoi : le PDF part
+ * TEL QUEL en corps, pas en JSON (migration 034). Le poste d'expedition
+ * l'imprime ensuite au scan du bac. Memes erreurs qu'appelerApi.
+ */
+export async function deposerEtiquetteRenvoi(id, fichier) {
+    const reponse = await fetch(`/api/renvois/${id}/etiquette`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/pdf', 'x-nom-fichier': encodeURIComponent(fichier.name ?? '') },
+        body: fichier,
+    });
+    if (reponse.status === 401) throw new SessionExpiree();
+    const donnees = await reponse.json().catch(() => ({}));
+    if (!reponse.ok) {
+        const err = new Error(donnees.erreur ?? (reponse.status === 413 ? 'fichier trop lourd (2 Mo au plus)' : `erreur ${reponse.status}`));
+        err.statut = reponse.status;
+        throw err;
+    }
+    return donnees;
+}
+
+/** L'adresse du PDF depose, a ouvrir dans un nouvel onglet. */
+export const urlEtiquetteRenvoi = (id) => `/api/renvois/${id}/etiquette`;
+
+/**
  * Le client d'une commande, par son numero — pour remplir le nom tout seul
  * dans le formulaire Renvois. Table locale seulement, pas de webhook.
  * `{ trouvee: false }` est une reponse normale pendant la frappe.

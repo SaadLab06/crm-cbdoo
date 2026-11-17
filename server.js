@@ -2995,6 +2995,10 @@ const LIMITE_RENVOIS = 200;
 // quelques renvois par jour, 100 couvre une fenetre de deux semaines.
 const LIMITE_RENVOIS_POSTE = 100;
 const LIMITE_TEXTE_RENVOI = 2_000;
+// L'etiquette transporteur d'un renvoi (migration 034) : 2 Mo, le CHECK de
+// la table ; une etiquette Colissimo ou Chronopost pese 30 a 200 ko.
+const TAILLE_ETIQUETTE_MAX = 2 * 1024 * 1024;
+const LONGUEUR_NOM_ETIQUETTE_MAX = 200;
 
 /** Controle d'une date AAAA-MM-JJ par aller-retour — new Date('2026-02-30')
  *  ne leve pas, il CORRIGE en silence, d'ou la comparaison. */
@@ -3320,6 +3324,7 @@ app.get('/api/renvois', exigerSession, async (req, res) => {
                     r.client_nom AS nom_libre,
                     r.commande_numero, r.transporteur, r.produits, r.cause,
                     r.date_renvoi, r.traite, r.lignes,
+                    EXISTS (SELECT 1 FROM renvois_etiquettes e WHERE e.renvoi_id = r.id) AS etiquette,
                     (SELECT count(*)::int FROM mouvements_sav m
                       WHERE m.renvoi_id = r.id AND m.type <> '${TYPE_CONTRE_PASSATION}'
                         AND NOT EXISTS (SELECT 1 FROM mouvements_sav cp WHERE cp.annule_uuid = m.uuid))
@@ -3662,9 +3667,11 @@ app.patch('/api/renvois/:id', exigerSession, express.json({ limit: '32kb' }), as
 
 /**
  * DELETE /api/renvois/:id — la deuxieme suppression de l'appli, exception
- * nommee comme celle des retours : ligne FEUILLE (rien ne reference
- * renvois), appli seule ecrivaine, confirmation explicite en deux temps a
- * l'ecran. Le raisonnement complet est dans db/grants.sql, section 6 ter.
+ * nommee comme celle des retours : ligne FEUILLE (seule renvois_etiquettes
+ * reference renvois, en CASCADE depuis la migration 034 : effacer un renvoi
+ * efface son etiquette transporteur, rien d'autre), appli seule ecrivaine,
+ * confirmation explicite en deux temps a l'ecran. Le raisonnement complet
+ * est dans db/grants.sql, section 6 ter.
  */
 app.delete('/api/renvois/:id', exigerSession, async (req, res) => {
     const id = Number(req.params.id);
@@ -3708,6 +3715,81 @@ app.delete('/api/renvois/:id', exigerSession, async (req, res) => {
         res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });
+
+// ---------------------------------------------------------------------
+// L'ETIQUETTE TRANSPORTEUR D'UN RENVOI (migration 034, 17/11/2026).
+//
+// Lukas : Jay fait l'etiquette du renvoi (Colissimo, Chronopost, GLS), le
+// poste d'expedition l'imprime lui-meme sur l'imprimante logistique, au
+// scan du bac, comme celle d'une commande. Jay depose le PDF ici (onglet
+// Renvois, colonne « Étiquette »), le poste le lit par
+// GET /api/expedition/renvois/:id/etiquette.
+//
+// Le PDF arrive TEL QUEL en corps de requete (Content-Type application/pdf),
+// pas en JSON base64 : un tiers de poids en moins et aucun decodage. Une
+// etiquette par renvoi : un second depot REMPLACE le premier (UPSERT). Pas
+// de retrait (pas de DELETE en base) : on remplace, ou on efface le renvoi.
+// ---------------------------------------------------------------------
+/** Le PDF d'un renvoi, ou null. Partage par Jay et par le poste. */
+async function lireEtiquetteRenvoi(id) {
+    const { rows } = await pool.query(
+        `SELECT pdf FROM renvois_etiquettes WHERE renvoi_id = $1`, [id]);
+    return rows.length > 0 ? rows[0].pdf : null;
+}
+
+function envoyerPdf(res, id, pdf) {
+    res.set('Content-Type', 'application/pdf');
+    res.set('Content-Disposition', `inline; filename="renvoi-${id}.pdf"`);
+    res.set('Cache-Control', 'no-store');
+    res.send(pdf);
+}
+
+/** GET /api/renvois/:id/etiquette : Jay ouvre le PDF depose. */
+app.get('/api/renvois/:id/etiquette', exigerSession, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ erreur: 'identifiant invalide' });
+    try {
+        const pdf = await lireEtiquetteRenvoi(id);
+        if (!pdf) return res.status(404).json({ erreur: 'pas d’étiquette pour ce renvoi' });
+        envoyerPdf(res, id, pdf);
+    } catch (err) {
+        console.error('[renvois] etiquette illisible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * PUT /api/renvois/:id/etiquette : deposer (ou remplacer) le PDF. Le nom du
+ * fichier vient en en-tete x-nom-fichier (encodeURIComponent), pour info.
+ * Un corps qui ne commence pas par %PDF- est refuse : le poste l'enverrait
+ * a la Zebra telle quelle.
+ */
+app.put('/api/renvois/:id/etiquette', exigerSession,
+    express.raw({ type: 'application/pdf', limit: TAILLE_ETIQUETTE_MAX }), async (req, res) => {
+        const id = Number(req.params.id);
+        if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ erreur: 'identifiant invalide' });
+        const pdf = req.body;
+        if (!Buffer.isBuffer(pdf) || pdf.length < 5 || pdf.subarray(0, 5).toString('latin1') !== '%PDF-') {
+            return res.status(400).json({ erreur: 'ce fichier n’est pas un PDF' });
+        }
+        let nom = null;
+        try {
+            nom = decodeURIComponent(req.get('x-nom-fichier') ?? '').trim().slice(0, LONGUEUR_NOM_ETIQUETTE_MAX) || null;
+        } catch { /* un nom mal encode ne bloque pas le depot */ }
+        try {
+            await pool.query(
+                `INSERT INTO renvois_etiquettes (renvoi_id, pdf, nom) VALUES ($1, $2, $3)
+                 ON CONFLICT (renvoi_id) DO UPDATE
+                    SET pdf = EXCLUDED.pdf, nom = EXCLUDED.nom, depose_le = now()`,
+                [id, pdf, nom]);
+            console.log(`[renvois] etiquette du renvoi ${id} deposee (${pdf.length} octets)`);
+            res.json({ ok: true });
+        } catch (err) {
+            if (err.code === '23503') return res.status(404).json({ erreur: 'renvoi introuvable' });
+            console.error('[renvois] etiquette non enregistree :', err.message);
+            res.status(503).json({ erreur: 'donnees indisponibles' });
+        }
+    });
 
 // ---------------------------------------------------------------------
 // 4 septies. ONGLET AVIS — trois sources, rattachement manuel, taches.
@@ -4724,7 +4806,8 @@ app.post('/api/expedition/exports', express.json({ limit: '256kb' }), async (req
  * [{ variete, grammage, quantite, libre }], ou null quand Jay les a saisis
  * en texte (commande inconnue du CRM) : le poste montre alors `produits`
  * tel quel, sans etiquette. `client` = le nom de la fiche, sinon le nom
- * libre. Le poste retient lui-meme ceux qu'il a deja pris : un renvoi
+ * libre. `etiquette` = Jay a depose le PDF du transporteur (migration 034),
+ * que le poste lit a part. Le poste retient lui-meme ceux qu'il a deja pris : un renvoi
  * rendu deux fois n'est prepare qu'une fois.
  */
 app.get('/api/expedition/renvois', async (req, res) => {
@@ -4743,7 +4826,8 @@ app.get('/api/expedition/renvois', async (req, res) => {
         const { rows } = await pool.query(
             `SELECT r.id, to_char(r.date_renvoi, 'YYYY-MM-DD') AS date_renvoi,
                     r.commande_numero, COALESCE(cl.nom, r.client_nom) AS client,
-                    r.transporteur, r.produits, r.cause, r.lignes
+                    r.transporteur, r.produits, r.cause, r.lignes,
+                    EXISTS (SELECT 1 FROM renvois_etiquettes e WHERE e.renvoi_id = r.id) AS etiquette
                FROM renvois r
                LEFT JOIN clients cl ON cl.id = r.client_id
               WHERE NOT r.traite
@@ -4756,6 +4840,34 @@ app.get('/api/expedition/renvois', async (req, res) => {
         res.json({ ok: true, renvois: rows.map((r) => ({ ...r, lignes: lignesDeBase(r.lignes) })) });
     } catch (err) {
         console.error('[poste] renvois illisibles :', err.message);
+        res.status(503).json({ ok: false, erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * GET /api/expedition/renvois/:id/etiquette : le PDF de l'etiquette
+ * transporteur que Jay a depose sur ce renvoi (migration 034, 17/11/2026).
+ * Le poste le lit au scan du bac (et a « Réimprimer ») et l'imprime sur la
+ * Zebra EXPEDITION. Meme secret que les deux routes ci-dessus. LECTURE
+ * SEULE. 404 { ok: false, absente: true } quand Jay ne l'a pas encore
+ * deposee : le poste le dit au packer, sans rien imprimer.
+ */
+app.get('/api/expedition/renvois/:id/etiquette', async (req, res) => {
+    const presente = Buffer.from(req.get('x-crm-secret') ?? '');
+    const attendu = Buffer.from(SECRET_EXPORT_POSTE);
+    if (presente.length !== attendu.length || !timingSafeEqual(presente, attendu)) {
+        console.warn('[poste] etiquette de renvoi refusee : secret absent ou faux');
+        return res.status(401).json({ ok: false, erreur: 'non autorise' });
+    }
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ ok: false, erreur: 'identifiant invalide' });
+    try {
+        const pdf = await lireEtiquetteRenvoi(id);
+        if (!pdf) return res.status(404).json({ ok: false, absente: true, erreur: 'pas d etiquette pour ce renvoi' });
+        console.log(`[poste] etiquette du renvoi ${id} lue (${pdf.length} octets)`);
+        envoyerPdf(res, id, pdf);
+    } catch (err) {
+        console.error('[poste] etiquette de renvoi illisible :', err.message);
         res.status(503).json({ ok: false, erreur: 'donnees indisponibles' });
     }
 });

@@ -42,7 +42,9 @@
 --   (section 6 ter), et sur elles seulement. Le danger decrit ci-dessus est
 --   celui des CASCADES au depart de clients ; retours et renvois sont des
 --   lignes FEUILLES — aucune table ne les reference, leur suppression
---   n'entraine rien. Ce sont deux tableaux tenus a la main par Jay dans
+--   n'entraine rien (seule exception : renvois_etiquettes, migration 034,
+--   en CASCADE : effacer un renvoi efface son etiquette transporteur, et
+--   rien d'autre). Ce sont deux tableaux tenus a la main par Jay dans
 --   l'appli, qui en est le seul ecrivain (l'import Sheet des renvois etait
 --   un one-shot a declencheur manuel, termine — verifie le 17/08/2026) :
 --   une erreur de frappe doit pouvoir etre effacee. L'ecran exige une
@@ -219,7 +221,10 @@ GRANT SELECT ON TABLE
     -- exports du poste d'expedition et le bac de chaque commande. Ecrites
     -- par l'appli seule (section 7 sexies).
     public.exports_poste,
-    public.exports_poste_commandes
+    public.exports_poste_commandes,
+    -- renvois_etiquettes (migration 034) : l'etiquette transporteur (PDF)
+    -- d'un renvoi, deposee par Jay, lue par le poste (section 7 septies).
+    public.renvois_etiquettes
 TO crm_web;
 
 
@@ -337,6 +342,9 @@ GRANT UPDATE (suivi_ecarte_le) ON TABLE public.commandes TO crm_web;
 --    sa seule cle etrangere SORT vers clients, en SET NULL). La suppression
 --    d'une ligne n'entraine aucune cascade, et l'ecran exige une
 --    confirmation explicite en deux temps avant l'appel.
+--    UNE SEULE EXCEPTION depuis la migration 034 (17/11/2026) :
+--    renvois_etiquettes reference renvois en ON DELETE CASCADE. Effacer un
+--    renvoi efface son etiquette transporteur, et rien d'autre.
 --    UPDATE couvre l'edition d'une ligne et la bascule de `traite` —
 --    l'equivalent de la case a cocher du Sheet.
 -- ---------------------------------------------------------------------
@@ -447,6 +455,22 @@ GRANT INSERT, UPDATE ON TABLE
     public.exports_poste,
     public.exports_poste_commandes
 TO crm_web;
+
+
+-- ---------------------------------------------------------------------
+-- 7 septies. renvois_etiquettes : INSERT, UPDATE. Pas de DELETE.
+--    Migration 034 (17/11/2026). Jay depose le PDF de l'etiquette
+--    transporteur d'un renvoi dans l'onglet Renvois ; le poste
+--    d'expedition le lit (GET /api/expedition/renvois/:id/etiquette) et
+--    l'imprime au scan du bac.
+--    INSERT pour un premier depot, UPDATE pour un remplacement (un
+--    ON CONFLICT DO UPDATE : une etiquette par renvoi, jamais deux).
+--    AUCUN DELETE : une etiquette se remplace, elle ne se retire pas. Elle
+--    part avec son renvoi (ON DELETE CASCADE), et cette cascade tourne
+--    avec les droits du proprietaire de la table, pas ceux de crm_web.
+--    Aucune sequence : la cle est l'id du renvoi.
+-- ---------------------------------------------------------------------
+GRANT INSERT, UPDATE ON TABLE public.renvois_etiquettes TO crm_web;
 
 
 -- ---------------------------------------------------------------------

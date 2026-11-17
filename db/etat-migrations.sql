@@ -99,7 +99,9 @@ SELECT m.numero, m.objet,
     ('032', 'vue_colis : GLS DELIVEREDPS = depot, livre_le seulement au clic « Retiré »', '032-gls-relais-retrait-au-clic.sql',
         obj_description('public.vue_colis'::regclass, 'pg_class') ILIKE '%GLS (032)%'),
     ('033', 'tables exports_poste + exports_poste_commandes (bac et numero d''export du poste)', '033-exports-poste.sql',
-        to_regclass('public.exports_poste') IS NOT NULL)
+        to_regclass('public.exports_poste') IS NOT NULL),
+    ('034', 'table renvois_etiquettes (etiquette transporteur d''un renvoi, imprimee par le poste)', '034-renvois-etiquettes.sql',
+        to_regclass('public.renvois_etiquettes') IS NOT NULL)
   ) AS m (numero, objet, fichier, appliquee)
  ORDER BY m.numero;
 

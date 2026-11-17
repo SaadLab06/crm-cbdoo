@@ -51,6 +51,7 @@ const SECRET = 'banc-export-poste-sans-valeur-reelle-32c';
 const sql = [];                        // tout ce que le serveur a demande
 const exportsBase = new Map();         // id -> ligne exports_poste
 const lignesBase = new Map();          // 'export|commande' -> bac
+const etiquettesBase = new Map();      // renvoi_id -> Buffer (le PDF, migration 034)
 let enPanne = false;                   // la base ne repond plus
 // Une erreur PostgreSQL a lever sur la prochaine ecriture (export ou
 // annulation), avec son SQLSTATE : '22008', '23505', '42P01'...
@@ -96,6 +97,17 @@ function repondre(texte, params = []) {
                           date_commande: new Date(), date_paiement: new Date(), lignes: [],
                           validee_le: null, probleme_motif: null,
                           export_poste: { bac: 'C41', numero: 2, quand: '2026-10-20T09:31:07+02:00' } }] };
+    }
+    // L'etiquette transporteur d'un renvoi (migration 034). Les renvois
+    // connus sont 1437 et 1438 ; un autre id viole la cle etrangere.
+    if (/^SELECT pdf FROM renvois_etiquettes WHERE renvoi_id = \$1$/.test(t)) {
+        const pdf = etiquettesBase.get(params[0]);
+        return { rows: pdf ? [{ pdf }] : [] };
+    }
+    if (/^INSERT INTO renvois_etiquettes \(renvoi_id, pdf, nom\)/.test(t) && /ON CONFLICT \(renvoi_id\) DO UPDATE/.test(t)) {
+        if (![1437, 1438].includes(params[0])) throw erreurPg('23503');
+        etiquettesBase.set(params[0], params[1]);
+        return { rows: [] };
     }
     // GET /api/expedition/renvois : les renvois non traites de la fenetre.
     if (/FROM renvois r/.test(t) && /NOT r\.traite/.test(t)) {
@@ -375,6 +387,70 @@ enPanne = true;
 const rvPanne = await lire(FENETRE);
 enPanne = false;
 dit('renvois, base en panne : 503 ok false', rvPanne.statut === 503 && rvPanne.corps?.ok === false, rvPanne.statut);
+dit('renvois : la liste dit si l etiquette est deposee (034)',
+    /EXISTS \(SELECT 1 FROM renvois_etiquettes e WHERE e\.renvoi_id = r\.id\) AS etiquette/.test(lecture?.texte ?? ''));
+
+// --- 11. L'etiquette transporteur d'un renvoi (migration 034) --------
+// Jay la depose (PUT, session), le poste la lit (GET, secret) et l'imprime.
+async function brut(chemin, { methode = 'GET', corps, type, secret = SECRET, session = true } = {}) {
+    const { request } = await import('node:http');
+    return new Promise((resolve, reject) => {
+        const req = request(`${BASE}${chemin}`, {
+            method: methode,
+            headers: {
+                ...(type ? { 'content-type': type } : {}),
+                ...(corps ? { 'content-length': corps.length } : {}),
+                ...(secret ? { 'x-crm-secret': secret } : {}),
+                ...(session && cookie ? { cookie } : {}),
+            },
+        }, (res) => {
+            const morceaux = [];
+            res.on('data', (c) => morceaux.push(c));
+            res.on('end', () => {
+                const octets = Buffer.concat(morceaux);
+                let json = null;
+                try { json = JSON.parse(octets.toString()); } catch { json = null; }
+                resolve({ statut: res.statusCode, entetes: res.headers, octets, corps: json });
+            });
+        });
+        req.on('error', reject);
+        req.end(corps);
+    });
+}
+const PDF = Buffer.from('%PDF-1.4\n% faux PDF de banc\n%%EOF\n', 'latin1');
+const POSTE = '/api/expedition/renvois/1437/etiquette';
+sql.length = 0;
+const etSans = await brut(POSTE, { secret: '' });
+const etFaux = await brut(POSTE, { secret: 'y'.repeat(SECRET.length) });
+dit('etiquette, poste sans secret : 401, rien n est lu', etSans.statut === 401 && etFaux.statut === 401 && sql.length === 0,
+    [etSans.statut, etFaux.statut]);
+const etAbsente = await brut(POSTE);
+dit('etiquette pas encore deposee : 404 absente, le poste le dit au packer',
+    etAbsente.statut === 404 && etAbsente.corps?.ok === false && etAbsente.corps?.absente === true, etAbsente.corps);
+const etBad = await brut('/api/expedition/renvois/abc/etiquette');
+dit('etiquette, id fautif : 400', etBad.statut === 400, etBad.statut);
+const deposeSans = await brut('/api/renvois/1437/etiquette', { methode: 'PUT', corps: PDF, type: 'application/pdf', secret: '', session: false });
+dit('depot sans session : 401, rien n est ecrit', deposeSans.statut === 401 && !etiquettesBase.has(1437), deposeSans.statut);
+const pasPdf = await brut('/api/renvois/1437/etiquette', { methode: 'PUT', corps: Buffer.from('<html>non</html>'), type: 'application/pdf', secret: '' });
+dit('depot d un fichier qui n est pas un PDF : 400, rien n est ecrit', pasPdf.statut === 400 && !etiquettesBase.has(1437), pasPdf.corps);
+const rvInconnu = await brut('/api/renvois/99/etiquette', { methode: 'PUT', corps: PDF, type: 'application/pdf', secret: '' });
+dit('depot sur un renvoi inconnu : 404', rvInconnu.statut === 404, rvInconnu.corps);
+const depose = await brut('/api/renvois/1437/etiquette', { methode: 'PUT', corps: PDF, type: 'application/pdf', secret: '' });
+dit('depot : 200 ok, le PDF est en base tel quel', depose.statut === 200 && depose.corps?.ok === true
+    && etiquettesBase.get(1437)?.equals(PDF), depose.corps);
+const ecriture = sql.findLast((x) => /^INSERT INTO renvois_etiquettes/.test(x.texte));
+dit('depot : un UPSERT parametre, une etiquette par renvoi', /ON CONFLICT \(renvoi_id\) DO UPDATE/.test(ecriture?.texte ?? '')
+    && ecriture?.params?.[0] === 1437, ecriture?.texte);
+const etLue = await brut(POSTE);
+dit('le poste lit le PDF : 200 application/pdf, octet pour octet',
+    etLue.statut === 200 && /^application\/pdf/.test(etLue.entetes['content-type'] ?? '') && etLue.octets.equals(PDF),
+    [etLue.statut, etLue.entetes['content-type']]);
+const vue = await brut('/api/renvois/1437/etiquette', { secret: '' });
+dit('Jay ouvre le PDF depose (session)', vue.statut === 200 && vue.octets.equals(PDF), vue.statut);
+enPanne = true;
+const etPanne = await brut(POSTE);
+enPanne = false;
+dit('etiquette, base en panne : 503 ok false', etPanne.statut === 503 && etPanne.corps?.ok === false, etPanne.statut);
 dit('le secret n apparait toujours dans aucune ligne de journal', !journal.some((l) => l.includes(SECRET)));
 
 console.log(ko === 0 ? '\nTOUT PASSE' : `\n${ko} ECHEC(S)`);

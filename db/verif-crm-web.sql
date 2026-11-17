@@ -113,7 +113,11 @@ WITH attendu (objet, priv) AS (
     -- Jamais DELETE.
         ('exports_poste','SELECT'), ('exports_poste','INSERT'), ('exports_poste','UPDATE'),
         ('exports_poste_commandes','SELECT'), ('exports_poste_commandes','INSERT'),
-        ('exports_poste_commandes','UPDATE')
+        ('exports_poste_commandes','UPDATE'),
+    -- Migration 034 : l'etiquette transporteur d'un renvoi. INSERT pour un
+    -- depot, UPDATE pour un remplacement. Jamais DELETE (CASCADE seulement).
+        ('renvois_etiquettes','SELECT'), ('renvois_etiquettes','INSERT'),
+        ('renvois_etiquettes','UPDATE')
 ),
 reel (objet, priv) AS (
     SELECT c.relname::text, p.priv
