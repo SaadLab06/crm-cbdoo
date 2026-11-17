@@ -322,6 +322,27 @@ export const changerStatutRetour = (id, statut, { revendable, uuid } = {}) =>
 export const supprimerRetour = (id) =>
     appelerApi(`/api/retours/${id}`, { methode: 'DELETE' });
 
+/**
+ * La decision de Jay sur un retour venu de LUMECAV (migration 034) :
+ * 'remise_en_stock' ou 'renvoi'. Le serveur l'ecrit PUIS l'envoie a
+ * LUMECAV ; `envoi` vaut 'envoyee', 'en_attente' (le serveur retentera
+ * seul) ou 'refusee' (avec `message`). Rejouable sans doublon.
+ */
+export const deciderRetourLumecav = (id, decision) =>
+    appelerApi(`/api/retours/${id}/decision`, { methode: 'POST', corps: { decision } });
+
+/** Jay revient sur sa decision : LUMECAV d'abord, puis le renvoi est retire. */
+export const annulerDecisionLumecav = (id) =>
+    appelerApi(`/api/retours/${id}/decision/annuler`, { methode: 'POST' });
+
+/** Ce que Jay ecrit sur un colis venu de LUMECAV : motif, transporteur, suivi, note. */
+export const completerRetourLumecav = (id, champs) =>
+    appelerApi(`/api/retours/${id}/complement`, { methode: 'PATCH', corps: champs });
+
+/** « Relever maintenant » : le tour de la minuterie, sans attendre. */
+export const releverRetoursLumecav = () =>
+    appelerApi('/api/retours/lumecav/relever', { methode: 'POST' });
+
 // --- Renvois ---------------------------------------------------------
 //
 // LE CRM ECRIT, IL NE LIT JAMAIS LE SHEET. Jay saisit, modifie, coche

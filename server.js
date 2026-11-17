@@ -185,6 +185,66 @@ const SECRET_INGESTION_AVIS = process.env.CRM_SECRET_INGESTION_AVIS;
 // secret : une fuite du portable n'ouvre que cette route, et cette route
 // n'ecrit que dans exports_poste et exports_poste_commandes.
 const SECRET_EXPORT_POSTE = process.env.CRM_SECRET_EXPORT_POSTE;
+// --- RETOURS LUMECAV (migration 034, 14/11/2026) ----------------------
+// Le pont « retours LUMECAV » : un colis retour photographie a LUMECAV
+// arrive seul dans l'onglet Retours, la decision de Jay repart. C'EST CE
+// SERVEUR QUI APPELLE le CRM LUMECAV (releve periodique), jamais l'inverse.
+// Contrat et marche de mise en ligne : infra/retours-lumecav.md.
+//
+// TROIS VARIABLES, FACULTATIVES ENSEMBLE : l'adresse du CRM LUMECAV
+// (racine seule, https://), et les deux lignes de la cle du role
+// lumecav_sav (apikey de la passerelle, puis jeton). ABSENTES, LE PONT EST
+// ETEINT et l'appli demarre comme avant : contrairement aux autres
+// variables, celles-ci ne font JAMAIS refuser le demarrage. Une panne de
+// l'onglet Retours ne vaut pas une appli hors service.
+// LE JETON NE DOIT JAMAIS APPARAITRE dans un journal, une erreur ou une
+// reponse : il n'est ecrit que dans l'en-tete Authorization des appels.
+const URL_LUMECAV = String(process.env.CRM_LUMECAV_URL ?? '').trim().replace(/\/+$/, '');
+const APIKEY_LUMECAV = String(process.env.CRM_LUMECAV_APIKEY ?? '').trim();
+const JETON_LUMECAV = String(process.env.CRM_LUMECAV_JETON ?? '').trim();
+const LUMECAV_ACTIF = URL_LUMECAV.startsWith('https://')
+    && APIKEY_LUMECAV.length > 0 && JETON_LUMECAV.length > 0;
+// Le releve : toutes les 2 minutes, le premier 45 s apres le demarrage.
+const INTERVALLE_RELEVE_LUMECAV = 2 * 60 * 1000;
+const DELAI_PREMIER_RELEVE_LUMECAV = 45 * 1000;
+const DELAI_APPEL_LUMECAV_MS = 15_000;
+const DELAI_PHOTO_LUMECAV_MS = 30_000;
+// Une photo de tablette pese 1 a 4 Mo. Au-dela de 15 Mo ce n'est pas une
+// photo de colis : elle est ecartee, avec sa raison.
+const TAILLE_PHOTO_LUMECAV_MAX = 15 * 1024 * 1024;
+const ESSAIS_PHOTO_LUMECAV_MAX = 20;       // ~40 minutes, puis on n'insiste plus
+const PHOTOS_PAR_RELEVE_LUMECAV = 10;
+const PHOTOS_PAR_RETOUR_LUMECAV = 12;
+const ETATS_PAR_RELEVE_LUMECAV = 200;
+// « SAV 12 » : la forme du numero que LUMECAV ecrit au feutre sur le colis.
+const FORME_RETOUR_LUMECAV = /^SAV \d{1,9}$/;
+// La cle de LUMECAV ne lit que colis/... : on ne demande rien d'autre.
+const FORME_CHEMIN_PHOTO_LUMECAV = /^colis\/[A-Za-z0-9._\/-]{1,300}$/;
+const TYPES_PHOTO_LUMECAV = new Set(['image/jpeg', 'image/png', 'image/webp']);
+// Le motif affiche a Jay, par type de retour. Un type inconnu ne casse rien.
+const MOTIFS_RETOUR_LUMECAV = {
+    retour_client: 'Le client renvoie le produit',
+    non_livre: 'Colis non livré',
+};
+const MOTIF_RETOUR_LUMECAV_INCONNU = 'Retour reçu à LUMECAV';
+const PRODUIT_RETOUR_LUMECAV = 'Colis fermé';
+const DECISIONS_LUMECAV = new Set(['remise_en_stock', 'renvoi']);
+const STATUT_LUMECAV_RECU = 'reçu';
+const STATUT_LUMECAV_PRIS = 'envoyé au SAV';
+const STATUT_LUMECAV_DECIDE = 'décidé';
+const STATUT_LUMECAV_TRAITE = 'traité';
+// LES LIGNES DE STOCK DE JAY, envoyees au CRM LUMECAV par le meme pont
+// (migration 035, 16/11/2026). La DATE DE MISE EN SERVICE, en ISO
+// (2026-11-20 ou 2026-11-20T08:00:00+01:00) : seules les lignes de
+// mouvements_sav creees DEPUIS cette date partent. ABSENTE, RIEN NE PART :
+// pas d'historique, jamais. Illisible, rien ne part non plus, et le journal
+// le dit. Comme les trois autres, elle ne fait jamais refuser le demarrage.
+const MOUVEMENTS_LUMECAV_DEPUIS_BRUT = String(process.env.CRM_LUMECAV_MOUVEMENTS_DEPUIS ?? '').trim();
+const MOUVEMENTS_LUMECAV_DEPUIS = MOUVEMENTS_LUMECAV_DEPUIS_BRUT.length > 0
+    && /^\d{4}-\d{2}-\d{2}/.test(MOUVEMENTS_LUMECAV_DEPUIS_BRUT)
+    && !Number.isNaN(Date.parse(MOUVEMENTS_LUMECAV_DEPUIS_BRUT))
+    ? new Date(MOUVEMENTS_LUMECAV_DEPUIS_BRUT).toISOString() : null;
+const MOUVEMENTS_PAR_RELEVE_LUMECAV = 50;
 // La DATE DE MISE EN SERVICE des taches d'avis, AAAA-MM-JJ. Obligatoire.
 // Voir le commentaire de creerTachesAvis() : sans elle, la premiere collecte
 // creerait une tache pour chacun des 196 avis historiques non-5.
@@ -284,6 +344,27 @@ for (const [nom, url] of [
             "         Le secret, lui, est le meme que les mails : CRM_SECRET_WEBHOOK_MAIL."
         );
     }
+}
+
+// Le pont « retours LUMECAV » : trois variables, ensemble ou pas du tout.
+// UNE CONFIGURATION PARTIELLE N'ARRETE PAS L'APPLI : elle eteint le pont et
+// le dit ici, en clair, sans jamais afficher une valeur.
+if (!LUMECAV_ACTIF && (URL_LUMECAV || APIKEY_LUMECAV || JETON_LUMECAV)) {
+    console.warn(
+        '[config] retours LUMECAV : configuration INCOMPLETE, le pont reste ETEINT.\n' +
+        `         CRM_LUMECAV_URL ${URL_LUMECAV ? (URL_LUMECAV.startsWith('https://') ? 'presente' : 'ne commence pas par https://') : 'ABSENTE'}, ` +
+        `CRM_LUMECAV_APIKEY ${APIKEY_LUMECAV ? 'presente' : 'ABSENTE'}, ` +
+        `CRM_LUMECAV_JETON ${JETON_LUMECAV ? 'presente' : 'ABSENTE'}.\n` +
+        '         Procedure : infra/retours-lumecav.md'
+    );
+}
+
+if (MOUVEMENTS_LUMECAV_DEPUIS_BRUT.length > 0 && MOUVEMENTS_LUMECAV_DEPUIS === null) {
+    console.warn(
+        '[config] CRM_LUMECAV_MOUVEMENTS_DEPUIS n\'est pas une date lisible (attendu : 2026-11-20 ou\n' +
+        '         2026-11-20T08:00:00+01:00). AUCUNE ligne de stock ne part vers LUMECAV.\n' +
+        '         Procedure : infra/retours-lumecav.md'
+    );
 }
 
 // L'adresse de la boutique. Elle n'est PAS un secret : la Store API est
@@ -2673,6 +2754,16 @@ app.get('/api/retours', exigerSession, async (req, res) => {
                     r.commande_id, o.numero_affiche AS commande_numero,
                     r.transporteur, r.tracking, r.produit, r.motif, r.statut,
                     r.date_retour, r.cree_le, r.lignes, r.recu_le,
+                    -- Un retour venu de LUMECAV (migration 034) : son numero
+                    -- « SAV n », ses photos, la decision de Jay et sa suite.
+                    r.lumecav_retour, r.lumecav_type, r.lumecav_commande,
+                    r.lumecav_decision, r.lumecav_decision_le,
+                    r.lumecav_decision_envoyee_le, r.lumecav_decision_erreur,
+                    r.lumecav_statut, r.lumecav_traite_le, r.lumecav_resume,
+                    r.lumecav_note, r.lumecav_complement_le, r.lumecav_complement_envoye_le,
+                    (SELECT json_agg(json_build_object('id', p.id, 'pret', p.octets IS NOT NULL)
+                                     ORDER BY p.id)
+                       FROM retours_photos p WHERE p.retour_id = r.id) AS photos,
                     -- Le renvoi cree par « Renvoyer » (25/10/2026) : son uuid
                     -- est derive de l'id du retour (src/Retours.jsx).
                     (SELECT rv.id FROM renvois rv
@@ -2690,11 +2781,13 @@ app.get('/api/retours', exigerSession, async (req, res) => {
                  OR r.client_nom ILIKE '%' || $3 || '%' ESCAPE '\\'
                  OR r.commande_id ILIKE '%' || $3 || '%' ESCAPE '\\'
                  OR o.numero_affiche ILIKE '%' || $3 || '%' ESCAPE '\\'
+                 OR r.lumecav_commande ILIKE '%' || $3 || '%' ESCAPE '\\'
+                 OR r.lumecav_retour ILIKE '%' || $3 || '%' ESCAPE '\\'
               ORDER BY r.date_retour DESC NULLS LAST, r.cree_le DESC
               LIMIT $1`,
             [LIMITE_RETOURS, sansRecherche, motif]
         );
-        res.json({ retours: rows, tronque: rows.length >= LIMITE_RETOURS });
+        res.json({ retours: rows, tronque: rows.length >= LIMITE_RETOURS, lumecav: etatLumecavPublic() });
     } catch (err) {
         console.error('[retours] liste impossible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
@@ -2851,9 +2944,15 @@ app.patch('/api/retours/:id', exigerSession, express.json({ limit: '16kb' }), as
 
     try {
         const { rows: existants } = await pool.query(
-            `SELECT r.id, r.statut, r.lignes, r.recu_le, r.commande_id FROM retours r WHERE r.id = $1`, [id]);
+            `SELECT r.id, r.statut, r.lignes, r.recu_le, r.commande_id, r.lumecav_retour FROM retours r WHERE r.id = $1`, [id]);
         if (existants.length === 0) return res.status(404).json({ erreur: 'retour introuvable' });
         const retour = existants[0];
+        // Un retour venu de LUMECAV est RECU, c'est un fait constate la-bas :
+        // son statut ne se change pas ici, et il n'ecrit JAMAIS de mouvement
+        // « Retour revendable » (le stock se compte dans le CRM LUMECAV).
+        if (retour.lumecav_retour) {
+            return res.status(409).json({ erreur: `${retour.lumecav_retour} vient de LUMECAV : son statut ne se change pas ici.` });
+        }
         const lignes = lignesDeBase(retour.lignes);
         const reception = statut === STATUT_RETOUR_RECU && lignes !== null && lignes.length > 0 && !retour.recu_le;
 
@@ -2939,6 +3038,14 @@ app.delete('/api/retours/:id', exigerSession, async (req, res) => {
         let cp = [];
         try {
             await client.query('BEGIN');
+            // Un retour venu de LUMECAV ne se supprime pas : le colis existe
+            // la-bas, il attend une decision, et rien ne le ferait revenir.
+            const { rows: origine } = await client.query(
+                `SELECT lumecav_retour FROM retours WHERE id = $1`, [id]);
+            if (origine[0]?.lumecav_retour) {
+                await client.query('ROLLBACK');
+                return res.status(409).json({ erreur: `${origine[0].lumecav_retour} vient de LUMECAV : il ne se supprime pas.` });
+            }
             cp = await contrePasserSaisie(client, { retourId: id, commentaire: `Retour n° ${id} supprimé` });
             const { rows } = await client.query(`DELETE FROM retours WHERE id = $1 RETURNING id`, [id]);
             if (rows.length === 0) {
@@ -2956,6 +3063,720 @@ app.delete('/api/retours/:id', exigerSession, async (req, res) => {
         res.json({ ok: true, mouvements: envoyes });
     } catch (err) {
         console.error('[retours] suppression impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+
+// ---------------------------------------------------------------------
+// 4 quinquies ter. RETOURS LUMECAV — le pont (migration 034, 14/11/2026).
+//
+// CE QUE C'EST. Un colis retour photographie a LUMECAV (ecran « + Retour
+// SAV » du CRM LUMECAV) arrive SEUL dans l'onglet Retours : numero
+// « SAV n », photo du colis ferme, statut « Reçu à l'entrepôt ». Jay
+// decide : « Remettre en stock » ou « Renvoyer ». La decision repart a
+// LUMECAV, qui ouvre le colis ou le porte au poste d'expedition.
+//
+// QUI APPELLE QUI. Ce serveur, et lui seul : toutes les 2 minutes il
+// demande a LUMECAV les colis a prendre. LUMECAV n'appelle jamais le SAV.
+// Si l'un des deux est arrete, rien ne se perd : les colis attendent
+// la-bas (« reçu »), les decisions attendent ici (envoi retente).
+// Le contrat (cinq appels) est dans infra/retours-lumecav.md.
+//
+// LES QUATRE REGLES DE CE BLOC
+//   1. REJOUABLE. lumecav_retour est UNIQUE : un colis rendu deux fois ne
+//      cree jamais deux lignes. La ligne d'abord, « pris » ensuite : si
+//      l'accuse se perd, le tour suivant retrouve la ligne et le refait.
+//   2. LA BASE D'ABORD, LUMECAV ENSUITE, JAMAIS DE ROLLBACK. La decision de
+//      Jay est ecrite avant d'etre envoyee. Un envoi rate la laisse en
+//      base, l'ecran le dit, et le releve la retente.
+//   3. AUCUN MOUVEMENT DE STOCK. Le stock d'un retour venu de LUMECAV se
+//      compte une fois, dans le CRM LUMECAV, a l'ouverture du colis. Ces
+//      lignes ont `lignes` NULL et leur statut est fige (voir PATCH).
+//   4. LA CLE NE SORT JAMAIS : ni journal, ni erreur, ni reponse.
+// ---------------------------------------------------------------------
+
+// L'etat de la liaison, en memoire : ce que l'onglet Retours affiche quand
+// LUMECAV ne repond pas. Rien de secret, rien de persistant.
+const etatLumecav = { dernier_essai_le: null, dernier_succes_le: null, erreur: null };
+let releveLumecavEnCours = null;
+
+function etatLumecavPublic() {
+    return { actif: LUMECAV_ACTIF, ...etatLumecav };
+}
+
+/**
+ * Un appel au CRM LUMECAV (PostgREST, fonction RPC). Ne leve jamais :
+ * rend { ok: true, donnees } ou { ok: false, statut, definitif, message }.
+ * `definitif` = un 400 : LUMECAV a compris et refuse (retour inconnu,
+ * colis deja traite), reessayer donnerait la meme reponse.
+ */
+async function appelerLumecav(fonction, corps) {
+    let reponse;
+    try {
+        reponse = await fetch(`${URL_LUMECAV}/rest/v1/rpc/${fonction}`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                apikey: APIKEY_LUMECAV,
+                Authorization: `Bearer ${JETON_LUMECAV}`,
+            },
+            body: JSON.stringify(corps ?? {}),
+            signal: AbortSignal.timeout(DELAI_APPEL_LUMECAV_MS),
+        });
+    } catch (err) {
+        return { ok: false, statut: 0, definitif: false,
+                 message: err.name === 'TimeoutError' ? 'LUMECAV ne répond pas (délai dépassé)' : 'LUMECAV injoignable' };
+    }
+    const texte = await reponse.text().catch(() => '');
+    let donnees = null;
+    try { donnees = texte ? JSON.parse(texte) : null; } catch { donnees = null; }
+    if (reponse.ok) return { ok: true, statut: reponse.status, donnees };
+    if (reponse.status === 401 || reponse.status === 403) {
+        return { ok: false, statut: reponse.status, definitif: false, message: `clé refusée par LUMECAV (${reponse.status})` };
+    }
+    const message = typeof donnees?.message === 'string' && donnees.message.trim().length > 0
+        ? donnees.message.trim().slice(0, 300) : `LUMECAV a répondu ${reponse.status}`;
+    return { ok: false, statut: reponse.status, definitif: reponse.status === 400, message };
+}
+
+/**
+ * Telecharge UNE photo du stockage de LUMECAV. Ne leve jamais : rend
+ * { ok: true, type, octets } ou { ok: false, definitif, message }.
+ */
+async function telechargerPhotoLumecav(chemin) {
+    if (!FORME_CHEMIN_PHOTO_LUMECAV.test(chemin) || chemin.includes('..')) {
+        return { ok: false, definitif: true, message: 'chemin de photo refusé' };
+    }
+    const adresse = `${URL_LUMECAV}/storage/v1/object/authenticated/fichiers/`
+        + chemin.split('/').map(encodeURIComponent).join('/');
+    let reponse;
+    try {
+        reponse = await fetch(adresse, {
+            headers: { apikey: APIKEY_LUMECAV, Authorization: `Bearer ${JETON_LUMECAV}` },
+            signal: AbortSignal.timeout(DELAI_PHOTO_LUMECAV_MS),
+        });
+    } catch (err) {
+        return { ok: false, definitif: false,
+                 message: err.name === 'TimeoutError' ? 'délai dépassé' : 'LUMECAV injoignable' };
+    }
+    if (!reponse.ok) {
+        // Le stockage repond 400 ou 404 pour un fichier absent : la photo
+        // n'existe pas, insister ne la fera pas apparaitre.
+        return { ok: false, definitif: reponse.status === 400 || reponse.status === 404,
+                 message: `photo refusée par LUMECAV (${reponse.status})` };
+    }
+    const type = String(reponse.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+    if (!TYPES_PHOTO_LUMECAV.has(type)) {
+        return { ok: false, definitif: true, message: `ce n'est pas une image (${type.slice(0, 40) || 'type inconnu'})` };
+    }
+    if (Number(reponse.headers.get('content-length') ?? 0) > TAILLE_PHOTO_LUMECAV_MAX) {
+        return { ok: false, definitif: true, message: 'photo trop lourde' };
+    }
+    let octets;
+    try {
+        octets = Buffer.from(await reponse.arrayBuffer());
+    } catch {
+        return { ok: false, definitif: false, message: 'photo coupée en route' };
+    }
+    if (octets.length === 0) return { ok: false, definitif: false, message: 'photo vide' };
+    if (octets.length > TAILLE_PHOTO_LUMECAV_MAX) return { ok: false, definitif: true, message: 'photo trop lourde' };
+    return { ok: true, type, octets };
+}
+
+/** Un colis rendu par sav_retours_a_prendre, verifie. null s'il est illisible. */
+function lireColisLumecav(brut) {
+    const retour = typeof brut?.retour === 'string' ? brut.retour.trim() : '';
+    if (!FORME_RETOUR_LUMECAV.test(retour)) return null;
+    const type = typeof brut.type === 'string' ? brut.type.trim().slice(0, 40) : null;
+    // Le numero lu sur l'etiquette et tape a la main : absent, ou faux.
+    const commande = brut.commande === null || brut.commande === undefined
+        ? null : numeroSansEspaces(String(brut.commande).trim()).slice(0, 40) || null;
+    const commentaire = typeof brut.commentaire === 'string' && brut.commentaire.trim().length > 0
+        ? brut.commentaire.trim().slice(0, LIMITE_TEXTE_RETOUR) : null;
+    const date = dateValide(String(brut.date_reception ?? '').slice(0, 10))
+        ? String(brut.date_reception).slice(0, 10) : null;
+    const photos = [...new Set((Array.isArray(brut.photos) ? brut.photos : [])
+        .filter((p) => typeof p === 'string' && FORME_CHEMIN_PHOTO_LUMECAV.test(p) && !p.includes('..')))]
+        .slice(0, PHOTOS_PAR_RETOUR_LUMECAV);
+    return { retour, type, commande, commentaire, date, photos };
+}
+
+/**
+ * Cree la ligne `retours` d'un colis LUMECAV et les lignes de ses photos,
+ * en UNE transaction. Rend true si la ligne vient d'etre creee, false si
+ * elle existait deja (tour precedent dont l'accuse s'est perdu).
+ */
+async function creerRetourLumecav(colis) {
+    // La commande, SI le CRM la connait : sinon le retour arrive quand meme,
+    // avec le numero lu sur l'etiquette affiche tel quel.
+    let commandeId = null;
+    let clientId = null;
+    if (colis.commande !== null) {
+        const { rows } = await pool.query(
+            `SELECT o.id, o.client_id FROM commandes o
+              WHERE o.id = $1 OR o.numero_affiche = $1
+              ORDER BY o.date_commande DESC
+              LIMIT 1`,
+            [colis.commande]
+        );
+        if (rows[0]) { commandeId = rows[0].id; clientId = rows[0].client_id ?? null; }
+    }
+    const motif = (MOTIFS_RETOUR_LUMECAV[colis.type] ?? MOTIF_RETOUR_LUMECAV_INCONNU)
+        + (colis.commentaire ? ` · ${colis.commentaire}` : '');
+
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const { rows } = await client.query(
+            `INSERT INTO retours
+                    (client_id, commande_id, transporteur, motif, statut, produit, date_retour,
+                     lumecav_retour, lumecav_type, lumecav_commande, lumecav_commentaire, lumecav_statut)
+             VALUES ($1, $2, NULL, $3, $4, $5,
+                     COALESCE($6::date, (now() AT TIME ZONE 'Europe/Paris')::date),
+                     $7, $8, $9, $10, $11)
+             ON CONFLICT (lumecav_retour) WHERE lumecav_retour IS NOT NULL DO NOTHING
+             RETURNING id`,
+            [clientId, commandeId, motif.slice(0, LIMITE_TEXTE_RETOUR), STATUT_RETOUR_RECU,
+             PRODUIT_RETOUR_LUMECAV, colis.date, colis.retour, colis.type, colis.commande,
+             colis.commentaire, STATUT_LUMECAV_RECU]
+        );
+        let id = rows[0]?.id ?? null;
+        const cree = id !== null;
+        if (!cree) {
+            const { rows: existante } = await client.query(
+                `SELECT id FROM retours WHERE lumecav_retour = $1`, [colis.retour]);
+            id = existante[0]?.id ?? null;
+        }
+        if (id !== null && colis.photos.length > 0) {
+            await client.query(
+                `INSERT INTO retours_photos (retour_id, chemin)
+                 SELECT $1, c FROM unnest($2::text[]) AS c
+                 ON CONFLICT (retour_id, chemin) DO NOTHING`,
+                [id, colis.photos]
+            );
+        }
+        await client.query('COMMIT');
+        return cree;
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
+/** Etape 1 du releve : les colis a prendre. La ligne, puis l'accuse. */
+async function prendreColisLumecav(bilan) {
+    const liste = await appelerLumecav('sav_retours_a_prendre', {});
+    if (!liste.ok) throw new Error(liste.message);
+    const erreurs = [];
+    for (const brut of (Array.isArray(liste.donnees) ? liste.donnees : [])) {
+        const colis = lireColisLumecav(brut);
+        if (!colis) { erreurs.push('un colis illisible a été écarté'); continue; }
+        const cree = await creerRetourLumecav(colis);
+        const pris = await appelerLumecav('sav_retour_pris', { p_retour: colis.retour });
+        if (!pris.ok) { erreurs.push(`${colis.retour} : accusé refusé (${pris.message})`); continue; }
+        await pool.query(
+            `UPDATE retours
+                SET lumecav_pris_le = COALESCE(lumecav_pris_le, now()),
+                    lumecav_statut = CASE WHEN lumecav_statut IS NULL OR lumecav_statut = $2::text
+                                          THEN $3::text ELSE lumecav_statut END
+              WHERE lumecav_retour = $1`,
+            [colis.retour, STATUT_LUMECAV_RECU, STATUT_LUMECAV_PRIS]
+        );
+        if (cree) bilan.pris += 1;
+    }
+    if (erreurs.length > 0) throw new Error(erreurs.join(' ; '));
+}
+
+/** Etape 2 : les photos pas encore copiees. Une photo ratee est retentee
+ *  au tour suivant, ESSAIS_PHOTO_LUMECAV_MAX fois au plus. */
+async function copierPhotosLumecav(bilan) {
+    const { rows } = await pool.query(
+        `SELECT p.id, p.chemin FROM retours_photos p
+          WHERE p.octets IS NULL AND p.essais < $1
+          ORDER BY p.essais, p.id
+          LIMIT $2`,
+        [ESSAIS_PHOTO_LUMECAV_MAX, PHOTOS_PAR_RELEVE_LUMECAV]
+    );
+    for (const photo of rows) {
+        const t = await telechargerPhotoLumecav(photo.chemin);
+        if (t.ok) {
+            await pool.query(
+                `UPDATE retours_photos
+                    SET octets = $2, type_mime = $3, copie_le = now(), erreur = NULL
+                  WHERE id = $1`,
+                [photo.id, t.octets, t.type]
+            );
+            bilan.photos += 1;
+        } else {
+            await pool.query(
+                `UPDATE retours_photos
+                    SET essais = CASE WHEN $3::boolean THEN $4::int ELSE essais + 1 END, erreur = $2
+                  WHERE id = $1`,
+                [photo.id, t.message, t.definitif, ESSAIS_PHOTO_LUMECAV_MAX]
+            );
+        }
+    }
+}
+
+/**
+ * Envoie a LUMECAV la decision d'UN retour ({ id, lumecav_retour,
+ * lumecav_decision }) et note le resultat. Rend 'envoyee', 'refusee'
+ * (refus definitif, note en clair) ou 'en_attente' (a retenter).
+ */
+async function envoyerDecisionLumecav(retour) {
+    if (!LUMECAV_ACTIF) return { etat: 'en_attente', message: 'liaison LUMECAV éteinte' };
+    const r = await appelerLumecav('sav_decision', {
+        p_retour: retour.lumecav_retour, p_decision: retour.lumecav_decision, p_commentaire: null,
+    });
+    if (r.ok) {
+        await pool.query(
+            `UPDATE retours
+                SET lumecav_decision_envoyee_le = now(), lumecav_decision_erreur = NULL,
+                    lumecav_pris_le = COALESCE(lumecav_pris_le, now()),
+                    lumecav_statut = CASE WHEN lumecav_statut = $3::text THEN lumecav_statut ELSE $4::text END
+              WHERE id = $1 AND lumecav_decision = $2`,
+            [retour.id, retour.lumecav_decision, STATUT_LUMECAV_TRAITE, STATUT_LUMECAV_DECIDE]
+        );
+        return { etat: 'envoyee', message: null };
+    }
+    if (r.definitif) {
+        await pool.query(
+            `UPDATE retours SET lumecav_decision_erreur = $3
+              WHERE id = $1 AND lumecav_decision = $2 AND lumecav_decision_envoyee_le IS NULL`,
+            [retour.id, retour.lumecav_decision, r.message]
+        );
+        return { etat: 'refusee', message: r.message };
+    }
+    return { etat: 'en_attente', message: r.message };
+}
+
+/**
+ * Envoie a LUMECAV ce que Jay a ecrit sur UN colis (motif, transporteur,
+ * suivi, note) et note l'accuse. Rend 'envoye', 'refuse' (400) ou
+ * 'en_attente' (le releve reessaiera). `vu` est l'heure du complement
+ * envoye : s'il a change entre-temps, l'accuse ne le couvre pas.
+ */
+async function envoyerComplementLumecav(retour) {
+    const r = await appelerLumecav('sav_retour_complement', {
+        p_retour: retour.lumecav_retour, p_motif: retour.motif ?? null,
+        p_transporteur: retour.transporteur ?? null, p_suivi: retour.tracking ?? null,
+        p_note: retour.lumecav_note ?? null,
+    });
+    if (r.ok || r.definitif) {
+        // Un refus definitif (retour inconnu la-bas) ne se retente pas non plus.
+        await pool.query(
+            `UPDATE retours SET lumecav_complement_envoye_le = now()
+              WHERE id = $1
+                AND date_trunc('milliseconds', lumecav_complement_le) = date_trunc('milliseconds', $2::timestamptz)`,
+            [retour.id, retour.lumecav_complement_le]
+        );
+        if (!r.ok) console.warn(`[lumecav] ${retour.lumecav_retour} : complement refuse par LUMECAV : ${r.message}`);
+        return { etat: r.ok ? 'envoye' : 'refuse', message: r.ok ? null : r.message };
+    }
+    return { etat: 'en_attente', message: r.message };
+}
+
+/** Etape 3 bis : les complements de Jay pas encore arrives a LUMECAV. */
+async function envoyerComplementsLumecav(bilan) {
+    const { rows } = await pool.query(
+        `SELECT r.id, r.lumecav_retour, r.motif, r.transporteur, r.tracking, r.lumecav_note, r.lumecav_complement_le
+           FROM retours r
+          WHERE r.lumecav_retour IS NOT NULL AND r.lumecav_complement_le IS NOT NULL
+            AND (r.lumecav_complement_envoye_le IS NULL OR r.lumecav_complement_envoye_le < r.lumecav_complement_le)
+          ORDER BY r.lumecav_complement_le
+          LIMIT 50`
+    );
+    const erreurs = [];
+    for (const retour of rows) {
+        const e = await envoyerComplementLumecav(retour);
+        if (e.etat === 'envoye') bilan.complements = (bilan.complements ?? 0) + 1;
+        else if (e.etat === 'en_attente') erreurs.push(`${retour.lumecav_retour} : complément en attente (${e.message})`);
+    }
+    if (erreurs.length > 0) throw new Error(erreurs.join(' ; '));
+}
+
+/** Etape 3 : les decisions pas encore parties. */
+async function envoyerDecisionsLumecav(bilan) {
+    // Un retour LUMECAV qui a son renvoi (bouton « Renvoyer ») mais pas
+    // encore sa decision : le renvoi EST la decision. Filet pour le cas ou
+    // le navigateur de Jay a cree le renvoi sans arriver au second appel.
+    await pool.query(
+        `UPDATE retours r
+            SET lumecav_decision = $1, lumecav_decision_le = now()
+          WHERE r.lumecav_retour IS NOT NULL AND r.lumecav_decision IS NULL
+            AND EXISTS (SELECT 1 FROM renvois rv
+                         WHERE rv.uuid = ('00000000-0000-4000-8000-' || lpad(to_hex(r.id), 12, '0'))::uuid)`,
+        ['renvoi']
+    );
+    const { rows } = await pool.query(
+        `SELECT r.id, r.lumecav_retour, r.lumecav_decision FROM retours r
+          WHERE r.lumecav_retour IS NOT NULL AND r.lumecav_decision IS NOT NULL
+            AND r.lumecav_decision_envoyee_le IS NULL AND r.lumecav_decision_erreur IS NULL
+          ORDER BY r.lumecav_decision_le
+          LIMIT 50`
+    );
+    const erreurs = [];
+    for (const retour of rows) {
+        const e = await envoyerDecisionLumecav(retour);
+        if (e.etat === 'envoyee') bilan.decisions += 1;
+        else if (e.etat === 'en_attente') erreurs.push(`${retour.lumecav_retour} : décision en attente (${e.message})`);
+        else console.warn(`[lumecav] ${retour.lumecav_retour} : decision refusee par LUMECAV : ${e.message}`);
+    }
+    if (erreurs.length > 0) throw new Error(erreurs.join(' ; '));
+}
+
+/** Etape 4 : ou en est LUMECAV, pour afficher « traité » chez Jay. */
+async function lireEtatsLumecav(bilan) {
+    const { rows } = await pool.query(
+        `SELECT r.lumecav_retour FROM retours r
+          WHERE r.lumecav_retour IS NOT NULL AND r.lumecav_statut IS DISTINCT FROM $1
+          ORDER BY r.id DESC
+          LIMIT $2`,
+        [STATUT_LUMECAV_TRAITE, ETATS_PAR_RELEVE_LUMECAV]
+    );
+    if (rows.length === 0) return;
+    const r = await appelerLumecav('sav_retours_etat', { p_retours: rows.map((x) => x.lumecav_retour) });
+    if (!r.ok) throw new Error(r.message);
+    for (const e of (Array.isArray(r.donnees) ? r.donnees : [])) {
+        const retour = typeof e?.retour === 'string' ? e.retour : '';
+        const statut = typeof e?.statut === 'string' ? e.statut.trim().slice(0, 40) : '';
+        if (!FORME_RETOUR_LUMECAV.test(retour) || statut.length === 0) continue;
+        const traiteLe = typeof e.traite_le === 'string' && !Number.isNaN(Date.parse(e.traite_le)) ? e.traite_le : null;
+        const resume = typeof e.resume === 'string' && e.resume.trim().length > 0
+            ? e.resume.trim().slice(0, LIMITE_TEXTE_RETOUR) : null;
+        const { rowCount } = await pool.query(
+            `UPDATE retours
+                SET lumecav_statut = $2::text, lumecav_traite_le = $3::timestamptz, lumecav_resume = $4::text,
+                    lumecav_pris_le = COALESCE(lumecav_pris_le, CASE WHEN $2::text <> $5::text THEN now() END)
+              WHERE lumecav_retour = $1
+                AND (lumecav_statut IS DISTINCT FROM $2::text
+                     OR lumecav_traite_le IS DISTINCT FROM $3::timestamptz
+                     OR lumecav_resume IS DISTINCT FROM $4::text)`,
+            [retour, statut, traiteLe, resume, STATUT_LUMECAV_RECU]
+        );
+        bilan.etats += rowCount ?? 0;
+    }
+}
+
+/**
+ * Etape 5 (migration 035) : les lignes de stock de Jay, envoyees au CRM
+ * LUMECAV pour que le stock de LUMECAV compte ses remplacements.
+ *
+ * TOUTES les lignes de mouvements_sav creees depuis la mise en service
+ * partent, SANS TRI, contre-passations comprises : c'est le CRM LUMECAV qui
+ * decide quoi compter. De la plus ancienne a la plus recente, 50 au plus.
+ * 200 (« deja » compris) : lumecav_le. 400 : lumecav_erreur, on n'insiste
+ * plus. Tout le reste (reseau, 401, 403, 5xx) : rien n'est note, on
+ * S'ARRETE LA pour garder l'ordre, et le tour suivant reprend.
+ * INDEPENDANT du webhook n8n crm-stock-mouvement : ni envoi_statut ni
+ * l'ecran de Jay ne changent, et rien ici ne bloque une saisie.
+ */
+async function envoyerMouvementsLumecav(bilan) {
+    if (MOUVEMENTS_LUMECAV_DEPUIS === null) return;
+    const { rows } = await pool.query(
+        `SELECT m.* FROM mouvements_sav m
+          WHERE m.lumecav_le IS NULL AND m.lumecav_erreur IS NULL
+            AND m.cree_le >= $1::timestamptz
+          ORDER BY m.cree_le, m.id
+          LIMIT $2`,
+        [MOUVEMENTS_LUMECAV_DEPUIS, MOUVEMENTS_PAR_RELEVE_LUMECAV]
+    );
+    for (const ligne of rows) {
+        const r = await appelerLumecav('sav_mouvement', { p_ligne: chargeMouvementStock(ligne) });
+        if (r.ok) {
+            await pool.query(`UPDATE mouvements_sav SET lumecav_le = now() WHERE id = $1`, [ligne.id]);
+            bilan.mouvements += 1;
+        } else if (r.definitif) {
+            await pool.query(`UPDATE mouvements_sav SET lumecav_erreur = $2 WHERE id = $1`, [ligne.id, r.message]);
+            console.warn(`[lumecav] mouvement ${ligne.uuid} refuse par LUMECAV : ${r.message}`);
+        } else {
+            throw new Error(`ligne de stock en attente (${r.message})`);
+        }
+    }
+}
+
+/**
+ * LE RELEVE : colis a prendre, photos, decisions, etats, lignes de stock. Un seul a la fois
+ * (la minuterie et le bouton « Relever maintenant » partagent le meme
+ * tour). Ne leve jamais : chaque etape echoue seule, et l'etat de la
+ * liaison dit laquelle.
+ */
+function releverRetoursLumecav() {
+    if (!LUMECAV_ACTIF) return Promise.resolve(etatLumecavPublic());
+    if (!releveLumecavEnCours) {
+        releveLumecavEnCours = faireReleveLumecav().finally(() => { releveLumecavEnCours = null; });
+    }
+    return releveLumecavEnCours;
+}
+
+async function faireReleveLumecav() {
+    const bilan = { pris: 0, photos: 0, decisions: 0, etats: 0, mouvements: 0 };
+    const erreurs = [];
+    for (const [nom, etape] of [
+        ['colis', prendreColisLumecav], ['photos', copierPhotosLumecav],
+        ['décisions', envoyerDecisionsLumecav], ['compléments', envoyerComplementsLumecav],
+        ['états', lireEtatsLumecav],
+        ['stock', envoyerMouvementsLumecav],
+    ]) {
+        try {
+            await etape(bilan);
+        } catch (err) {
+            erreurs.push(`${nom} : ${err.message}`);
+        }
+    }
+    const maintenant = new Date().toISOString();
+    const erreur = erreurs.length > 0 ? erreurs.join(' | ').slice(0, 600) : null;
+    // Une panne qui dure ne remplit pas le journal : une ligne quand elle
+    // commence ou change, une ligne quand elle cesse.
+    if (erreur !== etatLumecav.erreur) {
+        if (erreur) console.error(`[lumecav] releve en echec : ${erreur}`);
+        else console.log('[lumecav] releve retabli');
+    }
+    etatLumecav.dernier_essai_le = maintenant;
+    if (!erreur) etatLumecav.dernier_succes_le = maintenant;
+    etatLumecav.erreur = erreur;
+    if (bilan.pris + bilan.photos + bilan.decisions + bilan.etats + bilan.mouvements > 0) {
+        console.log(`[lumecav] releve : ${bilan.pris} colis pris, ${bilan.photos} photo(s) copiee(s), `
+            + `${bilan.decisions} decision(s) envoyee(s), ${bilan.etats} etat(s) mis a jour, `
+            + `${bilan.mouvements} ligne(s) de stock envoyee(s)`);
+    }
+    return { ...etatLumecavPublic(), bilan };
+}
+
+/**
+ * POST /api/retours/lumecav/relever — « Relever maintenant ». Meme tour que
+ * la minuterie, sans attendre deux minutes. Rend l'etat de la liaison meme
+ * quand le releve a echoue (`erreur` est une reponse, pas une erreur HTTP),
+ * comme POST /api/avis/collecter.
+ */
+app.post('/api/retours/lumecav/relever', exigerSession, async (req, res) => {
+    res.json(await releverRetoursLumecav());
+});
+
+/**
+ * POST /api/retours/:id/decision — { decision: 'remise_en_stock' | 'renvoi' }.
+ *
+ * Le geste de Jay sur un retour venu de LUMECAV. LA BASE D'ABORD : la
+ * decision est ecrite, puis envoyee a LUMECAV. Si l'envoi echoue, la
+ * reponse le dit (`envoi: 'en_attente'`) et le releve la retente : le
+ * geste n'est jamais perdu, Jay n'a rien a refaire.
+ * Rejouable : la meme decision renvoyee ne change rien et retente l'envoi.
+ * Une decision DIFFERENTE de celle deja prise est refusee (409).
+ * AUCUN mouvement de stock, dans aucun cas.
+ */
+app.post('/api/retours/:id/decision', exigerSession, express.json({ limit: '1kb' }), async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+    const decision = typeof req.body?.decision === 'string' ? req.body.decision : '';
+    if (!DECISIONS_LUMECAV.has(decision)) {
+        return res.status(400).json({ erreur: 'décision invalide' });
+    }
+    try {
+        const { rows: existants } = await pool.query(
+            `SELECT r.id, r.lumecav_retour, r.lumecav_decision, r.lumecav_decision_envoyee_le,
+                    r.lumecav_decision_erreur,
+                    (SELECT rv.id FROM renvois rv
+                      WHERE rv.uuid = ('00000000-0000-4000-8000-' || lpad(to_hex(r.id), 12, '0'))::uuid)
+                        AS renvoi_id
+               FROM retours r WHERE r.id = $1`, [id]);
+        if (existants.length === 0) return res.status(404).json({ erreur: 'retour introuvable' });
+        const retour = existants[0];
+        if (!retour.lumecav_retour) {
+            return res.status(400).json({ erreur: 'ce retour ne vient pas de LUMECAV' });
+        }
+        if (retour.lumecav_decision && retour.lumecav_decision !== decision) {
+            return res.status(409).json({ erreur: `La décision de ${retour.lumecav_retour} est déjà prise.` });
+        }
+        if (decision === 'remise_en_stock' && retour.renvoi_id) {
+            return res.status(409).json({ erreur: `${retour.lumecav_retour} a déjà un renvoi (n° ${retour.renvoi_id}).` });
+        }
+        if (!retour.lumecav_decision) {
+            await pool.query(
+                `UPDATE retours SET lumecav_decision = $2, lumecav_decision_le = now()
+                  WHERE id = $1 AND lumecav_decision IS NULL`,
+                [id, decision]
+            );
+        }
+        // Deja partie, ou deja refusee pour de bon : rien a renvoyer.
+        if (retour.lumecav_decision_envoyee_le) {
+            return res.json({ ok: true, id, decision, envoi: 'envoyee', message: null });
+        }
+        if (retour.lumecav_decision_erreur) {
+            return res.json({ ok: true, id, decision, envoi: 'refusee', message: retour.lumecav_decision_erreur });
+        }
+        // L'ecriture est acquise. L'envoi peut echouer sans rien defaire.
+        let envoi = { etat: 'en_attente', message: null };
+        try {
+            envoi = await envoyerDecisionLumecav({ id, lumecav_retour: retour.lumecav_retour, lumecav_decision: decision });
+        } catch (err) {
+            console.error('[lumecav] decision ecrite, etat d\'envoi non note :', err.message);
+        }
+        res.json({ ok: true, id, decision, envoi: envoi.etat, message: envoi.message });
+    } catch (err) {
+        console.error('[lumecav] decision impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * POST /api/retours/:id/decision/annuler — Jay revient sur sa decision
+ * (Lukasz, 16/11/2026 : « Renvoyer » clique par erreur, rien ne permettait
+ * de revenir en arriere).
+ *
+ * LUMECAV D'ABORD, cette fois : tant que LUMECAV n'a pas dit oui, rien ne
+ * change ici. Sinon Jay verrait « a decider » pendant que LUMECAV prepare
+ * le colis. LUMECAV refuse (400) si le colis est deja traite : le message
+ * est rendu tel quel. Injoignable : 503, Jay reessaie.
+ * Puis, en une transaction : le renvoi cree par « Renvoyer » est supprime
+ * (ses mouvements contre-passes, comme DELETE /api/renvois/:id) et la
+ * decision est videe. Enfin la ligne du Google Sheet est retiree.
+ * Rejouable : sans decision ni renvoi, repond ok sans rien faire.
+ */
+app.post('/api/retours/:id/decision/annuler', exigerSession, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+    try {
+        const { rows: existants } = await pool.query(
+            `SELECT r.id, r.lumecav_retour, r.lumecav_decision, r.lumecav_statut,
+                    (SELECT rv.id FROM renvois rv
+                      WHERE rv.uuid = ('00000000-0000-4000-8000-' || lpad(to_hex(r.id), 12, '0'))::uuid)
+                        AS renvoi_id
+               FROM retours r WHERE r.id = $1`, [id]);
+        if (existants.length === 0) return res.status(404).json({ erreur: 'retour introuvable' });
+        const retour = existants[0];
+        if (!retour.lumecav_retour) {
+            return res.status(400).json({ erreur: 'ce retour ne vient pas de LUMECAV' });
+        }
+        if (retour.lumecav_statut === STATUT_LUMECAV_TRAITE) {
+            return res.status(409).json({ erreur: `${retour.lumecav_retour} est déjà traité par LUMECAV : la décision ne peut plus être annulée.` });
+        }
+        if (!retour.lumecav_decision && !retour.renvoi_id) {
+            return res.json({ ok: true, id, deja: true, sheet_ok: null, renvoi_supprime: null });
+        }
+        if (!LUMECAV_ACTIF) {
+            return res.status(503).json({ erreur: 'La liaison avec LUMECAV est éteinte : la décision ne peut pas être annulée.' });
+        }
+        const r = await appelerLumecav('sav_decision_annuler', { p_retour: retour.lumecav_retour });
+        if (!r.ok) {
+            return res.status(r.definitif ? 409 : 503).json({
+                erreur: r.definitif ? r.message : `LUMECAV ne répond pas (${r.message}) : rien n’est annulé, réessayez.` });
+        }
+        const client = await pool.connect();
+        let cles = null;
+        let cp = [];
+        try {
+            await client.query('BEGIN');
+            if (retour.renvoi_id) {
+                cp = await contrePasserSaisie(client, { renvoiId: retour.renvoi_id, commentaire: `Renvoi n° ${retour.renvoi_id} supprimé (décision annulée)` });
+                const { rows } = await client.query(
+                    `DELETE FROM renvois WHERE id = $1
+                  RETURNING commande_numero AS cle_commande,
+                            to_char(date_renvoi, 'YYYY-MM-DD') AS cle_date`, [retour.renvoi_id]);
+                cles = rows[0] ?? null;
+            }
+            await client.query(
+                `UPDATE retours
+                    SET lumecav_decision = NULL, lumecav_decision_le = NULL,
+                        lumecav_decision_envoyee_le = NULL, lumecav_decision_erreur = NULL,
+                        lumecav_statut = $2::text
+                  WHERE id = $1`, [id, STATUT_LUMECAV_PRIS]);
+            await client.query('COMMIT');
+        } catch (err) {
+            await client.query('ROLLBACK').catch(() => {});
+            throw err;
+        } finally {
+            client.release();
+        }
+        const sheetOk = cles ? await relayerRenvoiSheet(URL_WEBHOOK_RENVOI_SUPPRIMER, cles, 'suppression') : null;
+        const envoyes = await envoyerLignesStock(cp);
+        console.log(`[lumecav] ${retour.lumecav_retour} : decision annulee par Jay`
+            + (retour.renvoi_id ? `, renvoi n° ${retour.renvoi_id} supprime` : ''));
+        res.json({ ok: true, id, deja: false, sheet_ok: sheetOk, renvoi_supprime: retour.renvoi_id ?? null, mouvements: envoyes });
+    } catch (err) {
+        console.error('[lumecav] annulation impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * PATCH /api/retours/:id/complement — { motif, transporteur, tracking, note }.
+ *
+ * Ce que Jay ecrit sur un colis venu de LUMECAV. LA BASE D'ABORD, puis
+ * l'envoi a LUMECAV ; s'il echoue, le releve le retente (etape 3 bis).
+ * Le motif est obligatoire (retours.motif l'est). Le transporteur est
+ * libre : LUMECAV a pu en saisir un hors liste.
+ */
+app.patch('/api/retours/:id/complement', exigerSession, express.json({ limit: '4kb' }), async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+    const texte = (v, max) => (typeof v === 'string' && v.trim().length > 0 ? v.trim().slice(0, max) : null);
+    const corps = req.body ?? {};
+    const motif = texte(corps.motif, 300);
+    if (!motif) return res.status(400).json({ erreur: 'Le motif est obligatoire.' });
+    const transporteur = texte(corps.transporteur, 100);
+    const tracking = texte(corps.tracking, 100);
+    const note = texte(corps.note, 1000);
+    try {
+        const { rows } = await pool.query(
+            `UPDATE retours
+                SET motif = $2, transporteur = $3, tracking = $4, lumecav_note = $5,
+                    lumecav_complement_le = now()
+              WHERE id = $1 AND lumecav_retour IS NOT NULL
+          RETURNING id, lumecav_retour, motif, transporteur, tracking, lumecav_note, lumecav_complement_le`,
+            [id, motif, transporteur, tracking, note]);
+        if (rows.length === 0) {
+            return res.status(404).json({ erreur: 'retour introuvable, ou pas venu de LUMECAV' });
+        }
+        let envoi = { etat: 'en_attente', message: null };
+        if (LUMECAV_ACTIF) {
+            try {
+                envoi = await envoyerComplementLumecav(rows[0]);
+            } catch (err) {
+                console.error('[lumecav] complement ecrit, etat d\'envoi non note :', err.message);
+            }
+        }
+        res.json({ ok: true, id, envoi: envoi.etat, message: envoi.message });
+    } catch (err) {
+        console.error('[lumecav] complement impossible :', err.message);
+        res.status(503).json({ erreur: 'donnees indisponibles' });
+    }
+});
+
+/**
+ * GET /api/retours/:id/photos/:photoId — la photo du colis ferme, telle que
+ * copiee depuis LUMECAV. Derriere la session, comme tout le reste : la
+ * photo montre une etiquette d'expedition, donc un nom et une adresse.
+ */
+app.get('/api/retours/:id/photos/:photoId', exigerSession, async (req, res) => {
+    const id = Number(req.params.id);
+    const photoId = Number(req.params.photoId);
+    if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(photoId) || photoId <= 0) {
+        return res.status(400).json({ erreur: 'identifiant invalide' });
+    }
+    try {
+        const { rows } = await pool.query(
+            `SELECT p.type_mime, p.octets FROM retours_photos p
+              WHERE p.id = $2 AND p.retour_id = $1 AND p.octets IS NOT NULL`,
+            [id, photoId]
+        );
+        if (rows.length === 0) return res.status(404).json({ erreur: 'photo introuvable' });
+        res.set({
+            'Content-Type': TYPES_PHOTO_LUMECAV.has(rows[0].type_mime) ? rows[0].type_mime : 'application/octet-stream',
+            'Cache-Control': 'private, max-age=86400',
+            'X-Content-Type-Options': 'nosniff',
+        });
+        res.send(rows[0].octets);
+    } catch (err) {
+        console.error('[lumecav] photo illisible :', err.message);
         res.status(503).json({ erreur: 'donnees indisponibles' });
     }
 });
@@ -6812,24 +7633,7 @@ async function lireExportCommande(commandeId) {
  * et le secret n'apparait nulle part.
  */
 async function envoyerMouvementStock(ligne) {
-    const charge = {
-        uuid: ligne.uuid,
-        source: 'sav',
-        type: ligne.type,
-        variete: ligne.variete,
-        produit: ligne.produit,
-        product_id: ligne.product_id,
-        variation_id: ligne.variation_id,
-        grammage: ligne.grammage,
-        quantite: ligne.quantite,
-        grammes: ligne.grammes,
-        reference: ligne.reference,
-        commande_id: ligne.commande_id,
-        saisi_par: ligne.saisi_par,
-        saisi_le: ligne.cree_le,
-        annule_uuid: ligne.annule_uuid,
-        commentaire: ligne.commentaire,
-    };
+    const charge = chargeMouvementStock(ligne);
     let r;
     let corps = null;
     try {
@@ -6862,6 +7666,34 @@ async function envoyerMouvementStock(ligne) {
         : `statut HTTP ${r.status}`;
     console.error(`[stock] mouvement ${ligne.uuid} refuse :`, detail);
     return { statut: 'echec', erreur: `Refusé par la base Stock : ${detail}` };
+}
+
+/**
+ * La charge d'UNE ligne de mouvements_sav, telle qu'elle voyage. UNE SEULE
+ * forme, deux destinataires : le webhook n8n crm-stock-mouvement (base
+ * stock_cbdoo) et le CRM LUMECAV (sav_mouvement, migration 035). Les deux
+ * contrats la decrivent champ par champ : ne la change pas pour l'un sans
+ * regarder l'autre.
+ */
+function chargeMouvementStock(ligne) {
+    return {
+        uuid: ligne.uuid,
+        source: 'sav',
+        type: ligne.type,
+        variete: ligne.variete,
+        produit: ligne.produit,
+        product_id: ligne.product_id,
+        variation_id: ligne.variation_id,
+        grammage: ligne.grammage,
+        quantite: ligne.quantite,
+        grammes: ligne.grammes,
+        reference: ligne.reference,
+        commande_id: ligne.commande_id,
+        saisi_par: ligne.saisi_par,
+        saisi_le: ligne.cree_le,
+        annule_uuid: ligne.annule_uuid,
+        commentaire: ligne.commentaire,
+    };
 }
 
 /**
@@ -8651,6 +9483,10 @@ const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`[demarrage] a l'ecoute sur le port ${PORT}`);
     console.log(`[demarrage] cookie de session : Secure=${EN_PRODUCTION}, SameSite=Lax, HttpOnly, 30 jours glissants`);
     console.log(`[demarrage] avis : collecte Avis Garantis toutes les 30 min, scope '${SCOPE_AVIS_GARANTIS}', taches a partir du ${AVIS_TACHES_DEPUIS}`);
+    console.log(LUMECAV_ACTIF
+        ? `[demarrage] retours LUMECAV : releve toutes les ${INTERVALLE_RELEVE_LUMECAV / 60000} min ; lignes de stock `
+            + (MOUVEMENTS_LUMECAV_DEPUIS ? `envoyees depuis le ${MOUVEMENTS_LUMECAV_DEPUIS}` : 'NON envoyees (CRM_LUMECAV_MOUVEMENTS_DEPUIS absente)')
+        : '[demarrage] retours LUMECAV : pont eteint (CRM_LUMECAV_URL, CRM_LUMECAV_APIKEY, CRM_LUMECAV_JETON)');
     verifierBase();
 });
 
@@ -8692,6 +9528,16 @@ setTimeout(() => {
     signalerColisNonRetires();
     setInterval(signalerColisNonRetires, INTERVALLE_COLIS_RELAIS).unref();
 }, DELAI_PREMIER_COLIS_RELAIS).unref();
+
+// Les retours LUMECAV (migration 034) : memes regles, toutes les 2
+// minutes. Pont eteint (variables absentes) : aucune minuterie, aucun
+// appel sortant.
+if (LUMECAV_ACTIF) {
+    setTimeout(() => {
+        releverRetoursLumecav();
+        setInterval(releverRetoursLumecav, INTERVALLE_RELEVE_LUMECAV).unref();
+    }, DELAI_PREMIER_RELEVE_LUMECAV).unref();
+}
 
 // Verification de la base au demarrage : on veut savoir tout de suite, dans
 // le journal du conteneur, si le role, le mot de passe ou le reseau sont

@@ -9,6 +9,7 @@
     "node": ">=22.12.0 <26.0.0"
   },
   "//banc:stock": "Le banc du chantier Stock SAV, de bout en bout, sur DEUX VRAIES BASES PostgreSQL locales (crm_cbdoo et stock_cbdoo) et le code des specs n8n (outils/bancs/stock-faux-n8n.mjs). Il n'est PAS dans `bancs` : sans les variables BANC_*, il s'arrete en le disant, sans echouer. Voir l'en-tete de outils/bancs/stock-mouvements.mjs.",
+  "//banc:retours": "Le banc du pont « retours LUMECAV » (migration 034), de bout en bout, sur UNE VRAIE BASE PostgreSQL locale crm_cbdoo et un faux CRM LUMECAV (outils/bancs/retours-faux-lumecav.mjs). Comme banc:stock, il n'est PAS dans `bancs` : sans les variables BANC_*, il s'arrete en le disant, sans echouer. `bancs` joue, lui, retours-lumecav-liaison.mjs (pont eteint, configuration partielle, pont actif), qui ne demande aucune base. Voir infra/retours-lumecav.md.",
   "//scripts": "verifier = le controle a passer sur le Mac AVANT chaque git push de deploiement. node --check valide la GRAMMAIRE ; verifier-chargement.mjs EXECUTE le corps du module et attrape ce que --check ne voit pas — une constante lue avant sa declaration, qui ne se manifeste qu'au demarrage du conteneur. Pourquoi ce script existe : incident du 07/08/2026, appli hors service sur ReferenceError SQL_ETAT_SMS. verifier-composition.mjs teste la composition des grammages de « Modifier la commande » : une composition fausse ne se voit NULLE PART a l'ecran, elle se voit dans le colis.",
   "scripts": {
     "dev": "vite",
@@ -16,8 +17,9 @@
     "start": "node server.js",
     "verifier": "node --check server.js && node outils/verifier-chargement.mjs && node outils/verifier-composition.mjs && node outils/verifier-dockerfile.mjs && vite build",
     "workflows": "node outils/synchroniser-workflows.mjs",
-    "bancs": "node outils/bancs/colissimo-timeline.mjs && node outils/bancs/chronopost-timeline.mjs && node outils/bancs/commande-modifier.mjs && node outils/bancs/route-commande-modifier.mjs && node outils/bancs/point-relais.mjs && node outils/bancs/route-exports-poste.mjs && node outils/bancs/route-retours-renvois.mjs",
-    "banc:stock": "node outils/bancs/stock-mouvements.mjs"
+    "bancs": "node outils/bancs/colissimo-timeline.mjs && node outils/bancs/chronopost-timeline.mjs && node outils/bancs/commande-modifier.mjs && node outils/bancs/route-commande-modifier.mjs && node outils/bancs/point-relais.mjs && node outils/bancs/route-exports-poste.mjs && node outils/bancs/route-retours-renvois.mjs && node outils/bancs/retours-lumecav-liaison.mjs eteint && node outils/bancs/retours-lumecav-liaison.mjs partielle && node outils/bancs/retours-lumecav-liaison.mjs actif",
+    "banc:stock": "node outils/bancs/stock-mouvements.mjs",
+    "banc:retours": "node outils/bancs/retours-lumecav.mjs"
   },
   "//dependencies": "Ce dont le PROCESSUS NODE a besoin pour tourner. Rien d'autre. C'est ce que l'etage d'execution du Dockerfile installe avec npm ci --omit=dev.",
   "dependencies": {

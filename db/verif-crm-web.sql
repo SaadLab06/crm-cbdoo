@@ -114,7 +114,10 @@ WITH attendu (objet, priv) AS (
         ('exports_poste','SELECT'), ('exports_poste','INSERT'), ('exports_poste','UPDATE'),
         ('exports_poste_commandes','SELECT'), ('exports_poste_commandes','INSERT'),
         ('exports_poste_commandes','UPDATE'),
-    -- Migration 034 : l'etiquette transporteur d'un renvoi. INSERT pour un
+    -- Migration 034 (retours LUMECAV) : les photos copiees par le releve.
+    -- INSERT pour la ligne, UPDATE pour y poser la copie. Jamais DELETE.
+        ('retours_photos','SELECT'), ('retours_photos','INSERT'), ('retours_photos','UPDATE'),
+    -- Migration 037 : l'etiquette transporteur d'un renvoi. INSERT pour un
     -- depot, UPDATE pour un remplacement. Jamais DELETE (CASCADE seulement).
         ('renvois_etiquettes','SELECT'), ('renvois_etiquettes','INSERT'),
         ('renvois_etiquettes','UPDATE')
@@ -182,7 +185,8 @@ WITH attendu (seq, priv) AS (
            ('interactions_id_seq','USAGE'), ('sms_sortants_id_seq','USAGE'),
            ('retours_id_seq','USAGE'), ('renvois_id_seq','USAGE'),
            ('avis_id_seq','USAGE'), ('lignes_commande_id_seq','USAGE'),
-           ('mouvements_sav_id_seq','USAGE')
+           ('mouvements_sav_id_seq','USAGE'),
+           ('retours_photos_id_seq','USAGE')
 ),
 reel (seq, priv) AS (
     SELECT c.relname::text, p.priv

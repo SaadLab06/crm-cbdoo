@@ -1,5 +1,5 @@
 -- =====================================================================
--- 034 : renvois_etiquettes (l'etiquette transporteur d'un renvoi, en PDF)
+-- 037 : renvois_etiquettes (l'etiquette transporteur d'un renvoi, en PDF)
 -- =====================================================================
 --
 -- CE QU'ELLE FAIT
@@ -26,7 +26,7 @@
 --   La liste des renvois (1 400 lignes et plus) ne doit jamais charger les
 --   PDF. Une table a part ne se lit que quand on demande UNE etiquette.
 --
--- LES DROITS (db/grants.sql, section 7 septies)
+-- LES DROITS (db/grants.sql, section 7 octies)
 --   SELECT, INSERT, UPDATE pour crm_web. PAS DE DELETE : on remplace une
 --   etiquette (UPSERT), on ne la retire pas. Le CASCADE d'un renvoi efface
 --   tourne avec les droits du proprietaire de la table, il n'a pas besoin
@@ -40,7 +40,7 @@
 --   « Etiquette ») : deploye avant, il casserait l'onglet Renvois. L'ancien
 --   code l'ignore : la creer avant de deployer est sans effet sur lui.
 --        git -C /root/crm-cbdoo fetch saad
---        git -C /root/crm-cbdoo show saad/main:db/migrations/034-renvois-etiquettes.sql \
+--        git -C /root/crm-cbdoo show saad/main:db/migrations/037-renvois-etiquettes.sql \
 --          | docker exec -i crm-postgres psql -U postgres -d crm_cbdoo -v ON_ERROR_STOP=1
 --        git -C /root/crm-cbdoo show saad/main:db/grants.sql \
 --          | docker exec -i crm-postgres psql -U postgres -d crm_cbdoo -v ON_ERROR_STOP=1
@@ -49,7 +49,7 @@
 -- laisse rien.
 --   BEGIN;
 --   SET LOCAL ROLE crm_web;
---   INSERT INTO renvois (produits, date_renvoi) VALUES ('essai 034', '2099-01-01') RETURNING id;  -- note l'id
+--   INSERT INTO renvois (produits, date_renvoi) VALUES ('essai 037', '2099-01-01') RETURNING id;  -- note l'id
 --   INSERT INTO renvois_etiquettes (renvoi_id, pdf, nom)
 --   VALUES (<id>, '\x255044462d'::bytea, 'essai.pdf')
 --   ON CONFLICT (renvoi_id) DO UPDATE SET pdf = EXCLUDED.pdf, nom = EXCLUDED.nom, depose_le = now();

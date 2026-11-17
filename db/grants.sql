@@ -42,7 +42,7 @@
 --   (section 6 ter), et sur elles seulement. Le danger decrit ci-dessus est
 --   celui des CASCADES au depart de clients ; retours et renvois sont des
 --   lignes FEUILLES — aucune table ne les reference, leur suppression
---   n'entraine rien (seule exception : renvois_etiquettes, migration 034,
+--   n'entraine rien (seule exception : renvois_etiquettes, migration 037,
 --   en CASCADE : effacer un renvoi efface son etiquette transporteur, et
 --   rien d'autre). Ce sont deux tableaux tenus a la main par Jay dans
 --   l'appli, qui en est le seul ecrivain (l'import Sheet des renvois etait
@@ -222,8 +222,11 @@ GRANT SELECT ON TABLE
     -- par l'appli seule (section 7 sexies).
     public.exports_poste,
     public.exports_poste_commandes,
-    -- renvois_etiquettes (migration 034) : l'etiquette transporteur (PDF)
-    -- d'un renvoi, deposee par Jay, lue par le poste (section 7 septies).
+    -- retours_photos (migration 034) : les photos des colis retour venus
+    -- de LUMECAV, copiees par l'appli seule (section 7 septies).
+    public.retours_photos,
+    -- renvois_etiquettes (migration 037) : l'etiquette transporteur (PDF)
+    -- d'un renvoi, deposee par Jay, lue par le poste (section 7 octies).
     public.renvois_etiquettes
 TO crm_web;
 
@@ -342,7 +345,7 @@ GRANT UPDATE (suivi_ecarte_le) ON TABLE public.commandes TO crm_web;
 --    sa seule cle etrangere SORT vers clients, en SET NULL). La suppression
 --    d'une ligne n'entraine aucune cascade, et l'ecran exige une
 --    confirmation explicite en deux temps avant l'appel.
---    UNE SEULE EXCEPTION depuis la migration 034 (17/11/2026) :
+--    UNE SEULE EXCEPTION depuis la migration 037 (17/11/2026) :
 --    renvois_etiquettes reference renvois en ON DELETE CASCADE. Effacer un
 --    renvoi efface son etiquette transporteur, et rien d'autre.
 --    UPDATE couvre l'edition d'une ligne et la bascule de `traite` —
@@ -409,6 +412,8 @@ GRANT UPDATE (total_cts, maj_le, suivi_ecarte_le) ON TABLE public.commandes TO c
 --    dans le stock : un DELETE ici ne l'en retirerait pas et cacherait
 --    l'ecart. La regle « aucun DELETE » ne recoit donc aucune exception.
 -- ---------------------------------------------------------------------
+--    Migration 035 (16/11/2026) : lumecav_le et lumecav_erreur, poses par
+--    le releve LUMECAV, suivent la table. Aucun droit a ajouter.
 GRANT INSERT, UPDATE ON TABLE public.mouvements_sav TO crm_web;
 
 
@@ -458,8 +463,23 @@ TO crm_web;
 
 
 -- ---------------------------------------------------------------------
--- 7 septies. renvois_etiquettes : INSERT, UPDATE. Pas de DELETE.
---    Migration 034 (17/11/2026). Jay depose le PDF de l'etiquette
+-- 7 septies. retours_photos : INSERT, UPDATE. Pas de DELETE.
+--    Migration 034 (14/11/2026). Le releve periodique du serveur copie
+--    les photos des colis retour photographies a LUMECAV ; l'appli est le
+--    SEUL ecrivain, n8n n'y touche pas.
+--    INSERT pour la ligne (le chemin de la photo), UPDATE pour y poser la
+--    copie (octets) ou la raison d'une copie ratee.
+--    AUCUN DELETE : un retour venu de LUMECAV ne se supprime pas (la route
+--    DELETE /api/retours/:id le refuse), ses photos non plus.
+--    Les colonnes retours.lumecav_* suivent la table retours (section
+--    6 bis) : aucun droit a ajouter pour elles.
+-- ---------------------------------------------------------------------
+GRANT INSERT, UPDATE ON TABLE public.retours_photos TO crm_web;
+
+
+-- ---------------------------------------------------------------------
+-- 7 octies. renvois_etiquettes : INSERT, UPDATE. Pas de DELETE.
+--    Migration 037 (17/11/2026). Jay depose le PDF de l'etiquette
 --    transporteur d'un renvoi dans l'onglet Renvois ; le poste
 --    d'expedition le lit (GET /api/expedition/renvois/:id/etiquette) et
 --    l'imprime au scan du bac.
@@ -495,7 +515,8 @@ GRANT USAGE ON SEQUENCE
     public.lignes_commande_id_seq,
     public.mouvements_sav_id_seq,
     public.journal_actions_id_seq,
-    public.notes_commande_id_seq
+    public.notes_commande_id_seq,
+    public.retours_photos_id_seq
 TO crm_web;
 
 
