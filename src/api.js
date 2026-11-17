@@ -372,7 +372,7 @@ export const supprimerRenvoi = (id) =>
 
 /**
  * Deposer (ou remplacer) l'etiquette transporteur d'un renvoi : le PDF part
- * TEL QUEL en corps, pas en JSON (migration 034). Le poste d'expedition
+ * TEL QUEL en corps, pas en JSON (migration 037). Le poste d'expedition
  * l'imprime ensuite au scan du bac. Memes erreurs qu'appelerApi.
  */
 export async function deposerEtiquetteRenvoi(id, fichier) {

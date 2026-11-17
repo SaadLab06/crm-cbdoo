@@ -244,7 +244,7 @@ Fonctions : `identifier_appelant(text)`, `prochain_sms_a_envoyer()`.
   et `renvois`.** La règle protège des cascades au départ de `clients` ;
   ces deux tables sont des lignes **feuilles** tenues à la main par Jay
   dans l'appli, seule écrivaine (aucune table ne les référence, sauf
-  `renvois_etiquettes` en `ON DELETE CASCADE` depuis la migration 034 : effacer un
+  `renvois_etiquettes` en `ON DELETE CASCADE` depuis la migration 037 : effacer un
   renvoi efface son étiquette transporteur, rien d'autre ; l'import
   Sheet des renvois était un one-shot terminé), et une erreur de frappe
   doit pouvoir être effacée — derrière une confirmation explicite à

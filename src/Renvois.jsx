@@ -152,7 +152,7 @@ export default function Renvois({ surOuvrirFiche, surErreurDonnees }) {
     }
 
     /**
-     * L'etiquette transporteur (migration 034) : le PDF que le poste
+     * L'etiquette transporteur (migration 037) : le PDF que le poste
      * d'expedition imprime au scan du bac. Un second depot remplace le
      * premier. La liste recharge dans tous les cas : la colonne dit l'etat
      * reel de la base.
@@ -324,7 +324,7 @@ function LigneRenvoi({
             </Td>
             <Td>
                 {/* L'etiquette transporteur (PDF) que le poste imprime au
-                    scan du bac, sur l'imprimante logistique (034). */}
+                    scan du bac, sur l'imprimante logistique (037). */}
                 <span style={styles.actionsLigne}>
                     {renvoi.etiquette && (
                         <a href={urlEtiquetteRenvoi(renvoi.id)} target="_blank" rel="noreferrer"

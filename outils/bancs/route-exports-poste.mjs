@@ -51,7 +51,7 @@ const SECRET = 'banc-export-poste-sans-valeur-reelle-32c';
 const sql = [];                        // tout ce que le serveur a demande
 const exportsBase = new Map();         // id -> ligne exports_poste
 const lignesBase = new Map();          // 'export|commande' -> bac
-const etiquettesBase = new Map();      // renvoi_id -> Buffer (le PDF, migration 034)
+const etiquettesBase = new Map();      // renvoi_id -> Buffer (le PDF, migration 037)
 let enPanne = false;                   // la base ne repond plus
 // Une erreur PostgreSQL a lever sur la prochaine ecriture (export ou
 // annulation), avec son SQLSTATE : '22008', '23505', '42P01'...
@@ -98,7 +98,7 @@ function repondre(texte, params = []) {
                           validee_le: null, probleme_motif: null,
                           export_poste: { bac: 'C41', numero: 2, quand: '2026-10-20T09:31:07+02:00' } }] };
     }
-    // L'etiquette transporteur d'un renvoi (migration 034). Les renvois
+    // L'etiquette transporteur d'un renvoi (migration 037). Les renvois
     // connus sont 1437 et 1438 ; un autre id viole la cle etrangere.
     if (/^SELECT pdf FROM renvois_etiquettes WHERE renvoi_id = \$1$/.test(t)) {
         const pdf = etiquettesBase.get(params[0]);
@@ -387,10 +387,10 @@ enPanne = true;
 const rvPanne = await lire(FENETRE);
 enPanne = false;
 dit('renvois, base en panne : 503 ok false', rvPanne.statut === 503 && rvPanne.corps?.ok === false, rvPanne.statut);
-dit('renvois : la liste dit si l etiquette est deposee (034)',
+dit('renvois : la liste dit si l etiquette est deposee (037)',
     /EXISTS \(SELECT 1 FROM renvois_etiquettes e WHERE e\.renvoi_id = r\.id\) AS etiquette/.test(lecture?.texte ?? ''));
 
-// --- 11. L'etiquette transporteur d'un renvoi (migration 034) --------
+// --- 11. L'etiquette transporteur d'un renvoi (migration 037) --------
 // Jay la depose (PUT, session), le poste la lit (GET, secret) et l'imprime.
 async function brut(chemin, { methode = 'GET', corps, type, secret = SECRET, session = true } = {}) {
     const { request } = await import('node:http');

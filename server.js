@@ -3816,7 +3816,7 @@ const LIMITE_RENVOIS = 200;
 // quelques renvois par jour, 100 couvre une fenetre de deux semaines.
 const LIMITE_RENVOIS_POSTE = 100;
 const LIMITE_TEXTE_RENVOI = 2_000;
-// L'etiquette transporteur d'un renvoi (migration 034) : 2 Mo, le CHECK de
+// L'etiquette transporteur d'un renvoi (migration 037) : 2 Mo, le CHECK de
 // la table ; une etiquette Colissimo ou Chronopost pese 30 a 200 ko.
 const TAILLE_ETIQUETTE_MAX = 2 * 1024 * 1024;
 const LONGUEUR_NOM_ETIQUETTE_MAX = 200;
@@ -4489,7 +4489,7 @@ app.patch('/api/renvois/:id', exigerSession, express.json({ limit: '32kb' }), as
 /**
  * DELETE /api/renvois/:id — la deuxieme suppression de l'appli, exception
  * nommee comme celle des retours : ligne FEUILLE (seule renvois_etiquettes
- * reference renvois, en CASCADE depuis la migration 034 : effacer un renvoi
+ * reference renvois, en CASCADE depuis la migration 037 : effacer un renvoi
  * efface son etiquette transporteur, rien d'autre), appli seule ecrivaine,
  * confirmation explicite en deux temps a l'ecran. Le raisonnement complet
  * est dans db/grants.sql, section 6 ter.
@@ -4538,7 +4538,7 @@ app.delete('/api/renvois/:id', exigerSession, async (req, res) => {
 });
 
 // ---------------------------------------------------------------------
-// L'ETIQUETTE TRANSPORTEUR D'UN RENVOI (migration 034, 17/11/2026).
+// L'ETIQUETTE TRANSPORTEUR D'UN RENVOI (migration 037, 17/11/2026).
 //
 // Lukas : Jay fait l'etiquette du renvoi (Colissimo, Chronopost, GLS), le
 // poste d'expedition l'imprime lui-meme sur l'imprimante logistique, au
@@ -5627,7 +5627,7 @@ app.post('/api/expedition/exports', express.json({ limit: '256kb' }), async (req
  * [{ variete, grammage, quantite, libre }], ou null quand Jay les a saisis
  * en texte (commande inconnue du CRM) : le poste montre alors `produits`
  * tel quel, sans etiquette. `client` = le nom de la fiche, sinon le nom
- * libre. `etiquette` = Jay a depose le PDF du transporteur (migration 034),
+ * libre. `etiquette` = Jay a depose le PDF du transporteur (migration 037),
  * que le poste lit a part. Le poste retient lui-meme ceux qu'il a deja pris : un renvoi
  * rendu deux fois n'est prepare qu'une fois.
  */
@@ -5667,7 +5667,7 @@ app.get('/api/expedition/renvois', async (req, res) => {
 
 /**
  * GET /api/expedition/renvois/:id/etiquette : le PDF de l'etiquette
- * transporteur que Jay a depose sur ce renvoi (migration 034, 17/11/2026).
+ * transporteur que Jay a depose sur ce renvoi (migration 037, 17/11/2026).
  * Le poste le lit au scan du bac (et a « Réimprimer ») et l'imprime sur la
  * Zebra EXPEDITION. Meme secret que les deux routes ci-dessus. LECTURE
  * SEULE. 404 { ok: false, absente: true } quand Jay ne l'a pas encore
